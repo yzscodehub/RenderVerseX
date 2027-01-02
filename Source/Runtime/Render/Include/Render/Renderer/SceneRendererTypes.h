@@ -559,7 +559,7 @@ namespace RVX
 
         std::vector<std::string> graphDiagnostics;
         bool stationaryRasterCoverage = false;
-        uint32 vegetationVelocityDraws = 0;
+        uint32 windVelocityDraws = 0;
     };
 
     /**

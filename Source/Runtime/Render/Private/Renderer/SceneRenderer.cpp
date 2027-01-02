@@ -66,6 +66,7 @@
 #include "Render/PostProcess/Vignette.h"
 #include "Render/RayTracing/RayTracingScene.h"
 #include "Render/Reflection/ReflectionFramePlan.h"
+#include "Renderer/Wind.h"
 #include "Renderer/RenderPassRegistry.h"
 #include "Renderer/SceneDrawPreparation.h"
 #include "Renderer/SceneRendererEvidence.h"
@@ -1747,7 +1748,7 @@ void SceneRenderer::RefreshFrameDiagnostics(bool renderAttempted,
         rasterInput, std::move(diagnostics.gpuDrivenCullingStats));
     diagnostics.gpuDrivenCullingStats = std::move(raster.culling);
     diagnostics.instancing = raster.instancing;
-    diagnostics.vegetationVelocityDraws = raster.vegetationVelocityDraws;
+    diagnostics.windVelocityDraws = raster.windVelocityDraws;
     diagnostics.hzbRequested =
         m_preparedSceneDraws->visibility.diagnostics.occlusionRequested ||
         diagnostics.gpuDrivenCullingStats.occlusionRequestedButUnavailable;
@@ -2287,53 +2288,17 @@ RenderFrameApplyResult SceneRenderer::FinalizeFrameApply(
         m_renderScene.GetFeatures());
     const RenderFeatureSnapshotMetadata featureMetadata =
         m_featureSnapshot->GetMetadata();
-    m_viewData.currentVegetationWind = Vec4(0.0f);
-    m_viewData.previousVegetationWind = Vec4(0.0f);
-    m_viewData.natureAttributeFlags = 0;
-    if (featureMetadata.complete && m_featureSnapshot->landscape.size() == 1 &&
-        m_featureSnapshot->landscape.front().ValidateChannel() == RenderFeatureChannelValidationCode::Valid &&
-        m_featureSnapshot->landscape.front().IsStructurallyValid())
-    {
-        m_viewData.natureAttributeFlags |= ViewData::RVX_LANDSCAPE_ATTRIBUTES;
-    }
-    // The first Nature implementation is one wind field over a Direct scene.
-    if (featureMetadata.complete && m_featureSnapshot->vegetation.size() == 1 &&
-        frameSettings.gpuCulling.mode == RenderGPUDrivenMode::ForceDisabled &&
-        frameSettings.instancingMode == RenderInstancingMode::Disabled)
-    {
-        const VegetationRenderSnapshotItem& vegetation = m_featureSnapshot->vegetation.front();
-        const double time = m_renderScene.GetViewFamily().effectTime.simulationSeconds;
-        if (vegetation.ValidateChannel() == RenderFeatureChannelValidationCode::Valid &&
-            vegetation.IsStructurallyValid() && vegetation.density > 0.0f &&
-            std::isfinite(time))
-        {
-            m_viewData.natureAttributeFlags |= ViewData::RVX_FOLIAGE_ATTRIBUTES;
-            const double magnitude = std::hypot(
-                static_cast<double>(vegetation.wind.x), static_cast<double>(vegetation.wind.z));
-            if (magnitude > 0.0)
-            {
-                const double displacementScale =
-                    RVX_NATURE_MAX_WIND_OFFSET_METERS / std::max(1.0, magnitude);
-                constexpr double RVX_WIND_ANGULAR_FREQUENCY = 1.8;
-                constexpr double RVX_WIND_PERIOD = 6.283185307179586 / RVX_WIND_ANGULAR_FREQUENCY;
-                const float phase = static_cast<float>(
-                    std::fmod(time, RVX_WIND_PERIOD) * RVX_WIND_ANGULAR_FREQUENCY);
-                m_viewData.currentVegetationWind = Vec4(
-                    static_cast<float>(vegetation.wind.x * displacementScale),
-                    static_cast<float>(vegetation.wind.z * displacementScale), phase, 1.0f);
-            }
-        }
-    }
+    m_viewData.currentWind =
+        EvaluateWind(frameSettings.wind, m_renderScene.GetViewFamily().effectTime.simulationSeconds);
     const bool previousWindAvailable = !result.temporalHistoryReset &&
         m_activeViewHistoryAvailability.has_value() &&
         m_activeViewHistoryAvailability->available &&
         presentedStateMatchesView;
-    m_viewData.previousVegetationWind = previousWindAvailable
-        ? m_presentedTemporalPresentationState->vegetationWind
-        : m_viewData.currentVegetationWind;
+    m_viewData.previousWind =
+        previousWindAvailable ? m_presentedTemporalPresentationState->wind : m_viewData.currentWind;
     if (m_pendingTemporalPresentationState)
     {
-        m_pendingTemporalPresentationState->vegetationWind = m_viewData.currentVegetationWind;
+        m_pendingTemporalPresentationState->wind = m_viewData.currentWind;
     }
     m_featureExtractionStats = {};
     m_featureExtractionStats.attempted = true;
@@ -5131,9 +5096,7 @@ void SceneRenderer::BuildMaterialDrawLists()
     input.cameraForward = m_viewData.cameraForward;
     input.visibility.enableDistanceCulling = config.enableDistanceCulling;
     input.visibility.maxDrawDistance = config.maxDrawDistance;
-    input.vegetationWindBoundsPadding = m_viewData.HasVegetationWind()
-        ? RVX_NATURE_MAX_WIND_OFFSET_METERS : 0.0f;
-    input.natureAttributeFlags = m_viewData.natureAttributeFlags;
+    input.windBoundsPadding = m_viewData.HasWind() ? RVX_MAX_WIND_OFFSET_METERS : 0.0f;
     input.occlusionRequested =
         (m_gpuDrivenFrameOwner->m_depthGPUCulling && m_gpuDrivenFrameOwner->m_depthGPUCulling->WasOcclusionRequested()) ||
         (m_gpuDrivenFrameOwner->m_opaqueGPUCulling && m_gpuDrivenFrameOwner->m_opaqueGPUCulling->WasOcclusionRequested());

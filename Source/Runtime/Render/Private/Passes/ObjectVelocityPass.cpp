@@ -181,7 +181,7 @@ namespace RVX
             bool masked = false;
             bool skinned = false;
             bool requiresUV1 = false;
-            bool vegetationWind = false;
+            bool bendsInWind = false;
         };
 
         struct GraphPassData
@@ -362,10 +362,10 @@ namespace RVX
             return true;
         }
 
-        [[nodiscard]] bool HasOnlyCameraMotion(const RenderObject& object, bool vegetationWind)
+        [[nodiscard]] bool HasOnlyCameraMotion(const RenderObject& object, bool bendsInWind)
         {
-            return !object.HasSkinningData() && !vegetationWind &&
-                   MatricesEqual(object.worldMatrix, object.previousWorldMatrix);
+            return !object.HasSkinningData() && !bendsInWind &&
+                MatricesEqual(object.worldMatrix, object.previousWorldMatrix);
         }
 
         // For a static opaque list, no object shader will consume a view or
@@ -424,14 +424,12 @@ namespace RVX
                 return false;
             }
             const bool skinned = object.HasSkinningData();
-            const RenderMeshResourceData* const windMesh =
-                masked && !skinned && item.packet.pipelineKey.requiresUV1 &&
-                data.execution.view.HasVegetationWind() && data.resourceRegistry
-                    ? data.resourceRegistry->ResolveMesh(object.mesh)
-                    : nullptr;
-            const bool vegetationWind =
-                windMesh && windMesh->HasVegetationWindWeights(item.submeshIndex);
-            if (HasOnlyCameraMotion(object, vegetationWind))
+            const RenderMeshResourceData* const windMesh = masked && !skinned && item.packet.pipelineKey.requiresUV1 &&
+                    data.execution.view.HasWind() && data.resourceRegistry
+                ? data.resourceRegistry->ResolveMesh(object.mesh)
+                : nullptr;
+            const bool bendsInWind = windMesh && windMesh->BendsInWind(item.submeshIndex);
+            if (HasOnlyCameraMotion(object, bendsInWind))
             {
                 // CameraVelocity owns camera-only motion for static rigid
                 // surfaces. Re-drawing them here would evaluate the same RG16F
@@ -471,7 +469,7 @@ namespace RVX
             record.masked = masked;
             record.skinned = skinned;
             record.requiresUV1 = item.packet.pipelineKey.requiresUV1;
-            record.vegetationWind = vegetationWind;
+            record.bendsInWind = bendsInWind;
             const DefaultLitDirectVertexInputMode inputMode = skinned
                 ? DefaultLitDirectVertexInputMode::Skinned
                 : DefaultLitDirectVertexInputMode::Rigid;
@@ -910,8 +908,8 @@ namespace RVX
                     ++stats.maskedDrawCount;
                 // Counts submitted draws referencing weighted vertices. Pixel
                 // coverage and instantaneous displacement are not inferred.
-                if (draw.vegetationWind)
-                    ++stats.vegetationVelocityDraws;
+                if (draw.bendsInWind)
+                    ++stats.windVelocityDraws;
                 if (draw.skinned)
                 {
                     const uint64 deformationHash =

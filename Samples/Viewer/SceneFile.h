@@ -78,6 +78,7 @@ namespace RVX::Viewer
         std::optional<SceneECS::Skybox> sky;
         RenderPostProcessSettings postProcess;
         RenderShadowSettings shadows;
+        RenderWindSettings wind;
         /** Frames between the end of loading and the captured picture. */
         uint32 captureFrame = 60;
         uint32 objectCount = 0;

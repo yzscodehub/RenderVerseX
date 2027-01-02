@@ -16,7 +16,7 @@ RenderVerseViewer Samples/Scenes/sponza.json --measure 600
 | `camera` | `position`、`target`、`fov`、`near`、`far`；`moveTo` 让相机在 `frames` 帧内直线移到新的 `position` 和 `target`，用来检验移动画面 |
 | `environment` | `hdr`（贴图，会照亮场景；`maxBrightness` 压暗贴图里的太阳，避免和场景的太阳光重复），或 `color`，或 `zenith`/`horizon`/`ground`（后两种只作背景） |
 | `lights` | `type` 为 `sun`（`direction`、`lux`）、`point` 或 `spot`（`position`、`lumens` 或 `candela`、`range`，聚光另有 `target`、`innerAngle`、`outerAngle`）；`color`、`shadows` |
-| `settings` | `ev100`、`antialiasing`（`taa`/`fxaa`/`none`）、`bloom`、`ambientOcclusion`、`reflections`（屏幕空间反射）、`shadowDistance`、`contrast`、`saturation` |
+| `settings` | `ev100`、`antialiasing`（`taa`/`fxaa`/`none`）、`bloom`、`ambientOcclusion`、`reflections`（屏幕空间反射）、`shadowDistance`、`contrast`、`saturation`；`wind` 写 `direction`（X 和 Z 方向）和 `strength`（0 到 1），只吹动 `grass` 和带有风标记的模型 |
 | `materials` | 命名材质：`color`、`alpha`、`metallic`、`roughness`、`emissive`、`emissiveStrength`、`clearcoat`、`clearcoatRoughness`、`specular`、`ior`、`transmission`、`thickness`、`attenuationColor`、`attenuationDistance`、`doubleSided` |
 | `water` | 水面列表，每块水平放置：`position`、`size`、`depth`（多深时到达深水颜色）、`shallowColor`、`deepColor`、`foamColor`、`absorption`（每米吸收多少光）、`roughness`、`ripples`（细小波纹）、`reflection`（1 是真实的水）、`refraction`、`foam`、`foamHeight`（浪多高时起泡沫）；`waves` 最多 8 个波：`direction`、`amplitude`、`length`、`steepness`、`speed`、`phase` |
 | `particles` | 粒子发射器列表：`position`、`rotation`、`maxParticles`、`rate`（每秒几个）、`lifetime`（最短和最长）、`spawnSize`、`velocity`、`velocitySpread`、`acceleration`、`drag`、`turbulence`、`turbulenceSize`、`stretch`（沿运动方向拉长，单位是秒）、`spin`、`sizeSpread`、`detail`（0 是光滑的球，1 是撕碎的）、`softness`（离表面多远开始变淡）、`warmup`（出现时已经过了几秒）、`seed`；`stages` 是 1 到 4 个阶段，每个写 `time`（0 到 1）、`size`、`opacity`、`color`、`emission`，阶段之间渐变。`opacity` 为 0 时只发光不遮挡，适合火焰 |
@@ -26,7 +26,7 @@ RenderVerseViewer Samples/Scenes/sponza.json --measure 600
 
 `objects` 的每一项：
 
-- `shape`：`sphere`、`box`、`cylinder`、`plane`，大小都是 1 米。可以给一个列表，随机选用。
+- `shape`：`sphere`、`box`、`cylinder`、`plane`、`grass`（一丛草，会随风摆动），大小都是 1 米。可以给一个列表，随机选用。
 - `material`：材质名，或直接写材质内容。也可以给列表。
 - `position`、`rotation`、`scale`；`onGround` 让物体底部落在 `position` 的高度。
 - `repeat`：`count` 和 `step` 排成阵列，以 `position` 为中心；`vary` 沿 X 方向渐变一个材质数值；`sequence` 依次取列表里的值。

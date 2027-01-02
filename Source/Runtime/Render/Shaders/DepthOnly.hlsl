@@ -19,7 +19,7 @@
 #define RVX_MAX_OBJECT_SKINNING_MATRICES 128
 
 #include "Include/GPUInstanceData.hlsli"
-#include "Include/NatureWind.hlsli"
+#include "Include/Wind.hlsli"
 #include "Include/NormalMapEncoding.hlsli"
 #include "Include/SurfaceMaterial.hlsli"
 #include "GPUDriven/GPUSceneRaster.hlsli"
@@ -31,7 +31,7 @@ cbuffer ViewConstants : register(b0, space0)
     float4 LightDirection_Padding;
     // The common ViewConstants wind tail begins at register c33.
     float4 UnusedPrimaryViewConstants[27];
-    float4 CurrentVegetationWind;
+    float4 CurrentWind;
 };
 
 #define CameraPosition CameraPosition_Time.xyz
@@ -185,8 +185,7 @@ MaskedVSOutput VSMainMaskedRigid(MaskedRigidVSInput input)
     MaskedVSOutput output;
     float4 worldPosition = RVXTransformRigidAffinePosition(
         World[0], World[1], World[2], input.Position);
-    worldPosition.xyz += RVXVegetationWindOffset(
-        input.Position, input.TexCoord1, CurrentVegetationWind);
+    worldPosition.xyz += RVXWindOffset(worldPosition.xyz, input.TexCoord1, CurrentWind);
     output.Position = mul(ViewProjection, worldPosition);
     output.TexCoord = input.TexCoord;
     output.TexCoord1 = input.TexCoord1;

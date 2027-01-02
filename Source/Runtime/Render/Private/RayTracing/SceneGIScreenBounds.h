@@ -47,15 +47,15 @@ namespace RVX::SceneGIScreen::Detail
         {
             using Stream = RenderMeshBufferSemantic;
             if (!mesh.createInfo.vertexCount || !mesh.uploadedPositionBounds.IsValid() ||
-                std::any_of(mesh.vegetationWindSubmeshes.begin(), mesh.vegetationWindSubmeshes.end(),
-                            [](uint8 weighted) { return weighted != 0; }))
+                std::any_of(mesh.surfaceMarks.begin(), mesh.surfaceMarks.end(),
+                            [](const MeshSurfaceMarks& marks) { return marks.bends; }))
                 return false;
             bool position = false;
             for (const auto& stream : mesh.buffers)
             {
                 // The upload-time wind classifier does not cover every index format.
                 if (stream.semantic == Stream::BoneIndices || stream.semantic == Stream::BoneWeights ||
-                    (stream.semantic == Stream::UV1 && view.HasVegetationWind()))
+                    (stream.semantic == Stream::UV1 && view.HasWind()))
                     return false;
                 if (stream.semantic != Stream::Position) continue;
                 if (position || !stream.buffer || stream.buffer->GetStride() != sizeof(Vec3) ||

@@ -1,5 +1,5 @@
-#ifndef RVX_LANDSCAPE_MATERIAL_HLSLI
-#define RVX_LANDSCAPE_MATERIAL_HLSLI
+#ifndef RVX_GROUND_MATERIAL_HLSLI
+#define RVX_GROUND_MATERIAL_HLSLI
 
 // The four scan groups use identical tiled gutters in all PBR maps. Each
 // tile contains 1920 unique texels and a 64 texel wrap gutter on each side.
@@ -50,7 +50,7 @@ RVXGroundLayer RVXBlendGroundLayer(RVXGroundLayer a, RVXGroundLayer b, float ble
     return value;
 }
 
-void RVXResolveLandscape(float3 p, float3 n, float elevation, uint normalEncoding,
+void RVXResolveGround(float3 p, float3 n, float elevation, uint normalEncoding,
     out float3 albedo, out float3 normal, out float roughness, out float occlusion)
 {
     const float3 dx = ddx(p), dy = ddy(p);

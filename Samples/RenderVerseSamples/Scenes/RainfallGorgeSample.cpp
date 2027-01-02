@@ -261,6 +261,10 @@ bool RainfallGorgeSample::Setup(SampleContext& context, std::string& outError)
     post.exposureSettings.mode = RenderExposureMode::ManualEV100;
     post.exposureSettings.manualEV100 = 1.15f;
 
+    context.renderSettings.wind = {.direction = Vec2(Gorge::RVX_GORGE_WIND.x, Gorge::RVX_GORGE_WIND.z),
+                                   .strength =
+                                       std::min(1.0f, std::hypot(Gorge::RVX_GORGE_WIND.x, Gorge::RVX_GORGE_WIND.z))};
+
     auto& fog = context.renderSettings.volumetricLighting;
     fog.enabled = true;
     fog.enableTemporalReprojection = true;

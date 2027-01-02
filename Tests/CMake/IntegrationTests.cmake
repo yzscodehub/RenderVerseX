@@ -316,6 +316,7 @@ rvx_add_gtest(
     NAME RenderSceneValidation
     LANE integration
     SOURCES RenderSceneValidation/main.cpp
+            RenderSceneValidation/Wind.cpp
     LIBS
         RVX::Core
         RVX::RuntimeServices

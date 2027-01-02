@@ -202,6 +202,7 @@ namespace
             config.initialRenderFrameSettings.gpuCulling.mode = m_options.gpuDriven;
             config.initialRenderFrameSettings.postProcess = scene.postProcess;
             config.initialRenderFrameSettings.shadows = scene.shadows;
+            config.initialRenderFrameSettings.wind = scene.wind;
             config.initialRenderFrameSettings.rayTracing.enabled = false;
             config.resourceManager.asyncThreadCount = 4;
             m_engine.SetConfig(config);

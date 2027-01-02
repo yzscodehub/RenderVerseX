@@ -1630,7 +1630,7 @@ namespace RVX
         uint64 localIrradianceExecutedFrame = 0;
         uint64 localIrradiancePresentedFrame = 0;
         DeferredDirectInstancingDiagnostics deferredInstancing{};
-        uint32 vegetationVelocityDraws = 0;
+        uint32 windVelocityDraws = 0;
     };
 
     /** @brief One resolved asset and its provenance in a sample report. */

@@ -4363,8 +4363,8 @@ namespace RVX
         stream << "    \"clusteredLightingActiveClusters\": "
                << renderDiagnostics.clusteredLightingActiveClusters << ",\n";
         stream << "    \"textureIBLEnabled\": " << Diagnostics::JsonBool(renderDiagnostics.textureIBLEnabled) << ",\n";
-        if (renderDiagnostics.vegetationVelocityDraws)
-            stream << "    \"vegetationVelocityDraws\": " << renderDiagnostics.vegetationVelocityDraws << ",\n";
+        if (renderDiagnostics.windVelocityDraws)
+            stream << "    \"windVelocityDraws\": " << renderDiagnostics.windVelocityDraws << ",\n";
         if (renderDiagnostics.localIrradianceRequested || report.roomGlobalIBL)
         {
             stream << "    \"localIrradiance\": {\"requested\": "

@@ -3813,7 +3813,7 @@ namespace
                 diagnostics.frameSequence == renderDiagnostics.lastPresentedFrameSequence &&
                 receipt.viewIdentity.role == ViewRole::Main && receipt.viewIdentity.subViewIndex == 0)
             {
-                result.vegetationVelocityDraws = diagnostics.vegetationVelocityDraws;
+                result.windVelocityDraws = diagnostics.windVelocityDraws;
             }
             result.presentedSSRTrace.frameSequence = reflection.frameSequence;
             result.presentedSSRTrace.presented = reflection.available && receipt.presented &&

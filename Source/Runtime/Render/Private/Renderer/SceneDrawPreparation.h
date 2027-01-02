@@ -131,8 +131,7 @@ namespace RVX
         Vec3 cameraPosition{0.0f};
         Vec3 cameraForward{0.0f, 0.0f, -1.0f};
         RenderVisibilityRequest visibility{};
-        float32 vegetationWindBoundsPadding = 0.0f;
-        uint32 natureAttributeFlags = 0;
+        float32 windBoundsPadding = 0.0f;
         bool occlusionRequested = false;
     };
 
@@ -188,7 +187,6 @@ namespace RVX
             Vec3 forward{};
             Vec3 visibilityOrigin{};
             uint32 mask = 0;
-            uint32 natureFlags = 0;
             float32 boundsPadding = 0;
             float32 maxDistance = 0;
             bool distanceCulling = false;

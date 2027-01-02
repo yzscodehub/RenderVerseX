@@ -39,7 +39,7 @@
 #include "Translucency/TransmissionProjection.hlsli"
 #include "Translucency/TransmissionFootprint.hlsli"
 #include "Include/SpecularAntialiasing.hlsli"
-#include "Include/NatureWind.hlsli"
+#include "Include/Wind.hlsli"
 #include "Include/LeafLighting.hlsli"
 #include "Include/FroxelDepth.hlsli"
 
@@ -64,9 +64,9 @@ cbuffer ViewConstants : register(b0, space0)
     float4 DirectionalShadowCascadeFadeDistances; // absolute fade widths before split boundaries
     float4 RayTracedShadowParams; // x: enabled, y: screen-space filter radius in pixels, z: composition mode
     float4 OpaqueSceneColorUVTransform; // xy shifts raster UV to stable color, z restores semantic clip Y
-    float4 CurrentVegetationWind;
-    float4 PreviousUnusedVegetationWind;
-    float4x4 PreviousUnusedVegetationViewProjection;
+    float4 CurrentWind;
+    float4 PreviousUnusedWind;
+    float4x4 PreviousUnusedWindViewProjection;
     float4 FroxelDepthRange;
 };
 
@@ -280,8 +280,7 @@ PSInput VSMainRigid(RigidDirectVSInput input)
 
     float4 worldPos = RVXTransformRigidAffinePosition(
         World[0], World[1], World[2], input.Position);
-    worldPos.xyz += RVXVegetationWindOffset(
-        input.Position, input.TexCoord1, CurrentVegetationWind);
+    worldPos.xyz += RVXWindOffset(worldPos.xyz, input.TexCoord1, CurrentWind);
     output.WorldPos = worldPos.xyz;
     output.Position = mul(ViewProjection, worldPos);
     output.WorldNormal = normalize(mul((float3x3)NormalMatrix, input.Normal));
@@ -914,7 +913,7 @@ float2 EncodeGBufferOctNormal(float3 normal)
     return encoded * 0.5f + 0.5f;
 }
 
-#include "Include/LandscapeMaterial.hlsli"
+#include "Include/GroundMaterial.hlsli"
 
 // Texture/material evaluation is deliberately shared by every opaque export
 // path. This keeps Forward+ surface-data, Deferred GBuffer and ordinary
@@ -954,7 +953,7 @@ ResolvedForwardSurfaceData ResolveForwardSurfaceData(
 {
     ResolvedForwardSurfaceData surface;
     surface.material = ResolveMaterialParameters(input.MaterialParameterSlot);
-    surface.thinLeaf = RVXHasFoliageSurface(input.TexCoord1, CurrentVegetationWind) &&
+    surface.thinLeaf = RVXHasFoliageSurface(input.TexCoord1) &&
         surface.material.AlphaMode == MATERIAL_ALPHA_MASK && surface.material.DoubleSided != 0;
     const float2 baseColorUV = RVXResolveMaterialUV(
         surface.material,
@@ -1110,11 +1109,11 @@ ResolvedForwardSurfaceData ResolveForwardSurfaceData(
 
     const uint terrainMaps = MATERIAL_TEXTURE_BASE_COLOR | MATERIAL_TEXTURE_NORMAL |
                              MATERIAL_TEXTURE_METALLIC_ROUGHNESS;
-    [branch] if (RVXHasLandscapeSurface(input.TexCoord1, CurrentVegetationWind) &&
+    [branch] if (RVXHasGroundSurface(input.TexCoord1) &&
                  (surface.material.TextureFlags & terrainMaps) == terrainMaps &&
                  surface.material.AlphaMode == MATERIAL_ALPHA_OPAQUE)
     {
-        RVXResolveLandscape(input.WorldPos, doubleSidedGeometricNormal, input.TexCoord1.y,
+        RVXResolveGround(input.WorldPos, doubleSidedGeometricNormal, input.TexCoord1.y,
             (uint)surface.material.NormalUVRotationSet.w, surface.baseColor.rgb, surface.normal,
             surface.roughness, surface.occlusion);
         surface.metallic = 0.0;

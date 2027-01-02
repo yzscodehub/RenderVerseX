@@ -11939,9 +11939,9 @@ TEST(ShadowCasterVisibilityValidation, SidePlanesKeepBoundaryWindMirroredAndUnbo
     world[3] = Vec4(1.12f, 0.0f, 100.0f, 1.0f);
     const auto outside = BuildBounds(mesh.Transformed(world), mesh, world, view);
     ASSERT_TRUE(sides.Excludes(outside));
-    view.currentVegetationWind = Vec4(0.12f, 0.0f, 1.0f, 1.0f);
+    view.currentWind = Vec4(0.12f, 0.0f, 1.0f, 1.0f);
     EXPECT_FALSE(sides.Excludes(BuildBounds(mesh.Transformed(world), mesh, world, view)));
-    view.currentVegetationWind = Vec4(0.0f);
+    view.currentWind = Vec4(0.0f);
 
     // A mirrored, nonuniform transform extends farther than the supplied
     // scene bounds. The actual mesh still touches the left side of the page.
@@ -12317,11 +12317,10 @@ TEST_F(RenderPassValidationFixture, ShadowCasterPreflightReusesOnlyExactFrozenWo
     record(742, true, 1); // Rebuild the cascade even when the world bounds match.
     view.cameraPosition.x = view.inverseViewMatrix[3].x = 0.0f;
     record(743, true, 0);
-    view.currentVegetationWind = Vec4(250.0f, 0.0f, 0.0f, 1.0f);
-    view.natureAttributeFlags = ViewData::RVX_FOLIAGE_ATTRIBUTES;
+    view.currentWind = Vec4(250.0f, 0.0f, 0.0f, 1.0f);
     record(744, false, 1);
     record(745, true, 1);
-    view.natureAttributeFlags |= ViewData::RVX_LANDSCAPE_ATTRIBUTES;
+    view.previousWind = Vec4(250.0f, 0.0f, 0.0f, 1.0f);
     record(746, false, 1);
     item.packet.pipelineKey.reverseWinding = false;
     record(747, false, 1);
@@ -12330,7 +12329,7 @@ TEST_F(RenderPassValidationFixture, ShadowCasterPreflightReusesOnlyExactFrozenWo
     unrelated.SetMaterialData(std::make_shared<Material>());
     ASSERT_TRUE(gpuResources.UploadImmediate(&unrelated));
     record(748, false, 1);
-    view.currentVegetationWind = Vec4(0.0f);
+    view.currentWind = view.previousWind = Vec4(0.0f);
     record(749, false, 0);
     auto& exposed = scene.GetMutableObject(0);
     exposed.worldMatrix[3].x = 0.0f;
@@ -20878,12 +20877,15 @@ TEST(RenderWindMetadataValidation, OnlyReferencedWeightedVerticesQualifyCommitte
     EXPECT_FALSE(sides.Excludes(ShadowCasterVisibility::BuildBounds(
         staleBox, mesh->uploadedPositionBounds, Mat4Identity(), ViewData{})));
     EXPECT_FALSE(registry.ResolveMesh({1, 2}));
-    EXPECT_FALSE(mesh->HasVegetationWindWeights(0));
-    EXPECT_TRUE(mesh->HasVegetationWindWeights(1));
-    EXPECT_TRUE(mesh->HasVegetationWindWeights(2));
-    EXPECT_TRUE(mesh->HasVegetationWindWeights(3));
+    EXPECT_FALSE(mesh->BendsInWind(0));
+    EXPECT_TRUE(mesh->BendsInWind(1));
+    EXPECT_TRUE(mesh->BendsInWind(2));
+    EXPECT_TRUE(mesh->BendsInWind(3));
+    EXPECT_TRUE(mesh->GetSurfaceMarks(0).foliage);
+    EXPECT_FALSE(mesh->GetSurfaceMarks(0).ground);
+    EXPECT_FALSE(mesh->GetSurfaceMarks(6).foliage) << "A broken index leaves no marks";
     for (uint32 part = 4; part <= payload.submeshes.size(); ++part)
-        EXPECT_FALSE(mesh->HasVegetationWindWeights(part)) << part;
+        EXPECT_FALSE(mesh->BendsInWind(part)) << part;
 
     const auto replace = [&](uint64 revision)
     {
@@ -20896,11 +20898,11 @@ TEST(RenderWindMetadataValidation, OnlyReferencedWeightedVerticesQualifyCommitte
     ASSERT_TRUE(registry.SetPendingMeshMetadata(handle, payload));
     ASSERT_TRUE(registry.SetPendingMeshMetadata(handle, payload.createInfo, payload.submeshes));
     EXPECT_EQ(registry.ResolveMesh(handle), mesh);
-    EXPECT_TRUE(mesh->HasVegetationWindWeights(1));
+    EXPECT_TRUE(mesh->BendsInWind(1));
     ASSERT_TRUE(registry.Commit(handle));
     ASSERT_TRUE(transition(State::Replacing, State::GPUReady, Writer::Render));
     ASSERT_NE(registry.ResolveMesh(handle), nullptr);
-    EXPECT_FALSE(registry.ResolveMesh(handle)->HasVegetationWindWeights(1));
+    EXPECT_FALSE(registry.ResolveMesh(handle)->BendsInWind(1));
     EXPECT_FALSE(registry.ResolveMesh(handle)->uploadedPositionBounds.IsValid());
 
     payload.submeshes.clear();
@@ -20912,8 +20914,8 @@ TEST(RenderWindMetadataValidation, OnlyReferencedWeightedVerticesQualifyCommitte
     ASSERT_TRUE(registry.Commit(handle));
     ASSERT_TRUE(transition(State::Replacing, State::GPUReady, Writer::Render));
     ASSERT_NE(registry.ResolveMesh(handle), nullptr);
-    EXPECT_TRUE(registry.ResolveMesh(handle)->HasVegetationWindWeights(0));
-    EXPECT_FALSE(registry.ResolveMesh(handle)->HasVegetationWindWeights(1));
+    EXPECT_TRUE(registry.ResolveMesh(handle)->BendsInWind(0));
+    EXPECT_FALSE(registry.ResolveMesh(handle)->BendsInWind(1));
 
     ASSERT_TRUE(replace(3));
     payload.uv1Range.stride = sizeof(float);
@@ -20923,7 +20925,7 @@ TEST(RenderWindMetadataValidation, OnlyReferencedWeightedVerticesQualifyCommitte
     ASSERT_TRUE(registry.Commit(handle));
     ASSERT_TRUE(transition(State::Replacing, State::GPUReady, Writer::Render));
     ASSERT_NE(registry.ResolveMesh(handle), nullptr);
-    EXPECT_FALSE(registry.ResolveMesh(handle)->HasVegetationWindWeights(0));
+    EXPECT_FALSE(registry.ResolveMesh(handle)->BendsInWind(0));
     EXPECT_FALSE(registry.ResolveMesh(handle)->uploadedPositionBounds.IsValid());
 }
 
@@ -21002,9 +21004,8 @@ TEST_F(RenderPassValidationFixture, ObjectVelocityCountsOnlyDrawnWeightedRigidSu
         context.view.previousViewProjectionMatrix = Mat4Identity();
         context.view.previousViewProjectionValid = 1;
         context.view.resetTemporalHistory = false;
-        context.view.natureAttributeFlags = ViewData::RVX_FOLIAGE_ATTRIBUTES;
-        context.view.currentVegetationWind = currentWind;
-        context.view.previousVegetationWind = previousWind;
+        context.view.currentWind = currentWind;
+        context.view.previousWind = previousWind;
         context.identity.graph = &graph;
         context.identity.graphIdentity = graph.GetGraphIdentity();
         context.identity.graphRecordingGeneration = graph.GetRecordingGeneration();
@@ -21024,7 +21025,7 @@ TEST_F(RenderPassValidationFixture, ObjectVelocityCountsOnlyDrawnWeightedRigidSu
         pass.AddToGraph(graph, context);
         RenderGraphValidationAccess::Compile(graph);
         ASSERT_TRUE(graph.GetCompileStats().compileValid);
-        EXPECT_EQ(context.results->objectVelocityStats.vegetationVelocityDraws, 0u);
+        EXPECT_EQ(context.results->objectVelocityStats.windVelocityDraws, 0u);
         EXPECT_FALSE(device.failNextVelocityMaterialCommit);
         ASSERT_FALSE(owners.empty());
         const size_t materialCount = 1u + *std::max_element(owners.begin(), owners.end());
@@ -21046,7 +21047,7 @@ TEST_F(RenderPassValidationFixture, ObjectVelocityCountsOnlyDrawnWeightedRigidSu
         RenderGraphValidationAccess::Execute(graph, commands);
         pass.PublishRecordResults(context.results, context.identity);
         EXPECT_EQ(commands.drawIndexedCount, 2u + expectedWindDraws);
-        EXPECT_EQ(pass.GetStats().vegetationVelocityDraws, expectedWindDraws);
+        EXPECT_EQ(pass.GetStats().windVelocityDraws, expectedWindDraws);
         EXPECT_EQ(pass.GetStats().skippedStaticRigidCount, 4u - expectedWindDraws - rejectFirst);
         EXPECT_EQ(pass.GetStats().skippedMaterialBindingCount, rejectFirst ? 1u : 0u);
         std::vector<RHIDescriptorSet*> materialSets;
@@ -27400,11 +27401,11 @@ TEST(SceneRendererDiagnosticsValidation, VegetationVelocityEvidenceRequiresTheEx
     auto& motion = results.objectVelocityStats;
     motion.velocityRecorded = true;
     motion.previousViewProjectionAvailable = true;
-    motion.vegetationVelocityDraws = 7;
+    motion.windVelocityDraws = 7;
     motion.velocityTargetResourceIndex = input.velocityTarget.index;
     motion.velocityTargetGraphIdentity = input.velocityTarget.graphIdentity;
     motion.velocityTargetRecordingGeneration = input.velocityTarget.recordingGeneration;
-    const auto observed = [&] { return RasterFrameDiagnostics::Project(input, {}).vegetationVelocityDraws; };
+    const auto observed = [&] { return RasterFrameDiagnostics::Project(input, {}).windVelocityDraws; };
     EXPECT_EQ(7u, observed());
     ++input.velocityTarget.graphIdentity;
     EXPECT_EQ(0u, observed());
@@ -40393,7 +40394,7 @@ TEST_F(RenderPassValidationFixture, StaticLocalShadowCacheUsesProductionCasterAn
         recordView.cameraForward = Vec3(0.0f, 0.0f, -1.0f);
         recordView.instancingMode = RenderInstancingMode::Disabled;
         if (vegetationWind)
-            recordView.currentVegetationWind = Vec4(1.0f, 0.0f, 0.0f, 1.0f);
+            recordView.currentWind = Vec4(1.0f, 0.0f, 0.0f, 1.0f);
         const std::vector<RenderDrawItem> opaque, masked{caster};
         auto context = MakeMainSceneRecordContext(graph, recordView, scene, opaque, masked,
             compiled.plan, preparation, report, sequence);
@@ -40617,7 +40618,7 @@ TEST_F(RenderPassValidationFixture, StaticLocalShadowCacheUsesProductionCasterAn
     ASSERT_NE(buffers.uvBuffer, buffers.uv1Buffer);
     const auto* weighted = registry.ResolveMesh(scene.GetObject(0).mesh);
     ASSERT_NE(weighted, nullptr);
-    ASSERT_TRUE(weighted->HasVegetationWindWeights(0));
+    ASSERT_TRUE(weighted->BendsInWind(0));
     ASSERT_NO_FATAL_FAILURE(record(0x19D5u, 1.0f, AtlasUse::DrawWithoutRetention));
     ASSERT_NO_FATAL_FAILURE(record(0x19D6u, 1.0f, AtlasUse::DrawWithoutRetention, 0, true));
 
@@ -40638,7 +40639,7 @@ TEST_F(RenderPassValidationFixture, StaticLocalShadowCacheUsesProductionCasterAn
     const auto* synthesized = registry.ResolveMesh(scene.GetObject(0).mesh);
     ASSERT_NE(synthesized, nullptr);
     ASSERT_FALSE(synthesized->createInfo.hasAuthoredUV0);
-    ASSERT_FALSE(synthesized->HasVegetationWindWeights(0));
+    ASSERT_FALSE(synthesized->BendsInWind(0));
     ASSERT_NO_FATAL_FAILURE(record(0x19D7u, 1.0f, AtlasUse::DrawWithoutRetention));
     ASSERT_NO_FATAL_FAILURE(record(0x19D8u, 1.0f, AtlasUse::DrawWithoutRetention));
 

@@ -1554,7 +1554,7 @@ TEST(RenderSceneValidation, StaticPreparationRequiresTheSameViewAndReissuesTheEx
     EXPECT_FALSE(different.passWitness.Matches(different.passes));
     EXPECT_TRUE(different.IsValid());
     EXPECT_NE(&moved->GetMeshPassPreparation(), &frozen->GetMeshPassPreparation());
-    input.natureAttributeFlags = ViewData::RVX_LANDSCAPE_ATTRIBUTES;
+    input.windBoundsPadding = RVX_MAX_WIND_OFFSET_METERS;
     EXPECT_FALSE(tick(5, false)->reusedStaticPreparation);
     EXPECT_FALSE(tick(6)->reusedStaticPreparation);
     EXPECT_TRUE(tick(7)->reusedStaticPreparation);

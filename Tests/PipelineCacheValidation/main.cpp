@@ -4988,9 +4988,9 @@ TEST_F(PipelineCacheValidationFixture, ViewConstantsLayoutMatchesDefaultLitCBuff
     EXPECT_EQ(offsetof(RVX::ViewConstants, directionalShadowCascadeFadeDistances), 480u);
     EXPECT_EQ(offsetof(RVX::ViewConstants, rayTracedShadowParams), 496u);
     EXPECT_EQ(offsetof(RVX::ViewConstants, opaqueSceneColorUVTransform), 512u);
-    EXPECT_EQ(offsetof(RVX::ViewConstants, currentVegetationWind), 528u);
-    EXPECT_EQ(offsetof(RVX::ViewConstants, previousVegetationWind), 544u);
-    EXPECT_EQ(offsetof(RVX::ViewConstants, previousVegetationViewProjection), 560u);
+    EXPECT_EQ(offsetof(RVX::ViewConstants, currentWind), 528u);
+    EXPECT_EQ(offsetof(RVX::ViewConstants, previousWind), 544u);
+    EXPECT_EQ(offsetof(RVX::ViewConstants, previousWindViewProjection), 560u);
     EXPECT_EQ(offsetof(RVX::ViewConstants, froxelDepthRange), 624u);
     EXPECT_EQ(sizeof(RVX::ViewConstants), 640u);
 
@@ -5005,13 +5005,14 @@ TEST_F(PipelineCacheValidationFixture, ViewConstantsLayoutMatchesDefaultLitCBuff
     ASSERT_NE(cbufferEnd, std::string::npos);
     const std::string_view cbuffer = std::string_view(shader).substr(
         cbufferStart, cbufferEnd - cbufferStart);
-    EXPECT_TRUE(SourceContainsInOrder(cbuffer, {
-        "float4 OpaqueSceneColorUVTransform;",
-        "float4 CurrentVegetationWind;",
-        "float4 PreviousUnusedVegetationWind;",
-        "float4x4 PreviousUnusedVegetationViewProjection;",
-        "float4 FroxelDepthRange;",
-    }));
+    EXPECT_TRUE(SourceContainsInOrder(cbuffer,
+                                      {
+                                          "float4 OpaqueSceneColorUVTransform;",
+                                          "float4 CurrentWind;",
+                                          "float4 PreviousUnusedWind;",
+                                          "float4x4 PreviousUnusedWindViewProjection;",
+                                          "float4 FroxelDepthRange;",
+                                      }));
 }
 
 TEST_F(PipelineCacheValidationFixture,

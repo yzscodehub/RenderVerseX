@@ -460,40 +460,47 @@ namespace RVX
                     opaque = *draws;
             }
             const auto leaf = image.filename().u8string();
-            m_frames.push_back({
-                {"tick", tick}, {"requestId", capture.requestId}, {"frameSequence", target},
-                {"sourceSceneRevision", identity.sceneRevision}, {"surfaceGeneration", identity.surfaceGeneration},
-                {"configurationRevision", identity.configurationRevision}, {"cameraIdentity", engine.cameraIdentity},
-                {"temporalEpoch", engine.temporalEpoch}, {"sceneRuntimeId", sceneRuntimeId},
-                {"image", std::string(leaf.begin(), leaf.end())}, {"imageSha256", digest},
-                {"visibleObjects", feature.visibleObjectCount}, {"opaqueDraws", opaque},
-                {"submission", {
-                    {"selectedTier", GetGPUDrivenTierName(policy.selectedPlan.viewPolicy.selectedTier)},
-                    {"executedTier", GetGPUDrivenTierName(report.executedTier)},
-                    {"tierFallbackReason", GetRenderPolicyReasonName(report.tierFallbackReason)},
-                    {"directOpaqueDraws", culling.opaqueDirectDrawCount},
-                    {"indirectOpaqueBatches", culling.opaqueGpuDrivenIndirectBatchCount},
-                    {"indirectSourcePackets", culling.opaqueGpuDrivenSubmittedSourcePacketCount}
-                }},
-                {"transparentDraws", feature.transparent.executedDrawCount},
-                {"shadowDraws", feature.directionalShadow.drawCount},
-                {"localShadowDraws", feature.localLighting.localShadowCasterDrawCount},
-                {"jitterX", jitter.x}, {"jitterY", jitter.y},
-                {"taaExecuted", receipt.postProcess.taaExecuted},
-                {"historySampled", receipt.postProcess.historySampled},
-                {"stationaryRasterCoverage", feature.stationaryRasterCoverage},
-                {"vegetationVelocityDraws", feature.vegetationVelocityDraws},
-                {"historyCommitted", receipt.postProcess.historyCommitted},
-                {"historyResetReasons", static_cast<uint32>(receipt.postProcess.historyResetReasons)},
-                {"iblExecuted", receipt.lighting.iblExecutionReady},
-                {"aoExecuted", receipt.ambientOcclusion.executed},
-                {"aoConsumed", receipt.ambientOcclusion.lightingConsumerExecuted},
-                {"fallbackUsed", fallback},
-                {"executedObjectIdHash", feature.instancing.directOpaqueObjectSequenceHash
-                    ? nlohmann::json(feature.instancing.directOpaqueObjectSequenceHash)
-                    : nlohmann::json(nullptr)},
-                {"transparentOrderHash", feature.transparent.orderHash},
-                {"drawPlanHash", policy.measurement.drawPlanHash}});
+            m_frames.push_back({{"tick", tick},
+                                {"requestId", capture.requestId},
+                                {"frameSequence", target},
+                                {"sourceSceneRevision", identity.sceneRevision},
+                                {"surfaceGeneration", identity.surfaceGeneration},
+                                {"configurationRevision", identity.configurationRevision},
+                                {"cameraIdentity", engine.cameraIdentity},
+                                {"temporalEpoch", engine.temporalEpoch},
+                                {"sceneRuntimeId", sceneRuntimeId},
+                                {"image", std::string(leaf.begin(), leaf.end())},
+                                {"imageSha256", digest},
+                                {"visibleObjects", feature.visibleObjectCount},
+                                {"opaqueDraws", opaque},
+                                {"submission",
+                                 {{"selectedTier", GetGPUDrivenTierName(policy.selectedPlan.viewPolicy.selectedTier)},
+                                  {"executedTier", GetGPUDrivenTierName(report.executedTier)},
+                                  {"tierFallbackReason", GetRenderPolicyReasonName(report.tierFallbackReason)},
+                                  {"directOpaqueDraws", culling.opaqueDirectDrawCount},
+                                  {"indirectOpaqueBatches", culling.opaqueGpuDrivenIndirectBatchCount},
+                                  {"indirectSourcePackets", culling.opaqueGpuDrivenSubmittedSourcePacketCount}}},
+                                {"transparentDraws", feature.transparent.executedDrawCount},
+                                {"shadowDraws", feature.directionalShadow.drawCount},
+                                {"localShadowDraws", feature.localLighting.localShadowCasterDrawCount},
+                                {"jitterX", jitter.x},
+                                {"jitterY", jitter.y},
+                                {"taaExecuted", receipt.postProcess.taaExecuted},
+                                {"historySampled", receipt.postProcess.historySampled},
+                                {"stationaryRasterCoverage", feature.stationaryRasterCoverage},
+                                {"windVelocityDraws", feature.windVelocityDraws},
+                                {"historyCommitted", receipt.postProcess.historyCommitted},
+                                {"historyResetReasons", static_cast<uint32>(receipt.postProcess.historyResetReasons)},
+                                {"iblExecuted", receipt.lighting.iblExecutionReady},
+                                {"aoExecuted", receipt.ambientOcclusion.executed},
+                                {"aoConsumed", receipt.ambientOcclusion.lightingConsumerExecuted},
+                                {"fallbackUsed", fallback},
+                                {"executedObjectIdHash",
+                                 feature.instancing.directOpaqueObjectSequenceHash
+                                     ? nlohmann::json(feature.instancing.directOpaqueObjectSequenceHash)
+                                     : nlohmann::json(nullptr)},
+                                {"transparentOrderHash", feature.transparent.orderHash},
+                                {"drawPlanHash", policy.measurement.drawPlanHash}});
             if (m_internalMixedWorld)
                 m_frames.back()["recordedOpaqueSourceOrderHash"] = feature.instancing.recordedOpaqueSourceOrderHash;
             if (m_virtualGeometry)

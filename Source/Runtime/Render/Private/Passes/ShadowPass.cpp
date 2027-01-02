@@ -435,7 +435,6 @@ struct ShadowPass::CasterPreflight
     RenderScene frozen;
     const RenderResourceRegistry* registry = nullptr;
     uint64 revision = 0;
-    uint32 natureFlags = 0;
     Vec4 currentWind{};
     Vec4 previousWind{};
     std::vector<Row> rows;
@@ -445,8 +444,7 @@ struct ShadowPass::CasterPreflight
     {
         if (&scene.GetObjects() != &frozen.GetObjects() || &resources != registry ||
             resources.GetContentRevision() != revision || rows.size() != batch.packets.size() ||
-            natureFlags != view.natureAttributeFlags || currentWind != view.currentVegetationWind ||
-            previousWind != view.previousVegetationWind)
+            currentWind != view.currentWind || previousWind != view.previousWind)
             return false;
 
         for (size_t i = 0; i < rows.size(); ++i)
@@ -776,12 +774,10 @@ bool ShadowPass::BuildStaticLocalShadowKey(const RenderPassExecutionData& execut
 {
     const auto* snapshot = execution.frameSnapshot.get();
     const auto& view = execution.view;
-    if (!snapshot || !execution.lightingPlan || !execution.localShadowAtlasPlan ||
-        !m_pipelineCache || !m_resourceRegistry || m_renderScene != &snapshot->scene ||
-        !HasPreparedLocalShadowCasterState() || m_plannedShadowDraws.empty() ||
-        m_directInstancingPreflightFailed || m_stats.instancingFallbackBatchCount ||
-        view.natureAttributeFlags || view.currentVegetationWind != Vec4(0.0f) ||
-        view.previousVegetationWind != Vec4(0.0f))
+    if (!snapshot || !execution.lightingPlan || !execution.localShadowAtlasPlan || !m_pipelineCache ||
+        !m_resourceRegistry || m_renderScene != &snapshot->scene || !HasPreparedLocalShadowCasterState() ||
+        m_plannedShadowDraws.empty() || m_directInstancingPreflightFailed || m_stats.instancingFallbackBatchCount ||
+        view.currentWind != Vec4(0.0f) || view.previousWind != Vec4(0.0f))
         return false;
     const auto& atlas = *execution.localShadowAtlasPlan;
     const auto& registry = *m_resourceRegistry;
@@ -843,14 +839,13 @@ bool ShadowPass::BuildStaticLocalShadowKey(const RenderPassExecutionData& execut
             const auto& pipeline = packet.pipelineKey;
             const auto material = packet.materialKey.material;
             const auto* data = registry.ResolveMaterial(material);
-            if (batch.mesh != object.mesh || batch.objectId != object.entityId ||
-                packet.objectId != object.entityId || packet.primitiveData != index ||
-                packet.geometryKey.mesh != object.mesh || packet.geometryKey.submeshIndex != batch.submeshIndex ||
-                packet.submeshIndex != batch.submeshIndex || mesh->HasVegetationWindWeights(batch.submeshIndex) ||
-                !pipeline.materialPolicyValid || IsSkinnedPacket(packet) ||
+            if (batch.mesh != object.mesh || batch.objectId != object.entityId || packet.objectId != object.entityId ||
+                packet.primitiveData != index || packet.geometryKey.mesh != object.mesh ||
+                packet.geometryKey.submeshIndex != batch.submeshIndex || packet.submeshIndex != batch.submeshIndex ||
+                mesh->BendsInWind(batch.submeshIndex) || !pipeline.materialPolicyValid || IsSkinnedPacket(packet) ||
                 !material.IsValid() || material != batch.material || material == object.fallbackMaterial ||
-                HasDrawFlag(packet.flags, RenderDrawFlags::MissingMaterial) ||
-                !data || !data->metadataValid || data->staticDescriptor.shadowPolicy != pipeline.shadowPolicy)
+                HasDrawFlag(packet.flags, RenderDrawFlags::MissingMaterial) || !data || !data->metadataValid ||
+                data->staticDescriptor.shadowPolicy != pipeline.shadowPolicy)
                 return false;
             const bool casts = object.castsShadow && MaterialShadowPolicyCasts(pipeline.shadowPolicy);
             if (covered[source] != casts || HasDrawFlag(packet.flags, RenderDrawFlags::CastsShadow) != casts ||
@@ -1965,9 +1960,8 @@ bool ShadowPass::ValidateCasters(const ViewData& view, const DirectDrawPacketBat
                 return true;
             cache->registry = m_resourceRegistry;
             cache->revision = m_resourceRegistry->GetContentRevision();
-            cache->natureFlags = view.natureAttributeFlags;
-            cache->currentWind = view.currentVegetationWind;
-            cache->previousWind = view.previousVegetationWind;
+            cache->currentWind = view.currentWind;
+            cache->previousWind = view.previousWind;
             cache->rows.reserve(casters.size());
             for (const auto& caster : casters)
             {

@@ -50,12 +50,10 @@ namespace
             !features.vegetation.empty() || !features.rivers.empty())
             return false;
         const auto& objects = context.frameSnapshot->scene.GetObjects();
-        // Legacy wind weights can animate ordinary masked mesh components
-        // even when there is no vegetation feature provider for the view.
-        const bool windReceiver = context.view.HasVegetationWind() &&
-            std::any_of(context.frameSnapshot->maskedDrawItems.begin(),
-                        context.frameSnapshot->maskedDrawItems.end(),
-                [](const RenderDrawItem& item) { return item.packet.pipelineKey.requiresUV1; });
+        // Wind moves masked parts of an object that stands still itself.
+        const bool windReceiver = context.view.HasWind() &&
+            std::any_of(context.frameSnapshot->maskedDrawItems.begin(), context.frameSnapshot->maskedDrawItems.end(),
+                        [](const RenderDrawItem& item) { return item.packet.pipelineKey.requiresUV1; });
         return !windReceiver &&
                std::none_of(objects.begin(), objects.end(),
                    [](const RenderObject& object) { return object.HasSkinningData(); });

@@ -17,7 +17,7 @@
 
 namespace RVX
 {
-    inline constexpr float32 RVX_NATURE_MAX_WIND_OFFSET_METERS = 0.12f;
+    inline constexpr float32 RVX_MAX_WIND_OFFSET_METERS = 0.12f;
     class Camera;
     struct RenderFrameExecutionPlan;
     struct RenderFrameExecutionReport;
@@ -288,13 +288,9 @@ namespace RVX
         /// Delta time (seconds)
         float deltaTime = 0.0f;
 
-        /** Owner-channel flags, packed separately from the per-frame movement bit. */
-        static constexpr uint32 RVX_LANDSCAPE_ATTRIBUTES = 2u;
-        static constexpr uint32 RVX_FOLIAGE_ATTRIBUTES = 4u;
-        uint32 natureAttributeFlags = 0;
-        /** Horizontal displacement in metres, effect-clock phase, and enable flag. */
-        Vec4 currentVegetationWind{0.0f};
-        Vec4 previousVegetationWind{0.0f};
+        /** See EvaluateWind for the parts. */
+        Vec4 currentWind{0.0f};
+        Vec4 previousWind{0.0f};
         /** Last forward distance integrated by the froxel field. Zero selects identity. */
         float32 froxelFarDepthMeters = 0.0f;
 
@@ -304,10 +300,7 @@ namespace RVX
             return {projectionMatrix[2][2], projectionMatrix[3][2], projectionMatrix[2][3], projectionMatrix[3][3]};
         }
 
-        [[nodiscard]] bool HasVegetationWind() const noexcept
-        {
-            return currentVegetationWind.w > 0.0f || previousVegetationWind.w > 0.0f;
-        }
+        [[nodiscard]] bool HasWind() const noexcept { return currentWind.w > 0.0f || previousWind.w > 0.0f; }
 
         // =====================================================================
         // Methods

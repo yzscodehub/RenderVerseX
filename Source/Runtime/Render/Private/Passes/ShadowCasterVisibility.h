@@ -39,12 +39,9 @@ namespace RVX::ShadowCasterVisibility
                                           const Mat4& world,
                                           const ViewData& view) noexcept
     {
-        if (!HasBounds(worldBounds) || !HasBounds(meshBounds) ||
-            !IsFinite(world[0]) || !IsFinite(world[1]) ||
-            !IsFinite(world[2]) || !IsFinite(world[3]) ||
-            world[0].w != 0.0f || world[1].w != 0.0f ||
-            world[2].w != 0.0f || world[3].w != 1.0f ||
-            !IsFinite(view.currentVegetationWind) || !IsFinite(view.previousVegetationWind))
+        if (!HasBounds(worldBounds) || !HasBounds(meshBounds) || !IsFinite(world[0]) || !IsFinite(world[1]) ||
+            !IsFinite(world[2]) || !IsFinite(world[3]) || world[0].w != 0.0f || world[1].w != 0.0f ||
+            world[2].w != 0.0f || world[3].w != 1.0f || !IsFinite(view.currentWind) || !IsFinite(view.previousWind))
             return {};
 
         // Transform all eight local corners for mirrored and sheared instances.
@@ -57,12 +54,12 @@ namespace RVX::ShadowCasterVisibility
                            glm::abs(Vec3(world[1])) * magnitude.y +
                            glm::abs(Vec3(world[2])) * magnitude.z + glm::abs(Vec3(world[3]));
         Vec3 margin = glm::max(Vec3(1.0f), scale) * RVX_ROUNDING_MARGIN;
-        if (view.HasVegetationWind())
+        if (view.HasWind())
         {
-            // NatureWind.hlsli adds world-space horizontal displacement after
+            // Wind.hlsli adds world-space horizontal displacement after
             // the affine transform. Its sine and saturated weight are bounded.
-            margin.x += std::max(RVX_NATURE_MAX_WIND_OFFSET_METERS, std::abs(view.currentVegetationWind.x));
-            margin.z += std::max(RVX_NATURE_MAX_WIND_OFFSET_METERS, std::abs(view.currentVegetationWind.y));
+            margin.x += std::max(RVX_MAX_WIND_OFFSET_METERS, std::abs(view.currentWind.x));
+            margin.z += std::max(RVX_MAX_WIND_OFFSET_METERS, std::abs(view.currentWind.y));
         }
         const AABB padded(bounds.GetMin() - margin, bounds.GetMax() + margin);
         return HasBounds(padded) ? padded : AABB{};

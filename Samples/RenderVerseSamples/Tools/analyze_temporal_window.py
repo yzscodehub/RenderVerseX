@@ -1366,8 +1366,8 @@ def _read_window(root, *, walkthrough=None, sampling_arm=None, camera_cuts=False
             unsigned(row["executedObjectIdHash"], "object hash", 1)
         if row["opaqueDraws"] is not None:
             unsigned(row["opaqueDraws"], "opaqueDraws")
-        if "vegetationVelocityDraws" in row:
-            unsigned(row["vegetationVelocityDraws"], "vegetationVelocityDraws")
+        if "windVelocityDraws" in row:
+            unsigned(row["windVelocityDraws"], "windVelocityDraws")
         jitter(row["jitterX"])
         jitter(row["jitterY"])
         require(row["image"] == name, f"Unexpected image name at tick {tick}")

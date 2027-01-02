@@ -162,7 +162,7 @@ namespace RVX
         uint64 velocityTargetGraphIdentity = 0;
         uint64 velocityTargetRecordingGeneration = 0;
         RHIFormat outputFormat = RHIFormat::Unknown;
-        uint32 vegetationVelocityDraws = 0;
+        uint32 windVelocityDraws = 0;
 
         [[nodiscard]] bool MatchesVelocityTarget(
             const RGTextureHandle& handle,

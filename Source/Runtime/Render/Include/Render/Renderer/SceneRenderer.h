@@ -944,7 +944,7 @@ namespace RVX
             RenderViewHistoryIdentity historyIdentity{};
             RenderTemporalJitter jitter{};
             Mat4 jitteredViewProjection = Mat4Identity();
-            Vec4 vegetationWind{0.0f};
+            Vec4 wind{0.0f};
         };
         std::optional<PendingTemporalPresentationState>
             m_pendingTemporalPresentationState;

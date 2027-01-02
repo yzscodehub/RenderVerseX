@@ -19,7 +19,7 @@
 
 #include "Include/NormalMapEncoding.hlsli"
 #include "Include/SurfaceMaterial.hlsli"
-#include "Include/NatureWind.hlsli"
+#include "Include/Wind.hlsli"
 #include "GPUDriven/GPUSceneRaster.hlsli"
 
 cbuffer ViewConstants : register(b0, space0)
@@ -27,9 +27,9 @@ cbuffer ViewConstants : register(b0, space0)
     float4x4 ViewProjection;
     // The common ViewConstants wind tail begins at register c33.
     float4 UnusedPrimaryViewConstants[29];
-    float4 CurrentVegetationWind;
-    float4 PreviousVegetationWind;
-    float4x4 PreviousVegetationViewProjection;
+    float4 CurrentWind;
+    float4 PreviousWind;
+    float4x4 PreviousWindViewProjection;
 };
 
 cbuffer ObjectConstants : register(b0, space1)
@@ -202,21 +202,21 @@ VSMaskedOutput VSMainMaskedRigid(VSMaskedRigidInput input)
 {
     const float4 localPosition = float4(input.Position, 1.0f);
     VSOutput velocity = BuildVelocityOutput(localPosition, localPosition);
-    if (RVXUsesVegetationWind(input.TexCoord1) &&
-        (RVXWindActive(CurrentVegetationWind) || RVXWindActive(PreviousVegetationWind)))
+    if (RVXBendsInWind(input.TexCoord1) &&
+        (RVXWindActive(CurrentWind) || RVXWindActive(PreviousWind)))
     {
         // Use the same affine rows and world offset as the depth and color
         // passes. The previous offset is a direction so it adds only the
         // displacement to the already composed previous object position.
         float4 currentWorld = RVXTransformRigidAffinePosition(
             World[0], World[1], World[2], input.Position);
-        currentWorld.xyz += RVXVegetationWindOffset(
-            input.Position, input.TexCoord1, CurrentVegetationWind);
-        const float3 previousOffset = RVXVegetationWindOffset(
-            input.Position, input.TexCoord1, PreviousVegetationWind);
+        // Plants do not travel, so the place now also gives the phase of the last frame.
+        const float3 place = currentWorld.xyz;
+        currentWorld.xyz += RVXWindOffset(place, input.TexCoord1, CurrentWind);
+        const float3 previousOffset = RVXWindOffset(place, input.TexCoord1, PreviousWind);
         velocity.CurrentClip = mul(ViewProjection, currentWorld);
         velocity.PreviousClip += mul(
-            PreviousVegetationViewProjection, float4(previousOffset, 0.0f));
+            PreviousWindViewProjection, float4(previousOffset, 0.0f));
         velocity.Position = velocity.CurrentClip;
     }
 

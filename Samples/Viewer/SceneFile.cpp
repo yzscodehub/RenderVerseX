@@ -2,6 +2,7 @@
 
 #include "Core/Hash/SHA256.h"
 #include "Geometry/Asset/Mesh.h"
+#include "RenderContracts/RenderFrameValidation.h"
 
 #include <nlohmann/json.hpp>
 
@@ -205,12 +206,12 @@ namespace
 
                 const Quat turn = QuatFromEuler(
                     Vec3(radians(objectRotation.x), radians(objectRotation.y), radians(objectRotation.z)));
-                m_nodes.push_back({{"mesh",
-                                    GetMesh(ReadText(Pick(shapes, seed, index, 7), where + ".shape"),
-                                            GetMaterial(material, where + ".material"), where)},
-                                   {"translation", ToJson(objectPosition)},
-                                   {"rotation", Json::array({turn.x, turn.y, turn.z, turn.w})},
-                                   {"scale", ToJson(objectScale)}});
+                const std::string shape = ReadText(Pick(shapes, seed, index, 7), where + ".shape");
+                m_nodes.push_back(
+                    {{"mesh", GetMesh(shape, GetMaterial(material, shape == "grass", where + ".material"), where)},
+                     {"translation", ToJson(objectPosition)},
+                     {"rotation", Json::array({turn.x, turn.y, turn.z, turn.w})},
+                     {"scale", ToJson(objectScale)}});
             }
         }
 
@@ -300,10 +301,12 @@ namespace
             return m_namedMaterials[name];
         }
 
-        [[nodiscard]] size_t GetMaterial(const Json& source, const std::string& where)
+        /** Plants are drawn with a cutout material that shows both sides of a leaf. */
+        [[nodiscard]] size_t GetMaterial(const Json& source, bool plant, const std::string& where)
         {
             const Json material = Resolve(source, where);
-            const auto known = m_materialIndices.find(material.dump());
+            const std::string key = (plant ? "plant " : "") + material.dump();
+            const auto known = m_materialIndices.find(key);
             if (known != m_materialIndices.end())
                 return known->second;
 
@@ -318,8 +321,11 @@ namespace
                              {"metallicFactor", ReadNumber(material, "metallic", 0.0f, where)},
                              {"roughnessFactor", ReadNumber(material, "roughness", 0.5f, where)}}},
                            {"emissiveFactor", ToJson(ReadColor(material, "emissive", Vec3(0.0f), where))},
-                           {"alphaMode", alpha < 1.0f ? "BLEND" : "OPAQUE"},
-                           {"doubleSided", ReadBool(material, "doubleSided", false, where)}};
+                           {"alphaMode",
+                            plant              ? "MASK"
+                                : alpha < 1.0f ? "BLEND"
+                                               : "OPAQUE"},
+                           {"doubleSided", plant || ReadBool(material, "doubleSided", false, where)}};
             const auto extend = [&](const char* extension, const char* field, const char* name)
             {
                 if (!material.contains(name))
@@ -344,7 +350,7 @@ namespace
 
             const size_t index = m_materialIndices.size();
             m_gltf["materials"].push_back(std::move(result));
-            m_materialIndices.emplace(material.dump(), index);
+            m_materialIndices.emplace(key, index);
             return index;
         }
 
@@ -356,13 +362,13 @@ namespace
                 return known->second;
             const Shape& geometry = GetShape(shape, where);
             const size_t index = m_meshIndices.size();
+            Json attributes = {
+                {"POSITION", geometry.position}, {"NORMAL", geometry.normal}, {"TEXCOORD_0", geometry.uv}};
+            if (geometry.marks)
+                attributes["TEXCOORD_1"] = *geometry.marks;
             m_gltf["meshes"].push_back(
                 {{"primitives",
-                  Json::array(
-                      {{{"attributes",
-                         {{"POSITION", geometry.position}, {"NORMAL", geometry.normal}, {"TEXCOORD_0", geometry.uv}}},
-                        {"indices", geometry.index},
-                        {"material", material}}})}});
+                  Json::array({{{"attributes", attributes}, {"indices", geometry.index}, {"material", material}}})}});
             m_meshIndices.emplace(key, index);
             return index;
         }
@@ -373,7 +379,60 @@ namespace
             size_t normal = 0;
             size_t uv = 0;
             size_t index = 0;
+            /** Second UV set, see Wind.hlsli. */
+            std::optional<size_t> marks;
         };
+
+        /** Curved blades that grow from one spot. Each bends in the wind from its root to its tip. */
+        [[nodiscard]] static Mesh::Ptr CreateGrass()
+        {
+            constexpr uint32 Blades = 18;
+            constexpr uint32 Steps = 6;
+            std::vector<Vec3> positions;
+            std::vector<Vec3> normals;
+            std::vector<Vec2> uvs;
+            std::vector<Vec2> marks;
+            std::vector<uint32> indices;
+            for (uint32 blade = 0; blade < Blades; ++blade)
+            {
+                const auto random = [blade](uint64 channel) { return Random(7, blade, channel); };
+                const float32 angle = (static_cast<float32>(blade) + random(0)) / Blades * 2.0f * glm::pi<float32>();
+                const Vec3 out(std::cos(angle), 0.0f, std::sin(angle));
+                const Vec3 side(-out.z, 0.0f, out.x);
+                const float32 height = 0.55f + 0.45f * random(1);
+                const float32 lean = 0.12f + 0.28f * random(2);
+                const Vec3 root = out * (0.06f * random(3)) - Vec3(0.0f, 0.5f, 0.0f);
+                const auto first = static_cast<uint32>(positions.size());
+                for (uint32 step = 0; step <= Steps; ++step)
+                {
+                    const float32 t = static_cast<float32>(step) / Steps;
+                    const Vec3 middle = root + out * (lean * t * t) + Vec3(0.0f, height * t * (1.0f - 0.15f * t), 0.0f);
+                    const Vec3 along = out * (2.0f * lean * t) + Vec3(0.0f, height * (1.0f - 0.3f * t), 0.0f);
+                    const Vec3 normal = normalize(cross(side, along));
+                    const float32 halfWidth = 0.016f * (1.0f - t * t) + 0.0015f;
+                    for (const float32 edge : {-1.0f, 1.0f})
+                    {
+                        positions.push_back(middle + side * (edge * halfWidth));
+                        normals.push_back(normal);
+                        uvs.push_back(Vec2(edge * 0.5f + 0.5f, 1.0f - t));
+                        marks.push_back(Vec2(-32768.0f, t));
+                    }
+                    if (step < Steps)
+                    {
+                        const uint32 corner = first + step * 2;
+                        for (const uint32 offset : {0u, 1u, 2u, 2u, 1u, 3u})
+                            indices.push_back(corner + offset);
+                    }
+                }
+            }
+            auto mesh = std::make_shared<Mesh>();
+            mesh->SetPositions(positions);
+            mesh->SetNormals(normals);
+            mesh->SetUVs(uvs);
+            mesh->SetUVs(marks, VertexBufferNames::UV1);
+            mesh->SetIndices(indices);
+            return mesh;
+        }
 
         /** Every shape fits a unit cube around the origin. */
         [[nodiscard]] const Shape& GetShape(const std::string& name, const std::string& where)
@@ -390,8 +449,10 @@ namespace
                 mesh = MeshFactory::CreateCylinder(48, 1.0f);
             else if (name == "plane")
                 mesh = MeshFactory::CreatePlane(1.0f, 1.0f);
+            else if (name == "grass")
+                mesh = CreateGrass();
             else
-                Fail(where + ".shape", "expected sphere, box, cylinder or plane, not '" + name + "'");
+                Fail(where + ".shape", "expected sphere, box, cylinder, plane or grass, not '" + name + "'");
 
             const size_t vertexCount = mesh->GetVertexCount();
             const auto* positions =
@@ -431,6 +492,8 @@ namespace
             shape.normal = AddAccessor(normals, vertexCount * 12, vertexCount, "VEC3", 5126);
             shape.uv = AddAccessor(uvs, vertexCount * 8, vertexCount, "VEC2", 5126);
             shape.index = AddAccessor(indices.data(), indices.size() * 4, indices.size(), "SCALAR", 5125);
+            if (const auto* marks = mesh->GetAttribute(VertexBufferNames::UV1))
+                shape.marks = AddAccessor(marks->GetData(), vertexCount * 8, vertexCount, "VEC2", 5126);
             return m_shapes.emplace(name, shape).first->second;
         }
 
@@ -654,7 +717,7 @@ namespace
         const std::string where = "settings";
         CheckNames(node, where,
                    {"ev100", "antialiasing", "bloom", "ambientOcclusion", "reflections", "shadowDistance", "contrast",
-                    "saturation"});
+                    "saturation", "wind"});
         scene.postProcess.exposureSettings.manualEV100 = ReadNumber(node, "ev100", 0.0f, where);
         scene.postProcess.enableBloom = node.contains("bloom");
         scene.postProcess.bloomIntensity = ReadNumber(node, "bloom", 0.0f, where);
@@ -663,6 +726,17 @@ namespace
         scene.postProcess.colorGradingContrast = ReadNumber(node, "contrast", 1.0f, where);
         scene.postProcess.colorGradingSaturation = ReadNumber(node, "saturation", 1.0f, where);
         scene.shadows.maxDistance = ReadNumber(node, "shadowDistance", 60.0f, where);
+        if (node.contains("wind"))
+        {
+            const Json& wind = node["wind"];
+            const std::string windWhere = where + ".wind";
+            CheckNames(wind, windWhere, {"direction", "strength"});
+            if (wind.contains("direction"))
+                scene.wind.direction = ReadVec2(wind["direction"], windWhere + ".direction");
+            scene.wind.strength = ReadNumber(wind, "strength", 0.5f, windWhere);
+            if (!IsValidRenderWindSettings(scene.wind))
+                Fail(windWhere, "needs a direction and a strength from 0 to 1");
+        }
         const std::string antialiasing =
             node.contains("antialiasing") ? ReadText(node["antialiasing"], where + ".antialiasing") : "taa";
         if (antialiasing == "taa")

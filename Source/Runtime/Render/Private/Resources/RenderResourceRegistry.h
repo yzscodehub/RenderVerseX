@@ -66,23 +66,36 @@ namespace RVX
         RHIBufferAccessSnapshot trianglesAccess{};
     };
 
+    /** @brief What a part of a mesh says about itself in the second UV set. Wind.hlsli lists the values. */
+    struct MeshSurfaceMarks
+    {
+        bool foliage = false;
+        /** Foliage of which at least one vertex moves. */
+        bool bends = false;
+        bool ground = false;
+    };
+
     struct RenderMeshResourceData
     {
         std::vector<RenderOwnedBuffer> buffers;
         MeshUploadCreateInfo createInfo;
         std::vector<MeshUploadSubmesh> submeshes;
-        // Derived from the exact indexed UV1 stream at upload, never from a
-        // material's request for a second texture coordinate set.
-        std::vector<uint8> vegetationWindSubmeshes;
+        /** One entry for each submesh up to the last one with a mark. */
+        std::vector<MeshSurfaceMarks> surfaceMarks;
         // Computed from the exact uploaded positions. Declared import bounds
         // alone may be stale after a vertex edit. Invalid means no rejection.
         AABB uploadedPositionBounds{};
         std::optional<VirtualGeometryUpload> virtualGeometry;
         uint64 cookedRasterOrderKey = 0;
 
-        [[nodiscard]] bool HasVegetationWindWeights(uint32 index) const noexcept
+        [[nodiscard]] MeshSurfaceMarks GetSurfaceMarks(uint32 submeshIndex) const noexcept
         {
-            return index < vegetationWindSubmeshes.size() && vegetationWindSubmeshes[index] != 0;
+            return submeshIndex < surfaceMarks.size() ? surfaceMarks[submeshIndex] : MeshSurfaceMarks{};
+        }
+
+        [[nodiscard]] bool BendsInWind(uint32 submeshIndex) const noexcept
+        {
+            return GetSurfaceMarks(submeshIndex).bends;
         }
 
         /** Local exit geometry proven from the committed submesh's indexed position stream. */

@@ -872,7 +872,7 @@ namespace
                 frame.clusteredLightingActiveClusters;
             features.textureIBLEnabled = ibl.textureIBLEnabled;
             features.stationaryRasterCoverage = frame.stationaryRasterCoverage;
-            features.vegetationVelocityDraws = frame.vegetationVelocityDraws;
+            features.windVelocityDraws = frame.windVelocityDraws;
             features.environmentIBL.requested = ibl.requested;
             features.environmentIBL.enabled = ibl.textureIBLEnabled;
             features.environmentIBL.prefilteredMipLevels =
