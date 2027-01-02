@@ -5,6 +5,7 @@
 #include "../Include/Exposure.hlsli"
 #include "../Include/FroxelDepth.hlsli"
 #include "../Include/ScreenReflection.hlsli"
+#include "../Include/ScreenRefraction.hlsli"
 
 static const uint MaxWaves = 8;
 static const uint MaxRipples = 8;
@@ -127,13 +128,9 @@ Targets PSMain(VertexOutput input)
     const float waterDepth = LinearDepth(uv, input.position.z);
     const float straightThickness = max(LinearDepth(uv, SceneDepth.Load(int3(input.position.xy, 0)).r) - waterDepth, 0.0f);
     const float2 bend = normal.xz * ShallowColorAndRefraction.w * saturate(straightThickness) / max(waterDepth, 0.5f);
-    float2 behindUV = saturate(uv + bend);
-    float thickness = LinearDepth(behindUV, SceneDepth.Load(int3(behindUV / InverseExtentAndColorUV.xy, 0)).r) - waterDepth;
-    if (thickness < 0.0f)
-    {
-        behindUV = uv;
-        thickness = straightThickness;
-    }
+    const float2 behindUV = RVXLimitRefraction(SceneDepth, InverseProjection, InverseExtentAndColorUV.xy, uv, uv + bend, waterDepth);
+    const float thickness =
+        max(LinearDepth(behindUV, SceneDepth.Load(int3(behindUV / InverseExtentAndColorUV.xy, 0)).r) - waterDepth, 0.0f);
     const float3 behind = SceneColor.SampleLevel(LinearClamp, behindUV + InverseExtentAndColorUV.zw, 0.0f).rgb;
     const float3 transmission = exp(-AbsorptionAndEnvironment.xyz * thickness);
     const float3 waterColor = lerp(ShallowColorAndRefraction.xyz, DeepColorAndFoam.xyz,

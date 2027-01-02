@@ -293,11 +293,6 @@ target_link_libraries(RVX_RenderWater PUBLIC
 )
 add_library(RVX::RenderWater ALIAS RVX_RenderWater)
 
-add_library(RVX_RenderNature STATIC Private/Nature/RiverRenderer.cpp)
-rvx_configure_render_component(RVX_RenderNature)
-target_link_libraries(RVX_RenderNature PUBLIC RVX::RenderFoundation RVX::RenderGraph)
-add_library(RVX::RenderNature ALIAS RVX_RenderNature)
-
 add_library(RVX_RenderRayTracing STATIC)
 target_sources(RVX_RenderRayTracing PRIVATE
     Private/RayTracing/CoatFilter.cpp
@@ -369,7 +364,6 @@ target_link_libraries(RVX_RenderComposition PUBLIC
     RVX::RenderPostProcess
     RVX::RenderParticles
     RVX::RenderWater
-    RVX::RenderNature
     RVX::RenderRayTracing
 )
 add_library(RVX::RenderComposition ALIAS RVX_RenderComposition)
@@ -427,11 +421,6 @@ rvx_register_module_target(
     TARGET RVX_RenderParticles
     MODULE Render
     ALIASES RVX::RenderParticles
-)
-rvx_register_module_target(
-    TARGET RVX_RenderNature
-    MODULE Render
-    ALIASES RVX::RenderNature
 )
 rvx_register_module_target(
     TARGET RVX_RenderWater

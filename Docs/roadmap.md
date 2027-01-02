@@ -67,29 +67,13 @@
 | 4.8 | 水和粒子改用模块接口，完成水岸、火与烟两个场景，修正粒子和玻璃的先后顺序 | 已完成 |
 | 4.9 | 依赖按用途拆分：运行时、开发工具、样例、测试。[简化检查规则](decisions/0012-simpler-gates.md) | 已完成 |
 | 4.10 | 风和地表归入核心的材质，不做成模块。新增 `wind` 场景 | 已完成 |
-| 4.11 | 河流并入水模块，去掉 `Nature` 模块 | 未开始 |
+| 4.11 | 河流并入水模块，去掉 `Nature` 模块。新增 `river` 场景。顺带修复：关掉 TAA 时模块画不出来，开着时把水、粒子和草当成静止的 | 已完成 |
 | 4.12 | 一次删掉旧的固定通道和只用它们的样例 | 未开始 |
 | 4.13 | 收尾：更新架构总览、更新基线、开 PR | 未开始 |
 
 测试和它检验的代码一起删除。取证代码还在渲染模块里，所以它的单元测试留到 5.4 和 6.4。
 
-剩下的几项按编号顺序做，每项一个提交。
-
-### 4.11 河流
-
-河流和水的折射、吸收、反射和泡沫是同一套算法，现在各写了一份。
-
-1. 水模块增加片段 `Water::River`：中心线放在只读的共享数据块里，另有流速和颜色。
-   `BuildRiverCenterline` 和它的测试一起移过来。
-2. `Render/Private/Nature/RiverRenderer` 改写成水模块里的 `IRenderFeature`，写法参照 `WaterRenderFeature.cpp`。
-   输入用 `SceneInputs`，屏幕空间反射用 `ScreenReflection.hlsli`。支持多条河，现在只允许一条。
-3. 先让新旧两种画法渲染同一条河，逐像素比较，一致后再改进。水接入时用过这个办法。
-4. 场景文件增加 `rivers`，新增场景 `river`。
-5. 峡谷样例改用新接口。它的素材还没下载，见第 6 步，所以只能保证编译通过。
-6. `BuildLandscapeLods` 只有峡谷样例在用，移到样例里。`NatureScene` 发布的植被和地表数据已经没有人读，直接去掉。
-7. 删除 `Source/Runtime/Nature`、`RVX_RenderNature` 和它们在 `cmake/modules.json` 里的登记。
-
-**完成标志：** `river` 在延迟、前向和 Vulkan 上画面一致，`waterside` 不变。
+剩下的两项按编号顺序做，每项一个提交。
 
 ### 4.12 删除旧通道
 
@@ -98,7 +82,7 @@
 | 位置 | 删除的内容 |
 | --- | --- |
 | RenderContracts | `FeatureChannelContracts.h`、`FeatureRenderSnapshot.h`、粒子、水、地形和植被的 `*RenderSnapshot.h`、`RenderFeatureChannelRegistry`，`RenderSceneUpdate` 里对应的增删消息 |
-| Scene | `SceneFeatureSnapshotStore`、`Publish*FeatureSnapshot`、各个 `*RuntimeTag`、`CleanupDomain` 里的粒子、水和地形 |
+| Scene | `SceneFeatureSnapshotStore`、`Publish*FeatureSnapshot`、`CanAttachNatureFeaturePublisher`、各个 `*RuntimeTag`、`CleanupDomain` 里的粒子、水和地形 |
 | RenderExtraction | 提取器和 `EcsFrozenSceneBridge` 里对应的部分 |
 | Render | `RenderSceneDatabase` 里对应的存储、`WaterFeaturePass`、`ParticleFeaturePass`、`ParticleBillboardDrawPlan`、只给粒子用的加权混合，以及旧着色器 |
 | Engine | `WorldEcsRuntimeComposition` 里创建和收尾粒子、水的部分，`WorldFeatureConfig` 的开关 |

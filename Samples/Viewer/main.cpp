@@ -278,6 +278,13 @@ namespace
                 desc.localTransform.translation = water.position;
                 Spawn(desc, water.surface);
             }
+            for (const SceneRiver& river : scene.rivers)
+            {
+                SceneECS::RuntimeEntityDesc desc;
+                desc.localTransform.translation = river.position;
+                desc.localTransform.rotation = QuatFromEuler(Vec3(0.0f, radians(river.yaw), 0.0f));
+                Spawn(desc, river.river);
+            }
 
             const auto runtime = m_world->GetSceneEcsRuntime().GetSceneRuntimeId();
             std::string error;

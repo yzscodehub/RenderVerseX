@@ -2,10 +2,9 @@
 
 #include "RHI/RHIDevice.h"
 #include "Render/Features/SceneInputs.h"
-#include "Render/PipelineCache.h"
 #include "Render/Renderer/RenderClipConvention.h"
 #include "Render/Renderer/ViewData.h"
-#include "ShaderContracts/ShaderProgramProvider.h"
+#include "SurfaceRenderer.h"
 
 #include <algorithm>
 #include <array>
@@ -19,11 +18,8 @@ namespace RVX::Water
 {
 namespace
 {
-    constexpr uint32 MaxSurfaces = 64;
     /** Squares along one side of the grid that all surfaces share. */
     constexpr uint32 GridResolution = 64;
-    /** Room for the constants of one surface. Constant buffers start at multiples of 256 bytes. */
-    constexpr uint32 ConstantsStride = 1024;
 
     struct Ripple
     {
@@ -63,48 +59,25 @@ namespace
         std::array<Vec4, MaxWaves> waveSteepnessNumberPhase{};
         std::array<Vec4, Ripples.size()> ripples{};
     };
-    static_assert(sizeof(Constants) <= ConstantsStride);
+    static_assert(sizeof(Constants) <= SurfaceRenderer::ConstantsStride);
 
-    [[nodiscard]] bool Upload(RHIBuffer& buffer, const void* data, size_t byteCount)
+    [[nodiscard]] SurfaceRenderer::Desc GetDesc()
     {
-        RHIMappedWriteAccess access = buffer.MapWriteRange(0, byteCount);
-        if (!access.IsValid())
-        {
-            return false;
-        }
-        std::memcpy(access.GetData(), data, byteCount);
-        return buffer.CommitMappedWriteRange(std::move(access)).IsPublished();
+        SurfaceRenderer::Desc desc{.name = "Water", .shader = "Water/Water.hlsl"};
+        desc.inputLayout.AddElement("POSITION", RHIFormat::RG32_FLOAT);
+        return desc;
     }
 
     class WaterRenderFeature final : public IRenderFeature
     {
     public:
         explicit WaterRenderFeature(const RenderFeatureServices& services)
-            : m_id(services.id),
-              m_device(services.device),
-              m_pipelineCache(services.pipelineCache),
-              m_reverseZ(services.reverseZ)
+            : m_device(services.device), m_reverseZ(services.reverseZ), m_surfaces(services, GetDesc())
         {
-            m_problem = CreatePipeline(services.shaderPrograms);
-            if (m_problem.empty() && !CreateGrid())
-            {
-                m_problem = "the grid could not be created";
-            }
+            CreateGrid();
         }
 
-        RenderFeatureDescriptor Describe() const override
-        {
-            RenderFeatureDescriptor descriptor;
-            descriptor.featureId = m_id;
-            descriptor.name = "Water";
-            descriptor.phase = RenderFeaturePhase::Translucency;
-            descriptor.consumedResources = {{PreTranslucencyOutputs::ResourceId, PreTranslucencyOutputs::SchemaVersion},
-                                            {SceneDepthSnapshot::ResourceId, SceneDepthSnapshot::SchemaVersion}};
-            descriptor.optionalRecipes = ToMask(RenderPipelineRecipe::ForwardStandard) |
-                ToMask(RenderPipelineRecipe::DeferredQuality) | ToMask(RenderPipelineRecipe::HybridRayTracing);
-            descriptor.fallbackPolicy = RenderFeatureFallbackPolicy::Skip;
-            return descriptor;
-        }
+        RenderFeatureDescriptor Describe() const override { return m_surfaces.Describe(); }
 
         void Prepare(const RenderFeatureContext& context) override
         {
@@ -113,7 +86,7 @@ namespace
             m_items.clear();
             for (const RenderChannelItem<WaterRenderItem>& item : context.channels.Get<WaterRenderItem>())
             {
-                if (item.value.surface.size.x > 0.0f && m_items.size() < MaxSurfaces)
+                if (item.value.surface.size.x > 0.0f && m_items.size() < SurfaceRenderer::MaxItems)
                 {
                     m_items.push_back(item.value);
                 }
@@ -122,183 +95,26 @@ namespace
 
         RenderFeatureReadiness ResolveReadiness() const override
         {
-            RenderFeatureReadiness readiness;
-            readiness.compiled = true;
-            readiness.hardwareSupported = true;
-            readiness.implementationSupported = true;
-            readiness.pipelineReady = m_problem.empty();
-            readiness.inputsReady = !m_items.empty() && m_view != nullptr;
-            readiness.diagnostic = m_problem;
-            return readiness;
+            return m_surfaces.GetReadiness(!m_items.empty() && m_view != nullptr && m_grid.vertices && m_grid.indices);
         }
 
         bool NeedsSceneDepthSnapshot() const override { return !m_items.empty(); }
 
         void AddPasses(RenderFeatureGraphBuilder& builder, RenderGraphBlackboard& blackboard) override
         {
-            const auto* scene = blackboard.Require<PreTranslucencyOutputs>(m_id, Describe());
-            const auto* depthSnapshot = blackboard.Require<SceneDepthSnapshot>(m_id, Describe());
-            RHIBufferRef constants =
-                scene != nullptr ? WriteConstants(scene->opaqueSceneColorPyramid.rasterToColorUV) : RHIBufferRef{};
-            if (!constants || depthSnapshot == nullptr || !depthSnapshot->available)
-            {
-                return;
-            }
-
-            struct PassData
-            {
-                RGTextureViewHandle color;
-                RGTextureViewHandle reactiveMask;
-                RGTextureViewHandle depth;
-                SceneInputs inputs;
-            };
-            static_cast<void>(builder.AddPass<PassData>(
-                "Water", RenderGraphPassType::Graphics,
-                [this, constants, scene = *scene, depthSnapshot = *depthSnapshot](RenderGraphBuilder& graph,
-                                                                                  PassData& data)
-                {
-                    for (RefCounted* resource :
-                         {static_cast<RefCounted*>(constants.Get()), static_cast<RefCounted*>(m_vertices.Get()),
-                          static_cast<RefCounted*>(m_indices.Get()), static_cast<RefCounted*>(m_setLayout.Get()),
-                          static_cast<RefCounted*>(m_sampler.Get()), static_cast<RefCounted*>(m_pipeline.Get())})
-                    {
-                        static_cast<void>(graph.RetainSubmissionResource(Ref<RefCounted>(resource)));
-                    }
-                    const auto view = [&graph](RGTextureHandle texture, RHIFormat format, RHITextureViewType type)
-                    {
-                        RHITextureViewDesc desc{.format = format, .type = type};
-                        if (format == RHIFormat::D32_FLOAT)
-                        {
-                            desc.subresourceRange.aspect = RHITextureAspect::Depth;
-                        }
-                        return graph.CreateTextureView(texture, desc);
-                    };
-                    const RGAccessDesc draw = MakeRGAccessDesc(RHIResourceState::RenderTarget, RHIShaderStage::Pixel);
-                    data.color = graph.ReadWrite(
-                        view(scene.hdrSceneColor, RHIFormat::RGBA16_FLOAT, RHITextureViewType::RenderTarget), draw);
-                    data.reactiveMask = graph.ReadWrite(
-                        view(scene.reactiveMask, RHIFormat::R8_UNORM, RHITextureViewType::RenderTarget), draw);
-                    data.depth = graph.Read(
-                        view(scene.deviceDepth, RHIFormat::D32_FLOAT, RHITextureViewType::DepthStencil),
-                        MakeRGAccessDesc(RHIResourceState::DepthRead, RHIShaderStage::Vertex | RHIShaderStage::Pixel));
-                    data.inputs.Declare(graph, scene, depthSnapshot, *m_view);
-                },
-                [this, constants, view = m_view,
-                 count = static_cast<uint32>(m_items.size())](const PassData& data, RenderGraphPassContext& context)
-                { Draw(data, context, *view, constants, count); }));
+            m_surfaces.AddPass(builder, blackboard, m_view, std::vector(m_items.size(), m_grid),
+                               [this](size_t index, Vec2 rasterToColorUV, std::span<std::byte> block)
+                               {
+                                   const Constants constants = MakeConstants(m_items[index], rasterToColorUV);
+                                   std::memcpy(block.data(), &constants, sizeof(constants));
+                               });
         }
 
-        RenderFeatureExecutionReceipt CollectReceipt() const override { return {.featureId = m_id}; }
+        RenderFeatureExecutionReceipt CollectReceipt() const override { return {.featureId = m_surfaces.GetId()}; }
 
     private:
-        template<typename PassData>
-        void Draw(const PassData& data, RenderGraphPassContext& context, const ViewData& view,
-                  const RHIBufferRef& constants, uint32 count) const
-        {
-            RHITextureView* const color = context.GetTextureView(data.color);
-            RHITextureView* const reactiveMask = context.GetTextureView(data.reactiveMask);
-            RHITextureView* const depth = context.GetTextureView(data.depth);
-            const SceneInputs::Views scene = data.inputs.Resolve(context, m_pipelineCache);
-            if (color == nullptr || reactiveMask == nullptr || depth == nullptr || !scene.AreComplete())
-            {
-                context.MarkExecutionFailed("The water pass did not get its textures");
-                return;
-            }
-
-            RHIRenderPassDesc pass;
-            pass.AddColorAttachment(color, RHILoadOp::Load, RHIStoreOp::Store);
-            pass.AddColorAttachment(reactiveMask, RHILoadOp::Load, RHIStoreOp::Store);
-            pass.SetDepthStencil(depth, RHILoadOp::Load, RHIStoreOp::Store, 1.0f, 0);
-            pass.depthStencilAttachment.readOnly = true;
-            pass.SetRenderArea(0, 0, view.viewportWidth, view.viewportHeight);
-
-            RHICommandContext& commands = context.Commands();
-            commands.BeginRenderPass(pass);
-            commands.SetViewport(view.GetRHIViewport());
-            commands.SetScissor(view.GetRHIScissor());
-            commands.SetPipeline(m_pipeline.Get());
-            commands.SetVertexBuffer(0, m_vertices.Get());
-            commands.SetIndexBuffer(m_indices.Get(), RHIFormat::R32_UINT);
-            for (uint32 i = 0; i < count; ++i)
-            {
-                RHIDescriptorSetDesc setDesc;
-                setDesc.SetLayout(m_setLayout.Get())
-                    .BindBuffer(0, constants.Get(), uint64{i} * ConstantsStride, ConstantsStride)
-                    .BindTexture(1, scene.color)
-                    .BindTexture(2, scene.depth)
-                    .BindSampler(3, m_sampler.Get())
-                    .BindTexture(4, scene.volumetricLighting)
-                    .BindBuffer(5, scene.exposure)
-                    .BindTexture(6, scene.environment);
-                RHIDescriptorSetRef set = m_device.CreateDescriptorSet(setDesc);
-                if (!set || !context.RetainSubmissionResource(Ref<RefCounted>(set.Get())))
-                {
-                    context.MarkExecutionFailed("The water pass could not bind its textures");
-                    break;
-                }
-                commands.SetDescriptorSet(0, set.Get());
-                commands.DrawIndexed(GridResolution * GridResolution * 6, 1, 0, 0, 0);
-            }
-            commands.EndRenderPass();
-        }
-
-        /** Returns the problem, empty if there is none. */
-        [[nodiscard]] std::string CreatePipeline(IShaderProgramProvider& shaderPrograms)
-        {
-            constexpr RHIShaderStage Pixel = RHIShaderStage::Pixel;
-            RHIDescriptorSetLayoutDesc setLayout;
-            setLayout.AddBinding(0, RHIBindingType::UniformBuffer, RHIShaderStage::Vertex | Pixel);
-            setLayout.AddBinding(1, RHIBindingType::SampledTexture, Pixel);
-            setLayout.AddBinding(2, RHIBindingType::SampledTexture, Pixel);
-            setLayout.AddBinding(3, RHIBindingType::Sampler, Pixel);
-            setLayout.AddBinding(4, RHIBindingType::SampledTexture, Pixel);
-            setLayout.AddBinding(5, RHIBindingType::ShaderResourceBuffer, Pixel);
-            setLayout.AddBinding(6, RHIBindingType::SampledTexture, Pixel);
-            m_setLayout = m_device.CreateDescriptorSetLayout(setLayout);
-            m_pipelineLayout = m_device.CreatePipelineLayout({.setLayouts = {m_setLayout.Get()}});
-            m_sampler = m_device.CreateSampler(RHISamplerDesc::LinearClamp());
-
-            const auto load = [&](RHIShaderStage stage, const char* entryPoint)
-            {
-                const RHIBackendType backend = m_device.GetBackendType();
-                return shaderPrograms.Load(m_device,
-                                           {.logicalAssetId = "Water/Water.hlsl",
-                                            .stage = stage,
-                                            .entryPoint = entryPoint,
-                                            .backend = backend});
-            };
-            const ShaderProgramResult vertex = load(RHIShaderStage::Vertex, "VSMain");
-            const ShaderProgramResult pixel = load(Pixel, "PSMain");
-            if (!vertex.Succeeded() || !pixel.Succeeded())
-            {
-                return "the water shader did not load: " + vertex.diagnostic + pixel.diagnostic;
-            }
-            m_vertexShader = vertex.shader;
-            m_pixelShader = pixel.shader;
-
-            RHIGraphicsPipelineDesc desc;
-            desc.vertexShader = m_vertexShader.Get();
-            desc.pixelShader = m_pixelShader.Get();
-            desc.pipelineLayout = m_pipelineLayout.Get();
-            desc.inputLayout.AddElement("POSITION", RHIFormat::RG32_FLOAT);
-            desc.rasterizerState = RHIRasterizerState::NoCull();
-            desc.depthStencilState = RHIDepthStencilState::ReadOnly();
-            desc.depthStencilState.depthCompareOp = m_reverseZ ? RHICompareOp::GreaterEqual : RHICompareOp::LessEqual;
-            desc.blendState.independentBlendEnable = true;
-            // The shader already mixes the water with what lies behind it.
-            desc.blendState.renderTargets[0] = RHIRenderTargetBlendState::Opaque();
-            desc.blendState.renderTargets[1] = RHIRenderTargetBlendState::Additive();
-            desc.numRenderTargets = 2;
-            desc.renderTargetFormats[0] = RHIFormat::RGBA16_FLOAT;
-            desc.renderTargetFormats[1] = RHIFormat::R8_UNORM;
-            desc.depthStencilFormat = RHIFormat::D32_FLOAT;
-            desc.debugName = "Water";
-            m_pipeline = m_device.CreateGraphicsPipeline(desc);
-            return m_pipeline && m_sampler ? "" : "the water pipeline could not be created";
-        }
-
         /** A flat square with sides of one meter around the origin. */
-        [[nodiscard]] bool CreateGrid()
+        void CreateGrid()
         {
             constexpr uint32 Stride = GridResolution + 1;
             std::vector<Vec2> vertices;
@@ -318,40 +134,9 @@ namespace
                     }
                 }
             }
-            const size_t vertexBytes = vertices.size() * sizeof(Vec2);
-            const size_t indexBytes = indices.size() * sizeof(uint32);
-            m_vertices = m_device.CreateBuffer({.size = vertexBytes,
-                                                .usage = RHIBufferUsage::Vertex,
-                                                .memoryType = RHIMemoryType::Upload,
-                                                .stride = sizeof(Vec2),
-                                                .debugName = "Water.Vertices"});
-            m_indices = m_device.CreateBuffer({.size = indexBytes,
-                                               .usage = RHIBufferUsage::Index,
-                                               .memoryType = RHIMemoryType::Upload,
-                                               .stride = sizeof(uint32),
-                                               .debugName = "Water.Indices"});
-            return m_vertices && m_indices && Upload(*m_vertices, vertices.data(), vertexBytes) &&
-                Upload(*m_indices, indices.data(), indexBytes);
-        }
-
-        /** Each frame in flight has its own buffer. Returns nothing if the upload failed. */
-        [[nodiscard]] RHIBufferRef WriteConstants(Vec2 rasterToColorUV)
-        {
-            RHIBufferRef& buffer = m_constants[m_device.GetCurrentFrameIndex() % m_constants.size()];
-            if (!buffer)
-            {
-                buffer = m_device.CreateBuffer({.size = uint64{MaxSurfaces} * ConstantsStride,
-                                                .usage = RHIBufferUsage::Constant,
-                                                .memoryType = RHIMemoryType::Upload,
-                                                .debugName = "Water.Constants"});
-            }
-            std::vector<std::byte> bytes(m_items.size() * ConstantsStride);
-            for (size_t i = 0; i < m_items.size(); ++i)
-            {
-                const Constants constants = MakeConstants(m_items[i], rasterToColorUV);
-                std::memcpy(bytes.data() + i * ConstantsStride, &constants, sizeof(constants));
-            }
-            return buffer && Upload(*buffer, bytes.data(), bytes.size()) ? buffer : RHIBufferRef{};
+            m_grid.vertices = m_surfaces.CreateFilledBuffer<Vec2>(RHIBufferUsage::Vertex, vertices, "Water.Vertices");
+            m_grid.indices = m_surfaces.CreateFilledBuffer<uint32>(RHIBufferUsage::Index, indices, "Water.Indices");
+            m_grid.count = static_cast<uint32>(indices.size());
         }
 
         [[nodiscard]] Constants MakeConstants(const WaterRenderItem& item, Vec2 rasterToColorUV) const
@@ -401,21 +186,11 @@ namespace
             return constants;
         }
 
-        RenderFeatureId m_id;
         IRHIDevice& m_device;
-        PipelineCache& m_pipelineCache;
         bool m_reverseZ = false;
-        std::string m_problem;
-
-        RHIDescriptorSetLayoutRef m_setLayout;
-        RHIPipelineLayoutRef m_pipelineLayout;
-        RHIShaderRef m_vertexShader;
-        RHIShaderRef m_pixelShader;
-        RHISamplerRef m_sampler;
-        RHIPipelineRef m_pipeline;
-        RHIBufferRef m_vertices;
-        RHIBufferRef m_indices;
-        std::array<RHIBufferRef, RVX_MAX_FRAME_COUNT> m_constants;
+        SurfaceRenderer m_surfaces;
+        /** All surfaces share it. */
+        SurfaceRenderer::Item m_grid;
 
         // The current frame.
         std::shared_ptr<const ViewData> m_view;

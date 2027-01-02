@@ -8,7 +8,6 @@
 #include "Features/DefaultRenderPassBundle.h"
 #include "Features/OpaqueSceneColorPyramidBuilder.h"
 #include "Features/SceneDepthSnapshotBuilder.h"
-#include "Nature/RiverRenderer.h"
 #include "RayTracing/SceneGICaptureRequest.h"
 #include "RenderContracts/FeatureRenderSnapshot.h"
 
@@ -1704,8 +1703,6 @@ void DeferredForwardSpecialFeatureAdapter::AddPasses(
     const auto* transmissionPass = m_passBundle->FindPass<TransparentPass>();
     const RenderPassStatus transmissionStatus = transmissionPass != nullptr
         ? transmissionPass->GetStatus() : RenderPassStatus{};
-    const auto* featureSnapshot = m_preparedContext.snapshotInputs.GetSnapshot();
-    const bool riverRequested = featureSnapshot && !featureSnapshot->rivers.empty();
     SceneDepthSnapshotDemand depthDemand =
         ResolveSceneDepthSnapshotDemand(
             waterRequirements.depthSnapshotRequired,
@@ -1717,7 +1714,7 @@ void DeferredForwardSpecialFeatureAdapter::AddPasses(
             HasThinTransmissionDraws(postLightingContext),
             transmissionStatus.requestedEnabled && transmissionStatus.supported &&
                 transmissionStatus.enabled);
-    if (riverRequested || blackboard.IsSceneDepthSnapshotRequested())
+    if (blackboard.IsSceneDepthSnapshotRequested())
     {
         depthDemand.requested = depthDemand.required = true;
     }
@@ -1854,18 +1851,6 @@ void DeferredForwardSpecialFeatureAdapter::AddPasses(
         return;
     }
 
-    if (riverRequested)
-    {
-        auto* river = m_passBundle->GetRiverRenderer();
-        translucencyContext.view.colorTarget = finalSceneColor;
-        if (!river || !river->Record(builder, translucencyContext, featureSnapshot->rivers, failure))
-        {
-            SetCompositionFailure(river ? failure : "Missing river renderer");
-            return;
-        }
-        ++m_lastPassChainStats.graphPassCount;
-        m_lastPassChainStats.graphPassNames.emplace_back("RiverSurface");
-    }
     PreTranslucencyOutputs outputs;
     outputs.provenance = builder.GetProvenance();
     outputs.frameIdentity = m_preparedContext.frameIdentity;

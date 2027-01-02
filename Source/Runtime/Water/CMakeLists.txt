@@ -15,6 +15,9 @@ target_sources(RVX_Water PRIVATE
     Include/Water/Water.h
     Include/Water/WaterTypes.h
     Private/GerstnerSurface.cpp
+    Private/River.cpp
+    Private/RiverRenderFeature.cpp
+    Private/SurfaceRenderer.cpp
     Private/WaterModule.cpp
     Private/WaterRenderFeature.cpp
     Private/WaterSurface.cpp

@@ -8,6 +8,9 @@
 #include "Scene/ECS/Fragments.h"
 #include "Scene/ECS/RenderFragments.h"
 #include "Scenes/GorgeLayout.h"
+#include "Scenes/GorgeTerrainLod.h"
+#include "Water/River.h"
+#include "Water/WaterModule.h"
 
 #include <algorithm>
 #include <cmath>
@@ -18,7 +21,6 @@ namespace RVX
 {
 namespace
 {
-    constexpr uint32 RVX_GORGE_SEED = 3461;
     using Gorge::RVX_GORGE_WALK_SPEED;
     constexpr float RVX_LOD_CAMERA_REFRESH_DISTANCE = 0.5f;
     const AABB GorgeBounds(Vec3(-128.0f, -8.0f, -128.0f), Vec3(128.0f, 100.0f, 128.0f));
@@ -176,6 +178,13 @@ SampleWorldRequirements RainfallGorgeSample::GetWorldRequirements() const
     return MakeRenderShowcaseWorldRequirements();
 }
 
+std::vector<std::unique_ptr<IModule>> RainfallGorgeSample::CreateModules() const
+{
+    std::vector<std::unique_ptr<IModule>> modules;
+    modules.push_back(std::make_unique<Water::WaterModule>());
+    return modules;
+}
+
 bool RainfallGorgeSample::Setup(SampleContext& context, std::string& outError)
 {
     m_error.clear();
@@ -187,7 +196,7 @@ bool RainfallGorgeSample::Setup(SampleContext& context, std::string& outError)
     m_terrainChunks.fill(ECS::EntityHandle::Invalid());
     m_activeLodLevels.clear();
     m_terrainReady = false;
-    m_natureAttached = false;
+    m_riverCreated = false;
     if (!ValidatePackageLayout(context.options.modelPath, outError))
     {
         return false;
@@ -320,8 +329,7 @@ bool RainfallGorgeSample::SelectTerrainLods(SampleContext& context, const Vec3& 
         return true;
     }
     std::vector<uint8> levels;
-    if (!Nature::BuildLandscapeLods(GorgeBounds, RVX_CHUNKS_PER_AXIS,
-                                    cameraPosition, m_cinematic, levels))
+    if (!Gorge::SelectTerrainLevels(GorgeBounds, RVX_CHUNKS_PER_AXIS, cameraPosition, m_cinematic, levels))
     {
         return false;
     }
@@ -354,25 +362,18 @@ bool RainfallGorgeSample::SelectTerrainLods(SampleContext& context, const Vec3& 
     return true;
 }
 
-bool RainfallGorgeSample::StartNature(SampleContext& context)
+bool RainfallGorgeSample::CreateRiver(SampleContext& context)
 {
-    const SceneECS::SceneEntityRef source =
-        context.sceneLifetime.CreateAndAdoptWithFragments({}, SceneECS::NatureRuntimeTag{});
-    if (!source.IsValid())
+    Water::River river{.speed = Gorge::RVX_GORGE_RIVER_SPEED, .color = Gorge::RVX_GORGE_RIVER_TINT};
+    for (const Vec4& point : Gorge::RVX_GORGE_PROFILE)
     {
-        return false;
+        if (river.pointCount == Water::MaxRiverPoints)
+        {
+            return false;
+        }
+        river.points[river.pointCount++] = {.position = Vec3(point), .halfWidth = point.w};
     }
-    const Nature::NatureSceneDesc desc{
-        .seed = RVX_GORGE_SEED,
-        .worldBounds = GorgeBounds,
-        .riverProfile = Gorge::RVX_GORGE_PROFILE,
-        .vegetationDensity = 1.0f,
-        .wind = Gorge::RVX_GORGE_WIND,
-        .riverSpeed = Gorge::RVX_GORGE_RIVER_SPEED,
-        .riverTint = Gorge::RVX_GORGE_RIVER_TINT,
-        .cinematic = m_cinematic
-    };
-    return m_nature.Attach(context.scene, source, desc);
+    return Water::FindProblem(river).empty() && context.sceneLifetime.CreateAndAdoptWithFragments({}, river).IsValid();
 }
 
 bool RainfallGorgeSample::UpdateCamera(SampleContext& context)
@@ -428,20 +429,15 @@ void RainfallGorgeSample::Update(SampleContext& context, float deltaTime)
         m_error = "Rainfall Gorge could not select its resident terrain LODs.";
         return;
     }
-    if (!m_natureAttached)
+    if (!m_riverCreated)
     {
-        // Initial LOD writes occur before the River packet can enter the
-        // same freeze. A presented River proves the resulting scene reached
-        // the renderer after the first LOD selection.
-        m_natureAttached = StartNature(context);
-        if (!m_natureAttached)
+        // The river comes after the first choice of terrain levels, so that
+        // a presented river proves that they have reached the renderer.
+        m_riverCreated = CreateRiver(context);
+        if (!m_riverCreated)
         {
-            m_error = "Rainfall Gorge could not register its Nature producer.";
+            m_error = "Rainfall Gorge could not create its river.";
         }
-    }
-    if (m_nature.HasFailed())
-    {
-        m_error = "Rainfall Gorge could not publish Landscape, Vegetation, and River.";
     }
 }
 
@@ -468,14 +464,13 @@ bool RainfallGorgeSample::BeginDeterministicEpoch(SampleContext& context, std::s
 
 SampleReadiness RainfallGorgeSample::GetReadiness(const SampleRenderDiagnostics& diagnostics) const
 {
-    if (!m_error.empty() || m_nature.HasFailed())
+    if (!m_error.empty())
     {
-        return SampleReadiness::Failed(m_error.empty()
-            ? "Rainfall Gorge Nature publication failed." : m_error);
+        return SampleReadiness::Failed(m_error);
     }
-    if (!m_model.IsFullyResident() || !m_environment.IsValid() || !m_nature.HasPublished())
+    if (!m_model.IsFullyResident() || !m_environment.IsValid() || !m_riverCreated)
     {
-        return SampleReadiness::Pending("Waiting for Rainfall Gorge cooked resources and Nature.");
+        return SampleReadiness::Pending("Waiting for Rainfall Gorge cooked resources and river.");
     }
     if (!HasSampleRenderQualityPresentedScene(diagnostics, 1) ||
         !HasSampleRenderQualityDirectionalShadowExecution(diagnostics) ||
@@ -501,9 +496,9 @@ void RainfallGorgeSample::AppendReport(SampleFeatureReporter& reporter) const
     {
         reporter.Enable("RainfallGorgeFullyResident");
     }
-    if (m_nature.HasPublished())
+    if (m_riverCreated)
     {
-        reporter.ResourceDiagnostic("Gorge Landscape, Vegetation, and River were published for extraction.");
+        reporter.ResourceDiagnostic("The gorge river was created.");
     }
     if (!m_activeLodLevels.empty())
     {
@@ -522,12 +517,8 @@ void RainfallGorgeSample::AppendReport(SampleFeatureReporter& reporter) const
 
 void RainfallGorgeSample::Shutdown(SampleContext& context)
 {
-    if (!m_nature.Detach() && m_error.empty())
-    {
-        m_error = "Rainfall Gorge could not unregister its inactive Nature producer.";
-    }
     static_cast<void>(context.models.Cancel(m_model));
     static_cast<void>(context.environments.Cancel(m_environment));
-    m_natureAttached = false;
+    m_riverCreated = false;
 }
 }

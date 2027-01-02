@@ -313,11 +313,13 @@ rvx_add_gtest(
 )
 
 rvx_add_gtest(
-    NAME NatureValidation
+    NAME GorgeTerrainLodValidation
     LANE unit
-    SOURCES NatureValidation/main.cpp
-    LIBS RVX::Nature
-    TAGS subsystem.scene subsystem.ecs
+    SOURCES GorgeTerrainLodValidation/main.cpp
+            ${CMAKE_SOURCE_DIR}/Samples/RenderVerseSamples/Scenes/GorgeTerrainLod.cpp
+    LIBS RVX::Core
+    INCLUDES ${CMAKE_SOURCE_DIR}/Samples/RenderVerseSamples
+    TAGS subsystem.scene
     TIMEOUT 30
 )
 
@@ -945,8 +947,12 @@ rvx_add_gtest(
     NAME WaterModuleValidation
     LANE unit
     SOURCES WaterModuleValidation/main.cpp
+            WaterModuleValidation/River.cpp
     LIBS
+        RVX::Render
         RVX::Water
+    INCLUDES
+        ${CMAKE_SOURCE_DIR}/Source/Runtime/Water/Private
     TAGS subsystem.water
 )
 
@@ -1551,6 +1557,7 @@ if(TARGET RVX_Gfx24SampleScenarios)
         RVX_ECS
         RVX_Geometry
         Particle
+        RVX_ModuleApi
         RVX_RenderContracts
         RVX_ResourceRuntime
         RVX_ResourceSceneAdapters

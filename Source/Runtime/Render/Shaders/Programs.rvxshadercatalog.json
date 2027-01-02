@@ -132,10 +132,10 @@
 
     {"asset":"Particle/Particles.hlsl","stage":"Vertex","entry":"VSMain","backends":["DX12","Vulkan"]},
     {"asset":"Particle/Particles.hlsl","stage":"Pixel","entry":"PSMain","backends":["DX12","Vulkan"]},
+    {"asset":"Water/River.hlsl","stage":"Vertex","entry":"VSMain","backends":["DX12","Vulkan"]},
+    {"asset":"Water/River.hlsl","stage":"Pixel","entry":"PSMain","backends":["DX12","Vulkan"]},
     {"asset":"Water/Water.hlsl","stage":"Vertex","entry":"VSMain","backends":["DX12","Vulkan"]},
     {"asset":"Water/Water.hlsl","stage":"Pixel","entry":"PSMain","backends":["DX12","Vulkan"]},
-    {"asset":"Nature/River.hlsl","stage":"Vertex","entry":"VSMain","backends":["DX12","Vulkan"]},
-    {"asset":"Nature/River.hlsl","stage":"Pixel","entry":"PSMain","backends":["DX12","Vulkan"]},
     {"asset":"Water/WaterSurface.hlsl","stage":"Vertex","entry":"VSMain","backends":["DX12","Vulkan"],"defines":[{"name":"RVX_FULLSCREEN_UV_Y_MATCHES_CLIP_Y","value":"$backend.clipY"}]},
     {"asset":"Water/WaterSurface.hlsl","stage":"Pixel","entry":"PSMain","backends":["DX12","Vulkan"],"defines":[{"name":"RVX_FULLSCREEN_UV_Y_MATCHES_CLIP_Y","value":"$backend.clipY"}]},
 

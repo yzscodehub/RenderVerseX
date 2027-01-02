@@ -81,6 +81,7 @@ rvx_apply_scenario_contract_include_roots(
     RVX_ECS
     RVX_Geometry
     Particle
+    RVX_ModuleApi
     RVX_RenderContracts
     RVX_ResourceRuntime
     RVX_ResourceSceneAdapters
@@ -116,6 +117,7 @@ rvx_apply_scenario_contract_include_roots(
     RVX_Core
     RVX_ECS
     RVX_Geometry
+    RVX_ModuleApi
     RVX_RenderContracts
     RVX_ResourceRuntime
     RVX_ResourceSceneAdapters
@@ -156,6 +158,7 @@ rvx_apply_scenario_contract_include_roots(
     RVX_Geometry
     RVX_HAL
     Particle
+    RVX_ModuleApi
     RVX_RenderContracts
     RVX_ResourceRuntime
     RVX_ResourceSceneAdapters
@@ -249,6 +252,7 @@ add_library(RVX_Gfx25SampleScenarios STATIC
     Scenes/BistroShowcaseSample.cpp
     Scenes/ModelViewerSample.cpp
     "${CMAKE_CURRENT_BINARY_DIR}/generated/GorgeLayout.cpp"
+    Scenes/GorgeTerrainLod.cpp
     Scenes/RainfallGorgeSample.cpp
     Scenes/RoadsideStationSample.cpp
 )
@@ -266,6 +270,7 @@ rvx_apply_scenario_contract_include_roots(
     RVX_Engine
     RVX_Geometry
     RVX_HAL
+    RVX_ModuleApi
     RVX_RenderContracts
     RVX_ResourceRuntime
     RVX_ResourceSceneAdapters
@@ -273,7 +278,7 @@ rvx_apply_scenario_contract_include_roots(
     RVX_Scene
     RVX_World
 )
-target_link_libraries(RVX_Gfx25SampleScenarios PUBLIC RVX::Nature)
+target_link_libraries(RVX_Gfx25SampleScenarios PRIVATE RVX::Water)
 target_link_libraries(RVX_Gfx25SampleScenarios PRIVATE
     RVX::SampleScenarioContracts
     glm::glm-header-only

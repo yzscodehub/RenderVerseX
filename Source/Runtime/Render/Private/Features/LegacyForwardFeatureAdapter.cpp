@@ -3,7 +3,6 @@
 #include "Features/DefaultRenderPassBundle.h"
 #include "Features/OpaqueSceneColorPyramidBuilder.h"
 #include "Features/SceneDepthSnapshotBuilder.h"
-#include "Nature/RiverRenderer.h"
 #include "RenderContracts/FeatureRenderSnapshot.h"
 
 #include "Render/Material/MaterialSystem.h"
@@ -1348,8 +1347,6 @@ void ForwardSpecialFeatureAdapter::AddPasses(
     const auto* transmissionPass = m_passBundle->FindPass<TransparentPass>();
     const RenderPassStatus transmissionStatus = transmissionPass != nullptr
         ? transmissionPass->GetStatus() : RenderPassStatus{};
-    const auto* featureSnapshot = m_preparedContext.snapshotInputs.GetSnapshot();
-    const bool riverRequested = featureSnapshot && !featureSnapshot->rivers.empty();
     SceneDepthSnapshotDemand depthDemand =
         ResolveSceneDepthSnapshotDemand(
             waterRequirements.depthSnapshotRequired,
@@ -1361,7 +1358,7 @@ void ForwardSpecialFeatureAdapter::AddPasses(
             HasThinTransmissionDraws(m_recordContext),
             transmissionStatus.requestedEnabled && transmissionStatus.supported &&
                 transmissionStatus.enabled);
-    if (riverRequested || blackboard.IsSceneDepthSnapshotRequested())
+    if (blackboard.IsSceneDepthSnapshotRequested())
     {
         depthDemand.requested = depthDemand.required = true;
     }
@@ -1617,22 +1614,6 @@ void ForwardSpecialFeatureAdapter::AddPasses(
         }
     }
 
-    if (riverRequested)
-    {
-        auto* river = m_passBundle->GetRiverRenderer();
-        auto riverContext = postLightingContext;
-        riverContext.view.colorTarget = activeSceneColor;
-        riverContext.opaqueSceneColorPyramid = opaqueSceneColorPyramidInput;
-        riverContext.sceneDepthSnapshot = sceneDepthSnapshotInput;
-        std::string riverFailure;
-        if (!river || !river->Record(builder, riverContext, featureSnapshot->rivers, riverFailure))
-        {
-            SetCompositionFailure(river ? riverFailure : "Missing river renderer");
-            return;
-        }
-        ++m_lastPassChainStats.graphPassCount;
-        m_lastPassChainStats.graphPassNames.emplace_back("RiverSurface");
-    }
     PreTranslucencyOutputs outputs;
     outputs.provenance = builder.GetProvenance();
     outputs.frameIdentity = m_preparedContext.frameIdentity;

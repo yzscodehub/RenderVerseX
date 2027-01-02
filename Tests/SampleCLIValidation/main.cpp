@@ -4980,7 +4980,7 @@ namespace
         ASSERT_FALSE(receipt.features.empty());
         EXPECT_FALSE(RVX::HasSamplePresentedRiver(receipt, Frame));
         auto& feature = receipt.features.front();
-        feature.graphPassNames = {"RiverSurface", "DepthPrepass"};
+        feature.graphPassNames = {"River", "DepthPrepass"};
         EXPECT_TRUE(RVX::HasSamplePresentedRiver(receipt, Frame));
         EXPECT_FALSE(RVX::HasSamplePresentedRiver(receipt, Frame + 1));
         feature.executedGraphPassCount = 1;

@@ -1,11 +1,11 @@
 #pragma once
 
-#include "Nature/NatureScene.h"
 #include "Samples/Sample.h"
 #include "Samples/SampleEnvironmentLoader.h"
 #include "Samples/SampleModelLoader.h"
 
 #include <array>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -16,6 +16,7 @@ namespace RVX
     public:
         const SampleInfo& GetInfo() const noexcept override;
         SampleWorldRequirements GetWorldRequirements() const override;
+        std::vector<std::unique_ptr<IModule>> CreateModules() const override;
         bool Setup(SampleContext& context, std::string& outError) override;
         void Update(SampleContext& context, float deltaTime) override;
         void OnInput(SampleContext&) override {}
@@ -32,12 +33,11 @@ namespace RVX
 
         bool ResolveTerrainChunks(SampleContext& context);
         bool SelectTerrainLods(SampleContext& context, const Vec3& cameraPosition);
-        bool StartNature(SampleContext& context);
+        bool CreateRiver(SampleContext& context);
         bool UpdateCamera(SampleContext& context);
 
         LoadedSampleModel m_model;
         LoadedSampleEnvironment m_environment;
-        Nature::NatureScene m_nature;
         std::array<ECS::EntityHandle, RVX_CHUNK_COUNT> m_terrainChunks;
         std::vector<uint8> m_activeLodLevels;
         Vec3 m_lastLodCamera{0.0f};
@@ -49,6 +49,6 @@ namespace RVX
         bool m_tour = false;
         bool m_epochStarted = false;
         bool m_terrainReady = false;
-        bool m_natureAttached = false;
+        bool m_riverCreated = false;
     };
 }

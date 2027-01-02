@@ -19,6 +19,7 @@ RenderVerseViewer Samples/Scenes/sponza.json --measure 600
 | `settings` | `ev100`、`antialiasing`（`taa`/`fxaa`/`none`）、`bloom`、`ambientOcclusion`、`reflections`（屏幕空间反射）、`shadowDistance`、`contrast`、`saturation`；`wind` 写 `direction`（X 和 Z 方向）和 `strength`（0 到 1），只吹动 `grass` 和带有风标记的模型 |
 | `materials` | 命名材质：`color`、`alpha`、`metallic`、`roughness`、`emissive`、`emissiveStrength`、`clearcoat`、`clearcoatRoughness`、`specular`、`ior`、`transmission`、`thickness`、`attenuationColor`、`attenuationDistance`、`doubleSided` |
 | `water` | 水面列表，每块水平放置：`position`、`size`、`depth`（多深时到达深水颜色）、`shallowColor`、`deepColor`、`foamColor`、`absorption`（每米吸收多少光）、`roughness`、`ripples`（细小波纹）、`reflection`（1 是真实的水）、`refraction`、`foam`、`foamHeight`（浪多高时起泡沫）；`waves` 最多 8 个波：`direction`、`amplitude`、`length`、`steepness`、`speed`、`phase` |
+| `rivers` | 河流列表：`points` 是 2 到 32 个 `[x, y, z, 半宽]`，沿 Z 增大的方向流，河床要自己用物体搭；`speed`（米每秒）、`color`（深水的颜色）、`position`、`yaw`（绕 Y 轴转多少度，用来改变流向） |
 | `particles` | 粒子发射器列表：`position`、`rotation`、`maxParticles`、`rate`（每秒几个）、`lifetime`（最短和最长）、`spawnSize`、`velocity`、`velocitySpread`、`acceleration`、`drag`、`turbulence`、`turbulenceSize`、`stretch`（沿运动方向拉长，单位是秒）、`spin`、`sizeSpread`、`detail`（0 是光滑的球，1 是撕碎的）、`softness`（离表面多远开始变淡）、`warmup`（出现时已经过了几秒）、`seed`；`stages` 是 1 到 4 个阶段，每个写 `time`（0 到 1）、`size`、`opacity`、`color`、`emission`，阶段之间渐变。`opacity` 为 0 时只发光不遮挡，适合火焰 |
 | `objects` | 基本形状，见下 |
 | `models` | 要加载的 glTF 文件。可以只写文件名，也可以写 `file`、`position`、`rotation`、`scale`、`animation`（播放的动画名）；`moveTo` 让它在 `frames` 帧内直线走到新的 `position` |

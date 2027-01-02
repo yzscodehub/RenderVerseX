@@ -2,7 +2,7 @@
 
 /**
  * @file WaterModule.h
- * @brief Draws every WaterSurface. Add the module to the engine to use it.
+ * @brief Draws every WaterSurface and every River. Add the module to the engine to use it.
  */
 
 #include "ModuleApi/IModule.h"

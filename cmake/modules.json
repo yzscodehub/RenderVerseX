@@ -37,7 +37,6 @@
     {"id": "ResourceSceneAdapters", "path": "Source/Runtime/ResourceSceneAdapters", "layer": "adapter"},
     {"id": "RuntimeServices", "path": "Source/Runtime/RuntimeServices", "layer": "adapter", "prefixes": ["Runtime"], "also": ["HAL"]},
     {"id": "World", "path": "Source/Runtime/World", "layer": "adapter", "also": ["AnimationSceneAdapters", "ResourceSceneAdapters"]},
-    {"id": "Nature", "path": "Source/Runtime/Nature", "layer": "module"},
     {"id": "Particle", "path": "Source/Runtime/Particle", "layer": "module"},
     {"id": "Water", "path": "Source/Runtime/Water", "layer": "module"},
     {"id": "Engine", "path": "Source/Runtime/Engine", "layer": "engine", "also": ["Particle", "Water"]},

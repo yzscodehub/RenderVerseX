@@ -161,15 +161,16 @@ namespace RVX
         {
             return false;
         }
-        return std::any_of(receipt.features.begin(), receipt.features.end(), [](const auto& feature)
-        {
-            return feature.selected && feature.readiness.IsReadyToExecute() &&
-                   feature.readiness.executed && !feature.fallbackUsed &&
-                   feature.graphPassCount != 0 &&
-                   feature.executedGraphPassCount == feature.graphPassCount &&
-                   feature.graphPassNames.size() == feature.graphPassCount &&
-                   std::count(feature.graphPassNames.begin(), feature.graphPassNames.end(), "RiverSurface") == 1;
-        });
+        return std::any_of(receipt.features.begin(), receipt.features.end(),
+                           [](const auto& feature)
+                           {
+                               return feature.selected && feature.readiness.IsReadyToExecute() &&
+                                   feature.readiness.executed && !feature.fallbackUsed && feature.graphPassCount != 0 &&
+                                   feature.executedGraphPassCount == feature.graphPassCount &&
+                                   feature.graphPassNames.size() == feature.graphPassCount &&
+                                   std::count(feature.graphPassNames.begin(), feature.graphPassNames.end(), "River") ==
+                                   1;
+                           });
     }
 
     bool IsSampleRenderQualityFrameAvailable(

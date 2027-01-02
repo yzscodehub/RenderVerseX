@@ -21,7 +21,6 @@ namespace RVX
     class MaterialSystem;
     class PipelineCache;
     class RayTracingSceneManager;
-    class RiverRenderer;
     class RenderResourceRegistry;
     class RenderSubmissionTracker;
     class ResourceViewCache;
@@ -105,7 +104,6 @@ namespace RVX
         [[nodiscard]] bool RemovePass(const char* name);
         void Clear() noexcept;
         [[nodiscard]] size_t GetPassCount() const noexcept;
-        [[nodiscard]] RiverRenderer* GetRiverRenderer() noexcept { return m_river.get(); }
 
     private:
         friend class DefaultRenderComposition;
@@ -122,7 +120,6 @@ namespace RVX
 
         std::unique_ptr<RenderPassRegistry> m_registry;
         std::unique_ptr<DeferredLightingPass> m_deferredLighting;
-        std::unique_ptr<RiverRenderer> m_river;
     };
 
     /** Construct the complete built-in pass set in its sole ownership site. */

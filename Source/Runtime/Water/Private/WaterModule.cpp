@@ -1,5 +1,6 @@
 #include "Water/WaterModule.h"
 
+#include "RiverRenderFeature.h"
 #include "WaterRenderFeature.h"
 
 #include "Core/Log.h"
@@ -20,9 +21,14 @@ namespace
             processors.Add({
                 .name = "Publish",
                 .phase = ECS::ProcessorPhase::Feature,
-                .access = {.reads = {typeid(WaterSurface), typeid(SceneECS::RenderWorldTransform),
+                .access = {.reads = {typeid(WaterSurface), typeid(River), typeid(SceneECS::RenderWorldTransform),
                                      typeid(SceneECS::Active)}},
-                .run = [this](ECS::Registry& registry) { Publish(registry); },
+                .run =
+                    [this](ECS::Registry& registry)
+                {
+                    Publish<WaterSurface>(registry, &MakeWaterItem);
+                    Publish<River>(registry, &MakeRiverItem);
+                },
             });
         }
 
@@ -36,30 +42,31 @@ namespace
         }
 
     private:
-        void Publish(ECS::Registry& registry)
+        /** @p makeItem is only called when the fragment or the place of its entity has changed. */
+        template<typename Fragment, typename Item>
+        void Publish(ECS::Registry& registry, Item (*makeItem)(ECS::EntityHandle, const Fragment&, const Mat4&))
         {
             registry
-                .Query<ECS::Read<WaterSurface>, ECS::Read<SceneECS::RenderWorldTransform>,
-                       ECS::Read<SceneECS::Active>>()
+                .Query<ECS::Read<Fragment>, ECS::Read<SceneECS::RenderWorldTransform>, ECS::Read<SceneECS::Active>>()
                 .Each(
-                    [&](ECS::EntityHandle entity, const WaterSurface& surface,
+                    [&](ECS::EntityHandle entity, const Fragment& fragment,
                         const SceneECS::RenderWorldTransform& transform, const SceneECS::Active& active)
                     {
                         if (!active.value)
                         {
                             return;
                         }
-                        const uint64 revision = registry.GetFragmentWriteVersion<WaterSurface>(entity) +
+                        const uint64 revision = registry.GetFragmentWriteVersion<Fragment>(entity) +
                             registry.GetFragmentWriteVersion<SceneECS::RenderWorldTransform>(entity);
-                        m_scene.GetRenderChannels().Publish<WaterRenderItem>(
-                            entity, revision, [&] { return MakeItem(entity, surface, transform); });
+                        m_scene.GetRenderChannels().Publish<Item>(
+                            entity, revision, [&] { return makeItem(entity, fragment, transform.matrix); });
                     });
         }
 
-        [[nodiscard]] static WaterRenderItem MakeItem(ECS::EntityHandle entity, const WaterSurface& surface,
-                                                      const SceneECS::RenderWorldTransform& transform)
+        [[nodiscard]] static WaterRenderItem MakeWaterItem(ECS::EntityHandle entity, const WaterSurface& surface,
+                                                           const Mat4& transform)
         {
-            WaterRenderItem item{.position = Vec3(transform.matrix[3]), .surface = surface};
+            WaterRenderItem item{.position = Vec3(transform[3]), .surface = surface};
             if (const std::string problem = FindProblem(surface); !problem.empty())
             {
                 RVX_SCENE_ERROR("The water of entity {} is not drawn: {}", entity.GetIndex(), problem);
@@ -68,14 +75,28 @@ namespace
             return item;
         }
 
+        [[nodiscard]] static RiverRenderItem MakeRiverItem(ECS::EntityHandle entity, const River& river,
+                                                           const Mat4& transform)
+        {
+            if (const std::string problem = FindProblem(river); !problem.empty())
+            {
+                RVX_SCENE_ERROR("The river of entity {} is not drawn: {}", entity.GetIndex(), problem);
+                return {};
+            }
+            return {.ribbon = std::make_shared<const std::vector<RiverVertex>>(BuildRiverRibbon(river, transform)),
+                    .speed = river.speed,
+                    .color = river.color};
+        }
+
         SceneECS::SceneEcsRuntime& m_scene;
     };
 } // namespace
 
 void WaterModule::Register(ModuleRegistry& registry)
 {
-    registry.Own<WaterSurface>();
+    registry.Own<WaterSurface, River>();
     registry.AddRenderFeature(&CreateWaterRenderFeature);
+    registry.AddRenderFeature(&CreateRiverRenderFeature);
 }
 
 std::unique_ptr<IWorldModule> WaterModule::CreateWorldModule(const WorldModuleContext& world)

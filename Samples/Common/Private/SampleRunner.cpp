@@ -7634,6 +7634,10 @@ namespace
         auto* input = engine.AddSubsystem<InputSubsystem>();
         auto* render = engine.AddSubsystem<RenderSubsystem>();
 
+        for (std::unique_ptr<IModule>& module : sample->CreateModules())
+        {
+            engine.AddModule(std::move(module));
+        }
         if (!engine.Initialize() || !engine.IsInitialized())
         {
             RVX_CORE_ERROR("Failed to initialize sample engine host");

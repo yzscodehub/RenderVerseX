@@ -1,25 +1,30 @@
-// Longitudinal coordinates follow the authored stream, including its falls.
+// Water that flows through a bed. RiverRenderFeature.cpp builds the ribbon and fills the constants.
+// The color target gets the finished pixel: the water already contains what lies behind it.
+
 #include "../Include/Exposure.hlsli"
 #include "../Include/FroxelDepth.hlsli"
+#include "../Include/ScreenReflection.hlsli"
+#include "../Include/ScreenRefraction.hlsli"
 
-cbuffer RiverFrame : register(b0)
+cbuffer RiverConstants : register(b0, space0)
 {
-    float4x4 Clip;
+    float4x4 ViewProjection;
     float4x4 InverseProjection;
-    float4 EyeTime;
-    float4 TexelJitter;
-    float4 TintSpeed;
-    float4 ReflectionSettings;
-    float4 FogDepth;
-    float4 CameraForward;
     float4x4 InverseViewProjection;
+    float4 CameraPositionAndTime;
+    float4 InverseExtentAndColorUV;
+    float4 ViewParameters;          // reverse z, scale of v, near, far of the volumetric grid
+    float4 CameraForward;
+    float4 ColorAndSpeed;
+    float4 EnvironmentIntensity;    // x intensity of the environment map, 0 without one
 };
-Texture2D<float4> Scene : register(t1);
-Texture2D<float> Bottom : register(t2);
-TextureCube<float4> ReflectedSky : register(t3);
-SamplerState LinearClamp : register(s4);
-StructuredBuffer<RVXExposureState> Exposure : register(t5);
-Texture3D<float4> VolumetricFog : register(t6);
+
+Texture2D SceneColor : register(t1, space0);
+Texture2D SceneDepth : register(t2, space0);
+SamplerState LinearClamp : register(s3, space0);
+Texture3D<float4> VolumetricLighting : register(t4, space0);
+StructuredBuffer<RVXExposureState> Exposure : register(t5, space0);
+TextureCube<float4> Environment : register(t6, space0);
 
 struct Surface
 {
@@ -36,7 +41,7 @@ Surface VSMain(float4 positionBank : POSITION, float4 flowGrade : TEXCOORD0,
     output.positionBank = positionBank;
     output.flowGrade = flowGrade;
     output.flowDetails = flowDetails.xyz;
-    output.clipPosition = mul(Clip, float4(positionBank.xyz, 1.0));
+    output.clipPosition = mul(ViewProjection, float4(positionBank.xyz, 1.0));
     return output;
 }
 
@@ -48,119 +53,48 @@ float LinearDepth(float d)
 
 bool ProjectPosition(float3 worldPosition, out float2 uv, out float deviceDepth)
 {
-    const float4 clip = mul(Clip, float4(worldPosition, 1.0));
+    const float4 clip = mul(ViewProjection, float4(worldPosition, 1.0));
     const float3 ndc = clip.xyz / max(clip.w, 1.0e-5);
-    uv = ndc.xy * float2(0.5, ReflectionSettings.w) + 0.5;
+    uv = ndc.xy * float2(0.5, ViewParameters.y) + 0.5;
     deviceDepth = ndc.z;
     return clip.w > 0.0 && ndc.z > 0.0 && ndc.z < 1.0 &&
-           all(uv > TexelJitter.xy * 0.5) && all(uv < 1.0 - TexelJitter.xy * 0.5);
+           all(uv > InverseExtentAndColorUV.xy * 0.5) && all(uv < 1.0 - InverseExtentAndColorUV.xy * 0.5);
 }
 
 float ReadDepth(float2 uv)
 {
-    return Bottom.Load(int3(uv / TexelJitter.xy, 0));
+    return SceneDepth.Load(int3(uv / InverseExtentAndColorUV.xy, 0)).r;
 }
 
 bool HasOpaqueDepth(float deviceDepth)
 {
-    const float distanceFromClear = ReflectionSettings.z > 0.5 ? deviceDepth : 1.0 - deviceDepth;
+    const float distanceFromClear = ViewParameters.x > 0.5 ? deviceDepth : 1.0 - deviceDepth;
     return distanceFromClear > 1.0e-6;
 }
 
 float3 SampleOpaque(float2 uv, float lod)
 {
-    return Scene.SampleLevel(LinearClamp, uv + TexelJitter.zw, lod).rgb;
-}
-
-bool TraceReflection(float3 origin, float3 direction, float3 surfaceNormal,
-                     out float3 hit, out float confidence)
-{
-    hit = 0.0;
-    confidence = 0.0;
-    const float3 start = origin + surfaceNormal * 0.025;
-    float lastFrontDistance = -1.0;
-    // Realtime traces only the nearby bank. Distant scenery and every
-    // unconfirmed crossing use the prefiltered environment.
-    const bool nearOnly = ReflectionSettings.y < 1.5;
-    const int stepCount = nearOnly ? 12 : 28;
-    [loop] for (int step = 1; step <= stepCount; ++step)
-    {
-        const float distance = 0.055 * step + (nearOnly ? 0.11 : 0.047) * step * step;
-        float2 uv;
-        float rayDeviceDepth;
-        if (!ProjectPosition(start + distance * direction, uv, rayDeviceDepth))
-            break;
-
-        const float terrainDepth = ReadDepth(uv);
-        if (!HasOpaqueDepth(terrainDepth))
-        {
-            lastFrontDistance = distance;
-            continue;
-        }
-        const float separation = LinearDepth(rayDeviceDepth) - LinearDepth(terrainDepth);
-        if (separation < 0.0)
-        {
-            lastFrontDistance = distance;
-            continue;
-        }
-        // Starting under the scene depth is an occlusion, not a crossing.
-        if (lastFrontDistance < 0.0)
-            return false;
-
-        float front = lastFrontDistance;
-        float back = distance;
-        [unroll] for (int refine = 0; refine < 5; ++refine)
-        {
-            const float center = (front + back) * 0.5;
-            float2 probeUV;
-            float probeDepth;
-            if (!ProjectPosition(start + center * direction, probeUV, probeDepth))
-                return false;
-            const float opaqueDepth = ReadDepth(probeUV);
-            if (HasOpaqueDepth(opaqueDepth) && LinearDepth(probeDepth) >= LinearDepth(opaqueDepth))
-            {
-                back = center;
-                uv = probeUV;
-                rayDeviceDepth = probeDepth;
-            }
-            else
-            {
-                front = center;
-            }
-        }
-        const float hitDeviceDepth = ReadDepth(uv);
-        const float rayGap = LinearDepth(rayDeviceDepth) - LinearDepth(hitDeviceDepth);
-        const float tolerance = 0.095 + back * 0.014;
-        if (rayGap >= tolerance)
-            return false;
-
-        // Reconstruct from semantic NDC for both backends. Reject riverbed
-        // and submerged geometry below the local water tangent plane.
-        const float4 hitH = mul(InverseViewProjection,
-            float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, hitDeviceDepth, 1.0));
-        if (hitH.w <= 1.0e-6)
-            return false;
-        const float height = dot(hitH.xyz / hitH.w - origin, surfaceNormal);
-        const float edge = min(min(uv.x, uv.y), min(1.0 - uv.x, 1.0 - uv.y));
-        const float distanceFade = nearOnly ? smoothstep(11.0, 16.0, back) : smoothstep(22.0, 38.0, back);
-        confidence = smoothstep(0.0, 0.12, edge) * smoothstep(0.025, 0.14, height) *
-            (1.0 - distanceFade) * (1.0 - smoothstep(.25, 1.0, rayGap / tolerance));
-        hit = float3(uv, back);
-        return confidence > 0.0;
-    }
-    return false;
+    return SceneColor.SampleLevel(LinearClamp, uv + InverseExtentAndColorUV.zw, lod).rgb;
 }
 
 float3 ReflectedLight(float3 origin, float3 direction, float3 surfaceNormal,
                       float roughness, float preExposure)
 {
-    const float3 sky = ReflectedSky.SampleLevel(LinearClamp, direction, 4.0 * roughness).rgb *
-                       ReflectionSettings.x * preExposure;
-    if (ReflectionSettings.y < 0.5 || dot(direction, surfaceNormal) < 0.01)
+    const float3 sky = Environment.SampleLevel(LinearClamp, direction, 4.0 * roughness).rgb *
+                       EnvironmentIntensity.x * preExposure;
+    if (dot(direction, surfaceNormal) < 0.01)
         return sky;
+    RVXReflectionView view;
+    view.viewProjection = ViewProjection;
+    view.inverseViewProjection = InverseViewProjection;
+    view.inverseProjection = InverseProjection;
+    view.inverseExtent = InverseExtentAndColorUV.xy;
+    view.rasterToColorUV = InverseExtentAndColorUV.zw;
+    view.uvScaleY = ViewParameters.y;
+    view.reverseZ = ViewParameters.x > 0.5f;
     float3 hit;
-    float confidence;
-    if (!TraceReflection(origin, direction, surfaceNormal, hit, confidence))
+    const float confidence = RVXTraceReflection(view, SceneDepth, origin, direction, surfaceNormal, 40.0f, hit);
+    if (confidence <= 0.0f)
         return sky;
     // A roughened mip and soft crossing confidence suppress noisy shoreline
     // silhouettes. The scene pyramid is already in the producer's exposure.
@@ -212,33 +146,19 @@ float FlowPatch(float2 p, float footprint)
     return lerp(noise, 0.5, smoothstep(0.34, 0.9, footprint));
 }
 
-float2 ResolveRefraction(float2 uv, float3 p, float3 refractedDirection,
+// Only the ripples bend the view. Calm water would shift the whole bed towards the camera, and behind each
+// stone it would need a part of the bed that the stone hides.
+float2 ResolveRefraction(float2 uv, float3 p, float3 rippledDirection, float3 calmDirection,
                          float opticalPath, float waterDepth)
 {
-    float2 projected;
-    float projectedDeviceDepth;
-    if (!ProjectPosition(p + refractedDirection * opticalPath, projected, projectedDeviceDepth))
+    float2 rippled, calm;
+    float rippledDepth, calmDepth;
+    if (!ProjectPosition(p + rippledDirection * opticalPath, rippled, rippledDepth) ||
+        !ProjectPosition(p + calmDirection * opticalPath, calm, calmDepth))
         return uv;
-
-    // Resolve a finite screen-space offset. If the displaced sample belongs
-    // to a rock or dry terrain in front of the refracted receiver, keep the
-    // original sample instead of smearing its silhouette into the water.
-    const float2 extent = abs(projected - uv);
-    const float ratio = min(1.0, 0.022 / max(1e-6, max(extent.x, extent.y)));
-    if (ratio < 1.0)
-    {
-        // Homogeneous interpolation: the desired fraction of screen-space
-        // travel is t*w1 / lerp(w0, w1, t). Reproject the shortened ray so
-        // that occlusion tests the very same position as the color lookup.
-        const float endDepth = LinearDepth(projectedDeviceDepth);
-        const float t = ratio * waterDepth / max(1e-6, lerp(endDepth, waterDepth, ratio));
-        if (!ProjectPosition(p + refractedDirection * (opticalPath * t), projected, projectedDeviceDepth))
-            return uv;
-    }
-    const float sceneDepth = LinearDepth(ReadDepth(projected));
-    const float refractionDepth = LinearDepth(projectedDeviceDepth);
-    const float overlap = sceneDepth - max(waterDepth + 0.012, refractionDepth);
-    return lerp(uv, projected, smoothstep(-0.06, 0.045, overlap));
+    const float2 bend = clamp(rippled - calm, -0.022, 0.022);
+    return RVXLimitRefraction(SceneDepth, InverseProjection, InverseExtentAndColorUV.xy, uv, uv + bend,
+                              waterDepth + 0.012);
 }
 
 float UpstreamObstruction(float3 worldSurface, float3 forward)
@@ -259,13 +179,13 @@ Targets PSMain(Surface input)
     RVXExposureState exposure = Exposure[0];
     if (!RVXExposureStateIsValid(exposure)) discard;
     float preExposure = RVXExposureProducerScale(exposure);
-    float2 uv = input.clipPosition.xy * TexelJitter.xy;
+    float2 uv = input.clipPosition.xy * InverseExtentAndColorUV.xy;
     float3 p = input.positionBank.xyz;
     float bank = abs(input.positionBank.w);
     float2 flow = normalize(input.flowGrade.xy);
     const float grade = input.flowGrade.z;
     const float energy = saturate(input.flowDetails.z);
-    const float advectedTime = EyeTime.w * TintSpeed.w;
+    const float advectedTime = CameraPositionAndTime.w * ColorAndSpeed.w;
     const float2 crossFlow = float2(flow.y, -flow.x);
     const float2 metres = float2(input.flowDetails.x, input.flowGrade.w);
     const float2 stream = float2(metres.x, input.flowDetails.y - advectedTime);
@@ -282,7 +202,7 @@ Targets PSMain(Surface input)
     const float2 gradient = grade * flow +
         (0.064 + energy * 0.145) * (crossFlow * disturbance.x + flow * disturbance.y);
     const float3 normal = normalize(float3(gradient.x, 1.0, gradient.y));
-    const float3 v = normalize(EyeTime.xyz - p);
+    const float3 v = normalize(CameraPositionAndTime.xyz - p);
     const float waterDepth = LinearDepth(input.clipPosition.z);
     const float sceneDepth = LinearDepth(ReadDepth(uv));
     const float rayForward = max(0.05, dot(-v, CameraForward.xyz));
@@ -295,11 +215,12 @@ Targets PSMain(Surface input)
     const float3 refractedDirection = refract(-v, normal, 0.75019);
     const float opticalPath = min(normalDepth /
         max(0.14, -dot(refractedDirection, geometryNormal)), 8.0);
-    const float2 refractedUV = ResolveRefraction(uv, p, refractedDirection, opticalPath, waterDepth);
+    const float3 calmDirection = refract(-v, geometryNormal, 0.75019);
+    const float2 refractedUV = ResolveRefraction(uv, p, refractedDirection, calmDirection, opticalPath, waterDepth);
     const float3 background = SampleOpaque(uv, 0.0);
     const float3 through = SampleOpaque(refractedUV, lerp(0.08, 0.52, saturate(opticalPath * 0.55)));
     const float3 transmission = exp(-float3(0.80, 0.33, 0.22) * opticalPath);
-    const float3 refracted = through * transmission + TintSpeed.rgb * preExposure * (1.0 - transmission);
+    const float3 refracted = through * transmission + ColorAndSpeed.rgb * preExposure * (1.0 - transmission);
     const float fresnel = 0.0204 + 0.9796 * pow(1.0 - saturate(dot(v, normal)), 5);
     const float unresolvedRipples = smoothstep(0.025, 0.13, SurfaceFootprint(stream));
     const float roughness = lerp(0.075, 0.23, unresolvedRipples) + 0.24 * energy;
@@ -327,15 +248,21 @@ Targets PSMain(Surface input)
         smoothstep(0.31, 0.67, bubbles + 0.20 * braid) * 0.88;
     const float foam = saturate(contactFoam + brokenFoam);
     float3 color = lerp(refracted, reflection, fresnel);
-    const float3 foamSky = ReflectedSky.SampleLevel(LinearClamp, float3(0.0, 1.0, 0.0), 4.0).rgb *
-                           ReflectionSettings.x;
+    const float3 foamSky = Environment.SampleLevel(LinearClamp, float3(0.0, 1.0, 0.0), 4.0).rgb *
+                           EnvironmentIntensity.x;
     const float3 foamRadiance = lerp(float3(0.43, 0.48, 0.46),
                                    min(foamSky, 1.3), 0.28) * preExposure;
     color = lerp(color, foamRadiance, foam);
     Targets output;
     // The opaque capture already includes atmospheric scattering.
-    float z = RVXFroxelLogSlice(waterDepth, FogDepth.xy, uint(FogDepth.z));
-    float air = FogDepth.w > 0 ? saturate(VolumetricFog.SampleLevel(LinearClamp,float3(uv,z),0).a) : 1.0;
+    float air = 1.0;
+    if (ViewParameters.w > ViewParameters.z)
+    {
+        uint width, height, slices;
+        VolumetricLighting.GetDimensions(width, height, slices);
+        const float slice = RVXFroxelLogSlice(waterDepth, ViewParameters.zw, slices);
+        air = saturate(VolumetricLighting.SampleLevel(LinearClamp, float3(uv, slice), 0).a);
+    }
     const float surfaceCoverage = smoothstep(0.002, 0.045, normalDepth) *
                                   (1.0 - smoothstep(0.97, 1.0, bank));
     output.color = float4(max(background + (color - background) * (air * surfaceCoverage), 0), 1);

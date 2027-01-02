@@ -6,6 +6,7 @@
 #include "Particle/ParticleEmitter.h"
 #include "RenderContracts/RenderFrameTypes.h"
 #include "Scene/ECS/RenderFragments.h"
+#include "Water/River.h"
 #include "Water/WaterSurface.h"
 
 #include <filesystem>
@@ -54,6 +55,14 @@ namespace RVX::Viewer
         Water::WaterSurface surface;
     };
 
+    struct SceneRiver
+    {
+        Vec3 position{0.0f};
+        /** Around y, in degrees. */
+        float32 yaw = 0.0f;
+        Water::River river;
+    };
+
     struct SceneParticles
     {
         Vec3 position{0.0f};
@@ -68,6 +77,7 @@ namespace RVX::Viewer
         SceneCamera camera;
         std::vector<SceneLight> lights;
         std::vector<SceneWater> water;
+        std::vector<SceneRiver> rivers;
         std::vector<SceneParticles> particles;
         /** Models to load. The first one holds the shapes of the scene file, if it has any. */
         std::vector<SceneModel> models;

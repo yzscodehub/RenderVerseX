@@ -600,6 +600,31 @@ namespace
         return result;
     }
 
+    [[nodiscard]] SceneRiver ReadRiver(const Json& node, const std::string& where)
+    {
+        CheckNames(node, where, {"position", "yaw", "points", "speed", "color"});
+        SceneRiver result;
+        result.position = ReadVec3(node, "position", result.position, where);
+        result.yaw = ReadNumber(node, "yaw", result.yaw, where);
+        result.river.speed = ReadNumber(node, "speed", result.river.speed, where);
+        result.river.color = ReadColor(node, "color", result.river.color, where);
+        const Json points = node.value("points", Json::array());
+        if (points.size() > Water::MaxRiverPoints)
+            Fail(where + ".points", "more than " + std::to_string(Water::MaxRiverPoints) + " points");
+        for (const Json& point : points)
+        {
+            const std::string pointWhere = where + ".points[" + std::to_string(result.river.pointCount) + "]";
+            if (!point.is_array() || point.size() != 4)
+                Fail(pointWhere, "expected x, y, z and half of the width");
+            const auto value = [&](size_t index) { return ReadNumber(point[index], pointWhere); };
+            result.river.points[result.river.pointCount++] = {.position = Vec3(value(0), value(1), value(2)),
+                                                              .halfWidth = value(3)};
+        }
+        if (const std::string problem = Water::FindProblem(result.river); !problem.empty())
+            Fail(where, problem);
+        return result;
+    }
+
     [[nodiscard]] SceneParticles ReadParticles(const Json& node, const std::string& where)
     {
         CheckNames(node, where, {"position",   "rotation",       "maxParticles",   "rate",         "lifetime",
@@ -755,7 +780,7 @@ namespace
     {
         CheckNames(root, "scene",
                    {"title", "shows", "camera", "environment", "settings", "materials", "objects", "models", "lights",
-                    "water", "particles", "captureFrame"});
+                    "water", "rivers", "particles", "captureFrame"});
         scene.title = ReadText(root.value("title", Json(file.stem().string())), "title");
 
         if (root.contains("camera"))
@@ -788,6 +813,11 @@ namespace
         for (size_t index = 0; index < lights.size(); ++index)
             scene.lights.push_back(ReadLight(lights[index], "lights[" + std::to_string(index) + "]"));
 
+        const Json rivers = root.value("rivers", Json::array());
+        for (size_t index = 0; index < rivers.size(); ++index)
+        {
+            scene.rivers.push_back(ReadRiver(rivers[index], "rivers[" + std::to_string(index) + "]"));
+        }
         const Json water = root.value("water", Json::array());
         for (size_t index = 0; index < water.size(); ++index)
             scene.water.push_back(ReadWater(water[index], "water[" + std::to_string(index) + "]"));
