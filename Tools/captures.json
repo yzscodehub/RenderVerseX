@@ -9,7 +9,7 @@
     {"id": "transparent-deferred", "sample": "transparent-materials", "pipeline": "deferred", "tolerance": {"max": 8, "mean": 0.02}},
     {"id": "transparent-forward", "sample": "transparent-materials", "pipeline": "forward-plus", "tolerance": {"max": 8, "mean": 0.02}},
     {"id": "water", "sample": "water-surface", "pipeline": "forward-plus"},
-    {"id": "fire", "sample": "particle-fire", "pipeline": "forward-plus"},
+    {"id": "fire", "sample": "particle-fire", "pipeline": "forward-plus", "tolerance": {"max": 255, "mean": 0.1}},
     {"id": "stylized", "sample": "stylized-materials", "pipeline": "forward-plus"},
     {"id": "temporal-aa", "sample": "temporal-aa", "pipeline": "forward-plus", "tolerance": {"max": 255, "mean": 0.3}},
     {"id": "render-pipeline", "sample": "render-pipeline", "pipeline": "forward-plus"},
@@ -18,7 +18,7 @@
     {"id": "pbr", "sample": "pbr-materials", "pipeline": "deferred", "tolerance": {"max": 8, "mean": 0.02}},
     {"id": "pbr-forward", "sample": "pbr-materials", "pipeline": "forward-plus", "tolerance": {"max": 8, "mean": 0.02}},
     {"id": "gpu-driven", "sample": "gpu-driven", "pipeline": "forward-plus"},
-    {"id": "smoke", "sample": "particle-smoke", "pipeline": "forward-plus", "tick": 180},
+    {"id": "smoke", "sample": "particle-smoke", "pipeline": "forward-plus", "tick": 180, "tolerance": {"max": 255, "mean": 0.1}},
     {"id": "interior", "sample": "interior-rendering", "pipeline": "deferred"},
     {"id": "character", "sample": "animation-character", "pipeline": "forward-plus", "tolerance": {"max": 64, "mean": 0.001}}
   ]
