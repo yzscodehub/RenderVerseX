@@ -212,10 +212,11 @@ namespace
         parameters.clearcoatFactor = material.GetClearcoatFactor();
         parameters.clearcoatRoughness = material.GetClearcoatRoughness();
         parameters.clearcoatNormalScale = material.GetClearcoatNormalScale();
+        // Also sets how strongly opaque surfaces reflect.
+        parameters.indexOfRefraction = material.GetIndexOfRefraction();
         if (transmits)
         {
             parameters.transmission = material.GetTransmissionFactor();
-            parameters.indexOfRefraction = material.GetIndexOfRefraction();
             parameters.thickness = material.GetThicknessFactor();
             parameters.attenuationColor = material.GetAttenuationColor();
             parameters.attenuationDistance = material.GetAttenuationDistance();

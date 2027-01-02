@@ -241,6 +241,7 @@ namespace
         // The texture only scales the factor. Without one the surface stays solid.
         auto solid = std::make_shared<Material>("Solid");
         solid->SetThicknessFactor(0.5f);
+        solid->SetIndexOfRefraction(1.8f);
         TextureInfo texture;
         texture.texturePath = "transmission.png";
         solid->SetTransmissionTexture(texture);
@@ -248,6 +249,7 @@ namespace
         ASSERT_TRUE(other.SetMaterialData(solid));
         EXPECT_EQ(other.GetMaterialDefinition().descriptor.shadingModel, MaterialShadingModel::StandardLit);
         EXPECT_EQ(other.GetMaterialDefinition().descriptor.blendMode, MaterialBlendMode::Opaque);
+        EXPECT_FLOAT_EQ(other.GetMaterialDefinition().parameters.indexOfRefraction, 1.8f);
     }
 
     TEST_F(MaterialInstanceResourceFixture, ParentAndInstanceRemainIsolated)
