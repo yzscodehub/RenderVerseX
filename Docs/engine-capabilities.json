@@ -97,7 +97,9 @@
     ],
     "currentContracts": [
       "README.md",
+      "CONTRIBUTING.md",
       "Docs/README.md",
+      "Docs/roadmap.md",
       "Docs/build-truth.md",
       "Docs/engine-capabilities.json",
       "Docs/module-boundaries.json",
@@ -106,12 +108,11 @@
       "Docs/shipping-validation.md"
     ],
     "futureProposalRoots": [
-      "Docs/RVX-NG"
+      "Docs/architecture",
+      "Docs/decisions"
     ],
     "historicalEvidenceRoots": [],
-    "historicalEvidenceGlobs": [
-      "Docs/*.md"
-    ]
+    "historicalEvidenceGlobs": []
   },
   "capabilities": [
     {

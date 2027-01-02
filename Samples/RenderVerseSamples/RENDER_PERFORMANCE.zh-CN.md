@@ -34,7 +34,7 @@ $run = 'incident-' + [guid]::NewGuid().ToString('N')
 
 ### 第五批的逐项对照
 
-使用 [光学检查](../../Tests/RenderQuality/Delivery/gorge_sampling.py) 比较遮罩精简与共享采样。只有显式选择实时档、`-SceneGI diffuse` 和每像素一个样本时，才可使用 `-SceneGIMask alpha` 或 `-SceneGIProbes`。单独传 `-SceneGIMaskAudit` 可统计完整路径的遮罩候选，`-SceneGIMask compare` 已经统计并比较两次计算。这两种审计仅用于图像检查。
+遮罩精简与共享采样的光学检查脚本保存在标签 `archive/full-engine-2027-01` 的 `Tests/RenderQuality/Delivery/gorge_sampling.py`。只有显式选择实时档、`-SceneGI diffuse` 和每像素一个样本时，才可使用 `-SceneGIMask alpha` 或 `-SceneGIProbes`。单独传 `-SceneGIMaskAudit` 可统计完整路径的遮罩候选，`-SceneGIMask compare` 已经统计并比较两次计算。这两种审计仅用于图像检查。
 
 `-SceneGIComparisonRound` 为一个已通过光学检查的变体启动一个独立进程，供外层脚本安排正反序。要求单一场景和后端、Direct 运动测量、无额外插桩。阶段试验用 `-Motion -MotionEndTick 900` 匹配巡游镜头，预热 60 帧再看 840 个间隔。报告标记 `performanceQualification=false`，仍记录单轮是否超时。默认资格命令保留 4 轮，不能拿这类单次进程替代最终要求。
 
