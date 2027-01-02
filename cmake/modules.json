@@ -9,7 +9,7 @@
     "render": ["core", "platform", "backend", "contract"],
     "scene": ["core", "base", "contract"],
     "adapter": ["core", "base", "contract", "scene"],
-    "module": ["core", "base", "contract", "render", "scene", "adapter"],
+    "module": ["core", "base", "platform", "contract", "render", "scene", "adapter"],
     "engine": ["core", "base", "platform", "contract", "render", "scene", "adapter"],
     "developer": ["core", "base", "platform", "contract", "render", "scene", "adapter", "engine", "developer"],
     "app": ["core", "base", "platform", "backend", "contract", "render", "scene", "adapter", "module", "engine", "developer", "app"]

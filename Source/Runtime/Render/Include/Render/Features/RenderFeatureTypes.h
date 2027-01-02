@@ -25,6 +25,8 @@
 
 namespace RVX
 {
+    struct ViewData;
+
     /** @brief Stable composition identity. Zero is always invalid. */
     struct RenderFeatureId
     {
@@ -334,6 +336,8 @@ namespace RVX
         std::shared_ptr<const RenderViewFamilySnapshot> viewFamily{};
         /** @brief Immutable typed feature channels retained through preparation. */
         RenderFeatureSnapshotView snapshotInputs{};
+        /** @brief Camera of this recording with the jitter of temporal antialiasing. */
+        std::shared_ptr<const ViewData> view{};
         /** @brief What the modules published for this frame. */
         RenderChannelSet channels{};
     };

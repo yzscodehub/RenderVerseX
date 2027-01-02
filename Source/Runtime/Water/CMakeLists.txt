@@ -15,6 +15,9 @@ target_sources(RVX_Water PRIVATE
     Include/Water/Water.h
     Include/Water/WaterTypes.h
     Private/GerstnerSurface.cpp
+    Private/WaterModule.cpp
+    Private/WaterRenderFeature.cpp
+    Private/WaterSurface.cpp
     Private/ECS/WaterEcsBridge.cpp
     Private/ECS/WaterEcsRuntimeGateway.cpp
 )
@@ -28,8 +31,11 @@ target_include_directories(RVX_Water PUBLIC
 
 target_link_libraries(RVX_Water PUBLIC
     RVX_Core
+    RVX::ModuleApi
     RVX::RenderContracts
     RVX::Scene
+    PRIVATE
+        RVX::Render
 )
 
 add_library(RVX::Water ALIAS RVX_Water)

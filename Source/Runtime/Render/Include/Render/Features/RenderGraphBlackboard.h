@@ -902,6 +902,10 @@ namespace RVX
             return m_provenance;
         }
 
+        /** @brief A later feature of this frame reads SceneDepthSnapshot. */
+        void RequestSceneDepthSnapshot() noexcept { m_sceneDepthSnapshotRequested = true; }
+        [[nodiscard]] bool IsSceneDepthSnapshotRequested() const noexcept { return m_sceneDepthSnapshotRequested; }
+
         template<typename Entry>
         [[nodiscard]] RenderGraphBlackboardCode Publish(
             RenderFeatureId producer,
@@ -1957,6 +1961,7 @@ namespace RVX
         }
 
         RenderGraphBlackboardProvenance m_provenance{};
+        bool m_sceneDepthSnapshotRequested = false;
         Entries m_entries{};
         std::array<RenderFeatureId,
                    static_cast<size_t>(RenderBlackboardResourceId::Count)>

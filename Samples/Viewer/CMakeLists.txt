@@ -19,6 +19,7 @@ target_link_libraries(RenderVerseViewer PRIVATE
     RVX::RHI
     RVX::RuntimeServices
     RVX::Scene
+    RVX::Water
     RVX::World
     nlohmann_json::nlohmann_json
 )

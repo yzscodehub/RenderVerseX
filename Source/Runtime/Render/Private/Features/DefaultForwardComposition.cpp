@@ -43,11 +43,13 @@ bool DefaultRenderComposition::InitializeDefaultFeatures(
     ConfigureDiffuseGI(dependencies.device, dependencies.pipelineCache,
         dependencies.rayTracingScene, dependencies.resourceRegistry,
         dependencies.resourceViewCache, dependencies.submissionTracker);
-    if (dependencies.device != nullptr && dependencies.shaderProgramProvider != nullptr)
+    if (dependencies.device != nullptr && dependencies.shaderProgramProvider != nullptr &&
+        dependencies.pipelineCache != nullptr)
     {
         m_moduleFeatures = dependencies.moduleFeatures;
         m_moduleFeatureServices.emplace(RenderFeatureServices{.device = *dependencies.device,
                                                               .shaderPrograms = *dependencies.shaderProgramProvider,
+                                                              .pipelineCache = *dependencies.pipelineCache,
                                                               .reverseZ = dependencies.reverseZ});
     }
     if (!EnsureDefaultFeatures(dependencies.pipelineCache))

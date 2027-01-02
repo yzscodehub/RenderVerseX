@@ -16,6 +16,8 @@ namespace RVX
         [[nodiscard]] virtual RenderFeatureDescriptor Describe() const = 0;
         virtual void Prepare(const RenderFeatureContext& context) = 0;
         [[nodiscard]] virtual RenderFeatureReadiness ResolveReadiness() const = 0;
+        /** @brief Ask for SceneDepthSnapshot in this frame. It is only made if a feature needs it. */
+        [[nodiscard]] virtual bool NeedsSceneDepthSnapshot() const { return false; }
         virtual void AddPasses(RenderFeatureGraphBuilder& builder,
                                RenderGraphBlackboard& blackboard) = 0;
         /**

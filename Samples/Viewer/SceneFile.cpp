@@ -67,6 +67,13 @@ namespace
         return node.get<std::string>();
     }
 
+    [[nodiscard]] Vec2 ReadVec2(const Json& node, const std::string& where)
+    {
+        if (!node.is_array() || node.size() != 2)
+            Fail(where, "expected two numbers");
+        return {ReadNumber(node[0], where), ReadNumber(node[1], where)};
+    }
+
     [[nodiscard]] Vec3 ReadVec3(const Json& node, const std::string& where)
     {
         if (!node.is_array() || node.size() != 3)
@@ -488,6 +495,48 @@ namespace
         return result;
     }
 
+    [[nodiscard]] SceneWater ReadWater(const Json& node, const std::string& where)
+    {
+        CheckNames(node, where,
+                   {"position", "size", "depth", "shallowColor", "deepColor", "foamColor", "absorption", "roughness",
+                    "ripples", "reflection", "refraction", "foam", "foamHeight", "waves"});
+        SceneWater result;
+        Water::WaterSurface& water = result.surface;
+        result.position = ReadVec3(node, "position", result.position, where);
+        if (node.contains("size"))
+            water.size = ReadVec2(node["size"], where + ".size");
+        water.depth = ReadNumber(node, "depth", water.depth, where);
+        water.shallowColor = ReadColor(node, "shallowColor", water.shallowColor, where);
+        water.deepColor = ReadColor(node, "deepColor", water.deepColor, where);
+        water.foamColor = ReadColor(node, "foamColor", water.foamColor, where);
+        water.absorption = ReadVec3(node, "absorption", water.absorption, where);
+        water.roughness = ReadNumber(node, "roughness", water.roughness, where);
+        water.rippleStrength = ReadNumber(node, "ripples", water.rippleStrength, where);
+        water.reflection = ReadNumber(node, "reflection", water.reflection, where);
+        water.refraction = ReadNumber(node, "refraction", water.refraction, where);
+        water.foam = ReadNumber(node, "foam", water.foam, where);
+        water.foamHeight = ReadNumber(node, "foamHeight", water.foamHeight, where);
+        const Json waves = node.value("waves", Json::array());
+        if (waves.size() > Water::MaxWaves)
+            Fail(where + ".waves", "more than " + std::to_string(Water::MaxWaves) + " waves");
+        for (const Json& wave : waves)
+        {
+            const std::string waveWhere = where + ".waves[" + std::to_string(water.waveCount) + "]";
+            CheckNames(wave, waveWhere, {"direction", "amplitude", "length", "steepness", "speed", "phase"});
+            Water::Wave& target = water.waves[water.waveCount++];
+            if (wave.contains("direction"))
+                target.direction = ReadVec2(wave["direction"], waveWhere + ".direction");
+            target.amplitude = ReadNumber(wave, "amplitude", target.amplitude, waveWhere);
+            target.length = ReadNumber(wave, "length", target.length, waveWhere);
+            target.steepness = ReadNumber(wave, "steepness", target.steepness, waveWhere);
+            target.speed = ReadNumber(wave, "speed", target.speed, waveWhere);
+            target.phase = radians(ReadNumber(wave, "phase", 0.0f, waveWhere));
+        }
+        if (const std::string problem = Water::FindProblem(water); !problem.empty())
+            Fail(where, problem);
+        return result;
+    }
+
     /** A model is a file name, or an object that also says where it stands and what it does. */
     [[nodiscard]] SceneModel ReadModel(const Json& node, const std::filesystem::path& folder, const std::string& where)
     {
@@ -583,7 +632,7 @@ namespace
     {
         CheckNames(root, "scene",
                    {"title", "shows", "camera", "environment", "settings", "materials", "objects", "models", "lights",
-                    "captureFrame"});
+                    "water", "captureFrame"});
         scene.title = ReadText(root.value("title", Json(file.stem().string())), "title");
 
         if (root.contains("camera"))
@@ -615,6 +664,10 @@ namespace
         const Json lights = root.value("lights", Json::array());
         for (size_t index = 0; index < lights.size(); ++index)
             scene.lights.push_back(ReadLight(lights[index], "lights[" + std::to_string(index) + "]"));
+
+        const Json water = root.value("water", Json::array());
+        for (size_t index = 0; index < water.size(); ++index)
+            scene.water.push_back(ReadWater(water[index], "water[" + std::to_string(index) + "]"));
 
         const Json materials = root.value("materials", Json::object());
         const Json objects = root.value("objects", Json::array());

@@ -12,6 +12,7 @@ namespace RVX
 {
     class IRHIDevice;
     class IShaderProgramProvider;
+    class PipelineCache;
 
     /** @brief The references stay valid as long as the feature. */
     struct RenderFeatureServices
@@ -20,6 +21,7 @@ namespace RVX
         RenderFeatureId id{};
         IRHIDevice& device;
         IShaderProgramProvider& shaderPrograms;
+        PipelineCache& pipelineCache;
         /** Near is 1 and far is 0. */
         bool reverseZ = false;
     };

@@ -11,7 +11,7 @@
 | 骨骼动画 | Animation | 可用 |
 | 资源与着色器烘焙 | ResourceRuntime、ShaderRuntime | 可用 |
 | 粒子 | Particle | 部分可用：和玻璃的先后顺序不对 |
-| 水 | Water | 部分可用 |
+| 水 | Water | 波浪、折射、吸收、天空和屏幕空间反射可用。没有水下视角和阴影 |
 | 植被、河流 | Nature | 部分可用 |
 | 虚拟几何 | 无 | 只有实验代码 |
 

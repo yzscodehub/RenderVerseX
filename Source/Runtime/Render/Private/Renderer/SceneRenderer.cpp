@@ -8931,6 +8931,7 @@ void SceneRenderer::BuildRenderGraph()
     featureContext.snapshotInputs = RenderFeatureSnapshotView(
         m_featureSnapshot,
         GetBuiltinRenderFeatureChannelRegistry());
+    featureContext.view = std::make_shared<const ViewData>(m_viewData);
     featureContext.channels = m_channels;
     if (featureDevice != nullptr)
     {

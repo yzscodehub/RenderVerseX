@@ -929,11 +929,19 @@ rvx_add_gtest(
 )
 
 rvx_add_gtest(
+    NAME WaterModuleValidation
+    LANE unit
+    SOURCES WaterModuleValidation/main.cpp
+    LIBS
+        RVX::Water
+    TAGS subsystem.water
+)
+
+rvx_add_gtest(
     NAME WaterValidation
     LANE unit
     SOURCES WaterValidation/main.cpp
     LIBS RVX::Water
-    DEFINES RVX_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
     TAGS subsystem.water subsystem.scene suite.water
     TIMEOUT 30
 )

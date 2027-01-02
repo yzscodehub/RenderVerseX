@@ -1361,7 +1361,7 @@ void ForwardSpecialFeatureAdapter::AddPasses(
             HasThinTransmissionDraws(m_recordContext),
             transmissionStatus.requestedEnabled && transmissionStatus.supported &&
                 transmissionStatus.enabled);
-    if (riverRequested)
+    if (riverRequested || blackboard.IsSceneDepthSnapshotRequested())
     {
         depthDemand.requested = depthDemand.required = true;
     }

@@ -18,6 +18,7 @@ RenderVerseViewer Samples/Scenes/sponza.json --measure 600
 | `lights` | `type` 为 `sun`（`direction`、`lux`）、`point` 或 `spot`（`position`、`lumens` 或 `candela`、`range`，聚光另有 `target`、`innerAngle`、`outerAngle`）；`color`、`shadows` |
 | `settings` | `ev100`、`antialiasing`（`taa`/`fxaa`/`none`）、`bloom`、`ambientOcclusion`、`reflections`（屏幕空间反射）、`shadowDistance`、`contrast`、`saturation` |
 | `materials` | 命名材质：`color`、`alpha`、`metallic`、`roughness`、`emissive`、`emissiveStrength`、`clearcoat`、`clearcoatRoughness`、`specular`、`ior`、`transmission`、`thickness`、`attenuationColor`、`attenuationDistance`、`doubleSided` |
+| `water` | 水面列表，每块水平放置：`position`、`size`、`depth`（多深时到达深水颜色）、`shallowColor`、`deepColor`、`foamColor`、`absorption`（每米吸收多少光）、`roughness`、`ripples`（细小波纹）、`reflection`（1 是真实的水）、`refraction`、`foam`、`foamHeight`（浪多高时起泡沫）；`waves` 最多 8 个波：`direction`、`amplitude`、`length`、`steepness`、`speed`、`phase` |
 | `objects` | 基本形状，见下 |
 | `models` | 要加载的 glTF 文件。可以只写文件名，也可以写 `file`、`position`、`rotation`、`scale`、`animation`（播放的动画名）；`moveTo` 让它在 `frames` 帧内直线走到新的 `position` |
 | `captureFrame` | 加载完成后第几帧截图，默认 60 |

@@ -14,6 +14,7 @@
 #include "Runtime/Window/WindowSubsystem.h"
 #include "Scene/ECS/AnimationFragments.h"
 #include "Scene/ECS/SceneEcsRuntime.h"
+#include "Water/WaterModule.h"
 #include "World/World.h"
 
 #include <algorithm>
@@ -202,6 +203,7 @@ namespace
             config.initialRenderFrameSettings.rayTracing.enabled = false;
             config.resourceManager.asyncThreadCount = 4;
             m_engine.SetConfig(config);
+            m_engine.AddModule(std::make_unique<Water::WaterModule>());
 
             auto* window = m_engine.AddSubsystem<WindowSubsystem>();
             WindowConfig windowConfig;
@@ -266,6 +268,12 @@ namespace
             }
             if (scene.sky)
                 Spawn({}, *scene.sky);
+            for (const SceneWater& water : scene.water)
+            {
+                SceneECS::RuntimeEntityDesc desc;
+                desc.localTransform.translation = water.position;
+                Spawn(desc, water.surface);
+            }
 
             const auto runtime = m_world->GetSceneEcsRuntime().GetSceneRuntimeId();
             std::string error;

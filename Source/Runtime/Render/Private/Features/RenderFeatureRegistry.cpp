@@ -842,6 +842,15 @@ RenderFeatureRegistryCode RenderFeatureRegistry::AddPasses(
     m_recordedGraphIdentity = builder.GetGraphIdentity();
     m_recordedGraphGeneration = builder.GetRecordingGeneration();
 
+    for (const ActiveFeature& active : m_activeFeatures)
+    {
+        const Entry* entry = active.addPasses ? FindEntry(active.featureId) : nullptr;
+        if (entry != nullptr && entry->feature->NeedsSceneDepthSnapshot())
+        {
+            blackboard.RequestSceneDepthSnapshot();
+        }
+    }
+
     for (RenderFeatureId featureId : m_executionOrder)
     {
         const auto activeIt = std::find_if(

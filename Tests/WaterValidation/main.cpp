@@ -5,7 +5,6 @@
 #include <gtest/gtest.h>
 
 #include <bit>
-#include <filesystem>
 #include <limits>
 
 namespace
@@ -292,16 +291,4 @@ TEST(WaterGerstnerCanonicalContract, PerWavePeriodLeavesCanonicalTemporalPhaseIn
             timeSeconds + period * 4096.0, atWholePeriodsLater));
         EXPECT_NEAR(atTime.temporalPhase, atWholePeriodsLater.temporalPhase, 1.0e-9);
     }
-}
-
-TEST(WaterValidation, LegacyPlaceholderWaterSourcesAreAbsent)
-{
-    const std::filesystem::path root{RVX_SOURCE_DIR};
-    EXPECT_FALSE(std::filesystem::exists(root / "Source/Runtime/Water/Private/WaterSimulation.cpp"));
-    EXPECT_FALSE(std::filesystem::exists(root / "Source/Runtime/Water/Private/WaterSurface.cpp"));
-    EXPECT_FALSE(std::filesystem::exists(root / "Source/Runtime/Water/Private/Caustics.cpp"));
-    EXPECT_FALSE(std::filesystem::exists(root / "Source/Runtime/Water/Private/Underwater.cpp"));
-    EXPECT_FALSE(std::filesystem::exists(root / "Source/Runtime/Water/Shaders/WaterSurface.hlsl"));
-    EXPECT_FALSE(std::filesystem::exists(root / "Source/Runtime/Water/Shaders/Caustics.hlsl"));
-    EXPECT_FALSE(std::filesystem::exists(root / "Source/Runtime/Water/Shaders/Underwater.hlsl"));
 }

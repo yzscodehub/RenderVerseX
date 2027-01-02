@@ -1717,7 +1717,7 @@ void DeferredForwardSpecialFeatureAdapter::AddPasses(
             HasThinTransmissionDraws(postLightingContext),
             transmissionStatus.requestedEnabled && transmissionStatus.supported &&
                 transmissionStatus.enabled);
-    if (riverRequested)
+    if (riverRequested || blackboard.IsSceneDepthSnapshotRequested())
     {
         depthDemand.requested = depthDemand.required = true;
     }

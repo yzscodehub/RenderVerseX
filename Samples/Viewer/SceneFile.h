@@ -5,6 +5,7 @@
 #include "Core/MathTypes.h"
 #include "RenderContracts/RenderFrameTypes.h"
 #include "Scene/ECS/RenderFragments.h"
+#include "Water/WaterSurface.h"
 
 #include <filesystem>
 #include <optional>
@@ -46,12 +47,19 @@ namespace RVX::Viewer
         uint32 moveFrames = 0;
     };
 
+    struct SceneWater
+    {
+        Vec3 position{0.0f};
+        Water::WaterSurface surface;
+    };
+
     /** @brief Everything the viewer needs to show one scene. The format is described in Samples/Scenes/README.md. */
     struct SceneFile
     {
         std::string title;
         SceneCamera camera;
         std::vector<SceneLight> lights;
+        std::vector<SceneWater> water;
         /** Models to load. The first one holds the shapes of the scene file, if it has any. */
         std::vector<SceneModel> models;
         /** HDR image that lights the scene. Empty when @ref sky is used instead. */
