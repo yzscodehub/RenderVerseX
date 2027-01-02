@@ -27,6 +27,10 @@ namespace RVX::Viewer
         float32 fovDegrees = 45.0f;
         float32 nearPlane = 0.1f;
         float32 farPlane = 500.0f;
+        /** The camera moves here in a straight line after loading. Zero frames keep it in place. */
+        Vec3 endPosition{0.0f};
+        Vec3 endTarget{0.0f};
+        uint32 moveFrames = 0;
     };
 
     /** @brief Everything the viewer needs to show one scene. The format is described in Samples/Scenes/README.md. */

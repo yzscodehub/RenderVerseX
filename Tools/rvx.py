@@ -117,6 +117,9 @@ def capture_one(config: str, item: dict, folder: Path) -> str:
     image.unlink(missing_ok=True)
     log = folder / f"{item['id']}.log"
     if "scene" in item:
+        missing = [path for path in item.get("needs", []) if not (ROOT / path).is_file()]
+        if missing:
+            return f"skipped: {missing[0]} is not on this machine"
         host = tree / "Samples/Viewer" / config.capitalize()
         command = [str(host / "RenderVerseViewer.exe"), str(ROOT / "Samples/Scenes" / f"{item['scene']}.json"),
                    "--capture", str(image), "--pipeline", item.get("pipeline", "deferred"),
@@ -265,7 +268,9 @@ def accept_baseline(allow_failures: bool) -> int:
     if result["modified"]:
         sys.exit("The latest results come from uncommitted changes. Commit and run the check again.")
     failed = [name for lane in result.get("tests", {}).values() for name in lane["failed"]]
-    failed += [name for name, state in result.get("captures", {}).items() if state != "ok"]
+    # Large models are not on every machine. Leaving them out is not a failure.
+    failed += [name for name, state in result.get("captures", {}).items()
+               if state != "ok" and not state.startswith("skipped")]
     if failed and not allow_failures:
         sys.exit("Not accepted, these failed:\n  " + "\n  ".join(failed)
                  + "\nFix them, or pass --known-failures to record them.")

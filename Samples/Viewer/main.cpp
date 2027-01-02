@@ -15,10 +15,13 @@
 #include "Scene/ECS/SceneEcsRuntime.h"
 #include "World/World.h"
 
+#include <algorithm>
 #include <charconv>
 #include <chrono>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
+#include <numeric>
 #include <stdexcept>
 #include <string_view>
 #include <thread>
@@ -41,12 +44,14 @@ namespace
         uint32 width = 1280;
         uint32 height = 720;
         uint32 loadSeconds = 60;
+        uint32 measureFrames = 0;
         bool validation = false;
     };
 
     constexpr const char* Usage =
         "RenderVerseViewer <scene.json> [options]\n"
         "  --capture <file.ppm>               save one frame and exit\n"
+        "  --measure <frames>                 print frame times and exit\n"
         "  --pipeline deferred|forward-plus\n"
         "  --render-path direct|gpu-driven\n"
         "  --backend dx12|vulkan\n"
@@ -102,6 +107,8 @@ namespace
                                                                    : RenderGPUDrivenMode::ForceEnabled;
             else if (option == "--backend")
                 options.backend = choose("dx12", "vulkan") ? RHIBackendType::DX12 : RHIBackendType::Vulkan;
+            else if (option == "--measure")
+                options.measureFrames = ParseNumber(value, option);
             else if (option == "--load-seconds")
                 options.loadSeconds = ParseNumber(value, option);
             else if (option == "--size")
@@ -117,6 +124,8 @@ namespace
         }
         if (options.scene.empty())
             throw std::invalid_argument("no scene given");
+        if (options.measureFrames != 0 && !options.capture.empty())
+            throw std::invalid_argument("--measure and --capture cannot be combined");
         return options;
     }
 
@@ -158,7 +167,9 @@ namespace
             Start(scene);
             CreateScene(scene);
             Load();
-            if (m_options.capture.empty())
+            if (m_options.measureFrames != 0)
+                Measure(scene);
+            else if (m_options.capture.empty())
                 Show();
             else
                 Capture(scene);
@@ -172,7 +183,7 @@ namespace
 
         void Start(const SceneFile& scene)
         {
-            const bool capture = !m_options.capture.empty();
+            const bool capture = !m_options.capture.empty() || m_options.measureFrames != 0;
             m_title = scene.title + " - RenderVerseX";
             EngineConfig config;
             config.appName = m_title.c_str();
@@ -287,6 +298,18 @@ namespace
                    cameras.LookAt(m_camera, m_position + m_forward);
         }
 
+        void FollowPath(const SceneCamera& camera, uint32 frame)
+        {
+            if (camera.moveFrames == 0)
+                return;
+            const float32 along =
+                std::min(static_cast<float32>(frame) / static_cast<float32>(camera.moveFrames), 1.0f);
+            m_position = glm::mix(camera.position, camera.endPosition, along);
+            m_forward = normalize(glm::mix(camera.target, camera.endTarget, along) - m_position);
+            if (!PlaceCamera())
+                throw std::runtime_error("the camera path is not usable");
+        }
+
         void MoveCamera(float32 deltaSeconds)
         {
             const auto axis = [this](int positive, int negative)
@@ -376,7 +399,11 @@ namespace
             if (!m_engine.ResetEffectFrameTime(1) || m_engine.RequestRenderTemporalReset() == 0)
                 throw std::runtime_error("the frame history could not be reset");
             for (uint32 frame = 0; frame < scene.captureFrame; ++frame)
+            {
+                FollowPath(scene.camera, frame);
                 TickAndPresent();
+            }
+            FollowPath(scene.camera, scene.captureFrame);
 
             constexpr uint64 RequestId = 1;
             RenderFrameCaptureRequest request;
@@ -409,12 +436,58 @@ namespace
             }
         }
 
+        /** Time between presented frames, along the camera path if there is one, and GPU time per frame. */
+        void Measure(const SceneFile& scene)
+        {
+            constexpr uint32 WarmUpFrames = 120;
+            std::vector<float64> times;
+            std::vector<float64> gpuTimes;
+            uint64 lastGpuFrame = 0;
+            auto last = Clock::now();
+            for (uint32 frame = 0; frame < WarmUpFrames + m_options.measureFrames; ++frame)
+            {
+                FollowPath(scene.camera, frame < WarmUpFrames ? 0 : frame - WarmUpFrames);
+                m_engine.Tick(FixedDeltaSeconds);
+                // One frame may wait while the next is built. Without a limit, frames would be replaced unseen.
+                WaitForPresent(1);
+                const auto now = Clock::now();
+                const auto gpu = m_render->GetDiagnosticsSnapshot().gpuFrameTiming;
+                if (frame >= WarmUpFrames)
+                {
+                    times.push_back(std::chrono::duration<float64, std::milli>(now - last).count());
+                    if (gpu.sourceFrameSequence != lastGpuFrame && gpu.terminalCriticalPathMilliseconds.IsAvailable())
+                        gpuTimes.push_back(*gpu.terminalCriticalPathMilliseconds.GetValue());
+                }
+                lastGpuFrame = gpu.sourceFrameSequence;
+                last = now;
+            }
+            const auto report = [](const char* name, std::vector<float64>& values)
+            {
+                if (values.empty())
+                    return;
+                const float64 average =
+                    std::accumulate(values.begin(), values.end(), 0.0) / static_cast<float64>(values.size());
+                std::sort(values.begin(), values.end());
+                std::cout << name << " average " << average << " ms, 95% within " << values[values.size() * 95 / 100]
+                          << " ms, slowest " << values.back() << " ms, " << values.size() << " frames\n";
+            };
+            std::cout << std::fixed << std::setprecision(2);
+            report("frame", times);
+            report("gpu", gpuTimes);
+        }
+
         void TickAndPresent()
         {
             m_engine.Tick(FixedDeltaSeconds);
+            WaitForPresent(0);
+        }
+
+        /** Wait until at most @p pending of the accepted frames are not on screen yet. */
+        void WaitForPresent(uint64 pending)
+        {
             const uint64 sequence = m_engine.GetRenderRuntimeDiagnostics().requiredSceneFrameSequence;
             const auto deadline = Clock::now() + std::chrono::seconds(20);
-            while (m_render->GetDiagnosticsSnapshot().lastPresentedFrameSequence < sequence)
+            while (m_render->GetDiagnosticsSnapshot().lastPresentedFrameSequence + pending < sequence)
             {
                 if (Clock::now() > deadline)
                     throw std::runtime_error("a frame was not presented");

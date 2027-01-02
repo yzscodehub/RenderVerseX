@@ -78,13 +78,14 @@ class CompareResultsTests(unittest.TestCase):
 
 
 class AcceptBaselineTests(unittest.TestCase):
-    def accept(self, failed: list[str], allow: bool) -> bool:
+    def accept(self, failed: list[str], allow: bool, capture: str = "ok") -> bool:
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             (root / "latest").mkdir()
             (root / "latest/result.json").write_text(json.dumps({
                 "commit": "0" * 40, "modified": False,
-                "tests": {"unit": {"total": 1, "failed": failed, "notRun": []}}}), encoding="utf-8")
+                "tests": {"unit": {"total": 1, "failed": failed, "notRun": []}},
+                "captures": {"picture": capture}}), encoding="utf-8")
             with mock.patch.object(rvx, "BASELINE", root / "baseline"), \
                     mock.patch.object(rvx, "LATEST", root / "latest"):
                 try:
@@ -97,6 +98,15 @@ class AcceptBaselineTests(unittest.TestCase):
         self.assertTrue(self.accept([], False))
         self.assertFalse(self.accept(["broken"], False))
         self.assertTrue(self.accept(["broken"], True))
+
+    def test_a_missing_model_is_not_a_failed_picture(self) -> None:
+        self.assertTrue(self.accept([], False, "skipped: model.glb is not on this machine"))
+        self.assertFalse(self.accept([], False, "timed out after 90 s"))
+
+    def test_a_scene_without_its_model_is_skipped(self) -> None:
+        item = {"id": "picture", "scene": "bistro", "needs": ["no/such/model.glb"]}
+        with tempfile.TemporaryDirectory() as folder:
+            self.assertTrue(rvx.capture_one("release", item, Path(folder)).startswith("skipped: no/such/model.glb"))
 
 
 if __name__ == "__main__":

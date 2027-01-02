@@ -1,0 +1,12 @@
+{
+  "title": "Bistro",
+  "shows": "A dense street: 1591 parts, 132 materials, 2.8 million triangles. The heavy scene for frame times.",
+  "camera": {"position": [-21, 2.3, -7.5], "target": [-2, 3.9, 0.5], "fov": 58, "far": 300,
+    "moveTo": {"position": [-16, 2.3, -5.5], "target": [0, 3.6, 2.5], "frames": 240}},
+  "environment": {"hdr": "../RenderVerseSamples/Assets/environments/kloofendal-48d-partly-cloudy-pure-sky/kloofendal_48d_partly_cloudy_puresky_2k.hdr", "maxBrightness": 50},
+  "settings": {"ev100": 0.4, "shadowDistance": 120},
+  "lights": [
+    {"type": "sun", "direction": [0.62, -0.62, 0.48], "lux": 7, "color": "#ffe9cf"}
+  ],
+  "models": ["../../assets/models/bistro/bistro-exterior.glb"]
+}

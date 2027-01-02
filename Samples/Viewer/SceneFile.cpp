@@ -555,12 +555,24 @@ namespace
         if (root.contains("camera"))
         {
             const Json& camera = root["camera"];
-            CheckNames(camera, "camera", {"position", "target", "fov", "near", "far"});
+            CheckNames(camera, "camera", {"position", "target", "fov", "near", "far", "moveTo"});
             scene.camera.position = ReadVec3(camera, "position", scene.camera.position, "camera");
             scene.camera.target = ReadVec3(camera, "target", scene.camera.target, "camera");
             scene.camera.fovDegrees = ReadNumber(camera, "fov", scene.camera.fovDegrees, "camera");
             scene.camera.nearPlane = ReadNumber(camera, "near", scene.camera.nearPlane, "camera");
             scene.camera.farPlane = ReadNumber(camera, "far", scene.camera.farPlane, "camera");
+            if (camera.contains("moveTo"))
+            {
+                const Json& move = camera["moveTo"];
+                const std::string where = "camera.moveTo";
+                CheckNames(move, where, {"position", "target", "frames"});
+                scene.camera.endPosition = ReadVec3(move, "position", scene.camera.position, where);
+                scene.camera.endTarget = ReadVec3(move, "target", scene.camera.target, where);
+                const float32 frames = ReadNumber(move, "frames", 0.0f, where);
+                if (frames < 1.0f)
+                    Fail(where + ".frames", "expected at least one frame");
+                scene.camera.moveFrames = static_cast<uint32>(frames);
+            }
         }
         ReadEnvironment(root.value("environment", Json::object()), file.parent_path(), scene);
         ReadSettings(root.value("settings", Json::object()), scene);

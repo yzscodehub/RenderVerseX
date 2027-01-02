@@ -5,6 +5,7 @@
 ```
 RenderVerseViewer Samples/Scenes/materials.json
 RenderVerseViewer Samples/Scenes/materials.json --capture out.ppm --pipeline forward-plus
+RenderVerseViewer Samples/Scenes/sponza.json --measure 600
 ```
 
 写错名字会直接报错并指出位置。长度单位是米，角度单位是度。颜色写成 `"#rrggbb"`（sRGB）或三个线性数值。
@@ -12,7 +13,7 @@ RenderVerseViewer Samples/Scenes/materials.json --capture out.ppm --pipeline for
 | 名字 | 内容 |
 |---|---|
 | `title`、`shows` | 标题；这个场景检验什么，画面上应该看到什么 |
-| `camera` | `position`、`target`、`fov`、`near`、`far` |
+| `camera` | `position`、`target`、`fov`、`near`、`far`；`moveTo` 让相机在 `frames` 帧内直线移到新的 `position` 和 `target`，用来检验移动画面 |
 | `environment` | `hdr`（贴图，会照亮场景；`maxBrightness` 压暗贴图里的太阳，避免和场景的太阳光重复），或 `color`，或 `zenith`/`horizon`/`ground`（后两种只作背景） |
 | `lights` | `type` 为 `sun`（`direction`、`lux`）、`point` 或 `spot`（`position`、`lumens` 或 `candela`、`range`，聚光另有 `target`、`innerAngle`、`outerAngle`）；`color`、`shadows` |
 | `settings` | `ev100`、`antialiasing`（`taa`/`fxaa`/`none`）、`bloom`、`ambientOcclusion`、`shadowDistance`、`contrast`、`saturation` |
@@ -35,3 +36,13 @@ RenderVerseViewer Samples/Scenes/materials.json --capture out.ppm --pipeline for
 2. 延迟和前向两条路径都能渲染。
 3. 每次渲染的结果完全一致。
 4. 机位固定，并加入 `Tools/captures.json`。
+
+## 需要另外准备的模型
+
+Bistro 有 208 MB，不在仓库里。准备好 ORCA Bistro 外景的 GLB 后运行一次：
+
+```
+python Tools/prepare_bistro.py <bistro-exterior.glb>
+```
+
+没有它的机器会跳过这个场景。
