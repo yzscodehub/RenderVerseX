@@ -1242,7 +1242,7 @@ namespace RVX
                 }
                 return fail(TangentGenerationFailure::ConflictingCornerBasis);
             }
-            if (data.invalidOutput)
+            if (data.invalidOutput && !recordMikkRejectedFaces())
             {
                 return fail(TangentGenerationFailure::MikkInvalidOutput);
             }

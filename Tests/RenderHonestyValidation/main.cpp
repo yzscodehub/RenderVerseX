@@ -3162,6 +3162,34 @@ TEST_F(RenderHonestyValidationFixture, MeshGenerateTangentsUsesUInt16Indices)
 }
 
 TEST_F(RenderHonestyValidationFixture,
+       MeshGenerateTangentsKeepsTheMeshWhenOneCornerHasNoUsableTangent)
+{
+    // Authored meshes contain a few bad normals. The first normal points along
+    // the texture direction, so its projected tangent vanishes.
+    RVX::Mesh mesh;
+    mesh.SetPositions({{0.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}});
+    mesh.SetNormals({{1.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 1.0f}});
+    mesh.SetUVs({{0.0f, 0.0f}, {1.0f, 0.0f}, {0.0f, 1.0f}});
+    mesh.SetIndices(std::vector<RVX::uint32>{0u, 1u, 2u});
+
+    const RVX::TangentGenerationResult result = mesh.GenerateTangentsDetailed();
+    ASSERT_TRUE(result.success) << static_cast<int>(result.failure);
+    EXPECT_EQ(result.mikkRejectedTriangleCount, 1u);
+    EXPECT_EQ(result.fallbackCornerCount, 1u);
+
+    const RVX::VertexAttribute* tangents =
+        mesh.GetAttribute(RVX::VertexBufferNames::Tangent);
+    ASSERT_NE(tangents, nullptr);
+    const float* values = static_cast<const float*>(tangents->GetData());
+    // The bad corner gets a unit tangent perpendicular to its own normal.
+    EXPECT_NEAR(values[0], 0.0f, 1.0e-4f);
+    EXPECT_NEAR(values[1] * values[1] + values[2] * values[2], 1.0f, 1.0e-4f);
+    // The good corners keep the generated tangent.
+    EXPECT_NEAR(values[4], 1.0f, 1.0e-4f);
+    EXPECT_NEAR(values[8], 1.0f, 1.0e-4f);
+}
+
+TEST_F(RenderHonestyValidationFixture,
        MeshGenerateTangentsUsesMikkAndDeterministicDegenerateFallback)
 {
     const auto makeMesh = []()
