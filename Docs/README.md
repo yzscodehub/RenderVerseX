@@ -12,6 +12,7 @@
 | [模块扩展](architecture/modules.md) | 以后怎样加入物理、音频这类可选模块 |
 | [决策记录](decisions/README.md) | 已经定下的选择和理由 |
 | [路线图](roadmap.md) | 现在做什么，接下来做什么 |
+| [功能状态](capabilities.md) | 每个功能做到了什么程度 |
 
 ## 使用
 
@@ -22,10 +23,5 @@
 | [出货验证](shipping-validation.md) | 出货版的检查 |
 | [测试场景](../Samples/Scenes/README.md) | 场景文件的格式和要求 |
 | [样例](../Samples/RenderVerseSamples/README.md) | 展示场景和样例程序 |
-
-## 清单
-
-[能力清单](engine-capabilities.json) 记录每个功能的实现状态，[模块清单](module-boundaries.json)
-规定模块之间允许的依赖（[检查脚本](module-boundaries.md)）。两者都由脚本检查。
 
 2027 年 1 月整理之前的文档、实验脚本和已移出的模块，保存在标签 `archive/full-engine-2027-01`。

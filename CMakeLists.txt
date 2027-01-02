@@ -3,7 +3,7 @@ project(RenderVerseX VERSION 0.1.0 LANGUAGES CXX)
 
 include(${CMAKE_SOURCE_DIR}/cmake/RVXModuleInventory.cmake)
 set(RVX_MODULE_MANIFEST
-    "${CMAKE_SOURCE_DIR}/Docs/module-boundaries.json")
+    "${CMAKE_SOURCE_DIR}/cmake/modules.json")
 set(RVX_MODULE_INVENTORY
     "${CMAKE_BINARY_DIR}/Architecture/RVXModuleInventory-$<CONFIG>.json")
 

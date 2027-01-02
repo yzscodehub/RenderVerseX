@@ -174,7 +174,7 @@ rvx_add_validation_test(
     TIMEOUT 30
     WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
 )
-foreach(_rvx_tool rvx lint)
+foreach(_rvx_tool rvx lint modules)
     rvx_add_validation_test(
         LANE unit
         NAME "DeveloperTool_${_rvx_tool}"

@@ -5,7 +5,7 @@
 
 | Evidence | Validator |
 | --- | --- |
-| Runtime dependency graph | [Target closure](../Scripts/check_shipping_target_closure.py) |
+| Runtime dependency graph | [Module rules](../Tools/modules.py) |
 | Consumer imports | [Dynamic dependencies](../Scripts/check_shipping_dynamic_dependencies.py) |
 | Cooked package | [Host fixture](../Scripts/run_shipping_fixture.cmake) |
 | Presented frames and shutdown | [Evidence checks](../Scripts/check_shipping_evidence.py) |

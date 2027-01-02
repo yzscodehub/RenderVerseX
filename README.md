@@ -4,7 +4,7 @@
 Deferred、Forward+、硬件光追、实时全局光照和虚拟几何，并且画面正确性可以验证。
 
 完整目标和不做的事见[目标与边界](Docs/architecture/goals.md)，当前进度见[路线图](Docs/roadmap.md)，
-各功能的实现状态见[能力清单](Docs/engine-capabilities.json)。
+各功能的实现状态见[功能状态](Docs/capabilities.md)。
 
 ## 构建
 

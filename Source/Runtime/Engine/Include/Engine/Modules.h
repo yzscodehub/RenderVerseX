@@ -23,12 +23,6 @@
  * RenderGraph is exposed as the narrow `RVX::RenderGraph` link target, but it
  * is registered as part of the Render Manifest module rather than claiming a
  * separate policy module.
- *
- * Audio and Scripting are currently partial Engine features. UI is an optional
- * backend-neutral packet producer. AI and Networking compile as experimental
- * modules but are not part of Engine composition. Editor remains deferred.
- * The authoritative status and evidence are recorded in
- * `Docs/engine-capabilities.json`.
  */
 
 #include "Engine/Engine.h"
