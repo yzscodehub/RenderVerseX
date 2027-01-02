@@ -361,6 +361,21 @@ namespace
             return true;
         }
 
+        /** Without this a model that is stuck looks the same as a slow one. */
+        [[nodiscard]] std::string DescribeUnfinished() const
+        {
+            std::string text;
+            for (size_t index = 0; index < m_models.size(); ++index)
+            {
+                const auto status = m_services->GetModelStatus(m_models[index]);
+                if (status && status->state != ResourceSceneAdapters::EcsSceneAssetLoadState::FullyResident)
+                    text += ", model " + std::to_string(index) + " is in state " +
+                        std::to_string(static_cast<uint32>(status->state)) +
+                        (status->diagnostic.empty() ? "" : " (" + status->diagnostic + ")");
+            }
+            return text;
+        }
+
         void Load()
         {
             const auto start = Clock::now();
@@ -368,7 +383,7 @@ namespace
             {
                 if (Clock::now() - start > std::chrono::seconds(m_options.loadSeconds))
                     throw std::runtime_error("loading did not finish in " + std::to_string(m_options.loadSeconds) +
-                                             " seconds");
+                                             " seconds" + DescribeUnfinished());
                 if (m_engine.ShouldShutdown())
                     throw std::runtime_error("the window was closed while loading");
                 Step();
