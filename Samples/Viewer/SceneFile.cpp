@@ -523,11 +523,13 @@ namespace
     {
         const std::string where = "settings";
         CheckNames(node, where,
-                   {"ev100", "antialiasing", "bloom", "ambientOcclusion", "shadowDistance", "contrast", "saturation"});
+                   {"ev100", "antialiasing", "bloom", "ambientOcclusion", "reflections", "shadowDistance", "contrast",
+                    "saturation"});
         scene.postProcess.exposureSettings.manualEV100 = ReadNumber(node, "ev100", 0.0f, where);
         scene.postProcess.enableBloom = node.contains("bloom");
         scene.postProcess.bloomIntensity = ReadNumber(node, "bloom", 0.0f, where);
         scene.postProcess.ambientOcclusion.enabled = ReadBool(node, "ambientOcclusion", true, where);
+        scene.postProcess.enableSSR = ReadBool(node, "reflections", false, where);
         scene.postProcess.colorGradingContrast = ReadNumber(node, "contrast", 1.0f, where);
         scene.postProcess.colorGradingSaturation = ReadNumber(node, "saturation", 1.0f, where);
         scene.shadows.maxDistance = ReadNumber(node, "shadowDistance", 60.0f, where);

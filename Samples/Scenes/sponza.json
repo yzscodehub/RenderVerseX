@@ -1,10 +1,10 @@
 {
   "title": "Sponza",
-  "shows": "A whole scene while the camera moves: textures, cut-out plants, sun and lamps, bloom. Edges stay smooth without trails or flicker.",
+  "shows": "A whole scene while the camera moves: textures, cut-out plants, sun and lamps, bloom, screen space reflections, color grading. Edges stay smooth without trails or flicker.",
   "camera": {"position": [-10.5, 1.9, -0.6], "target": [6, 3.1, 0.2], "fov": 62, "far": 120,
     "moveTo": {"position": [-7.5, 2.1, 0.1], "target": [8, 3.0, -0.4], "frames": 120}},
   "environment": {"hdr": "../RenderVerseSamples/Assets/environments/kloofendal-48d-partly-cloudy-pure-sky/kloofendal_48d_partly_cloudy_puresky_2k.hdr", "maxBrightness": 20},
-  "settings": {"ev100": 0.2, "bloom": 0.08, "shadowDistance": 50},
+  "settings": {"ev100": 0.2, "bloom": 0.08, "reflections": true, "contrast": 1.05, "saturation": 1.1, "shadowDistance": 50},
   "lights": [
     {"type": "sun", "direction": [0.28, -0.92, 0.27], "lux": 11, "color": "#ffe8c8"},
     {"type": "point", "position": [-4.9, 1.6, 1.4], "lumens": 160, "range": 6, "color": "#ff9a4a", "shadows": false},

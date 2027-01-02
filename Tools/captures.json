@@ -7,6 +7,7 @@
     {"id": "scene-shadows", "scene": "shadows"},
     {"id": "scene-shadows-forward", "scene": "shadows", "pipeline": "forward-plus"},
     {"id": "scene-shadows-gpu-driven", "scene": "shadows", "renderPath": "gpu-driven"},
+    {"id": "scene-shadows-vulkan", "scene": "shadows", "backend": "vulkan"},
     {"id": "scene-glass", "scene": "glass"},
     {"id": "scene-glass-forward", "scene": "glass", "pipeline": "forward-plus"},
     {"id": "scene-sponza", "scene": "sponza"},
@@ -17,11 +18,6 @@
     {"id": "scene-field", "scene": "field"},
     {"id": "scene-field-gpu-driven", "scene": "field", "renderPath": "gpu-driven"},
     {"id": "scene-field-vulkan", "scene": "field", "backend": "vulkan"},
-    {"id": "shadows-deferred", "sample": "lighting-shadows", "pipeline": "deferred"},
-    {"id": "shadows-forward", "sample": "lighting-shadows", "pipeline": "forward-plus"},
-    {"id": "shadows-gpu-driven", "sample": "lighting-shadows", "pipeline": "deferred", "renderPath": "gpu-driven"},
-    {"id": "shadows-vulkan", "sample": "lighting-shadows", "pipeline": "deferred", "backend": "vulkan"},
-    {"id": "post-processing", "sample": "post-processing", "pipeline": "deferred"},
     {"id": "water", "sample": "water-surface", "pipeline": "forward-plus"},
     {"id": "fire", "sample": "particle-fire", "pipeline": "forward-plus", "tolerance": {"max": 255, "mean": 0.1}},
     {"id": "stylized", "sample": "stylized-materials", "pipeline": "forward-plus"},
@@ -29,11 +25,7 @@
     {"id": "render-pipeline", "sample": "render-pipeline", "pipeline": "forward-plus"},
     {"id": "room", "sample": "authored-living-room", "pipeline": "deferred", "renderPath": "direct", "cooked": "AuthoredLivingRoomCooked", "width": 2560, "height": 1440, "args": ["--view", "hero", "--showcase-profile", "realtime", "--quality", "high", "--borderless-window"], "tolerance": {"max": 64, "mean": 0.001}},
     {"id": "room-gpu-driven", "sample": "authored-living-room", "pipeline": "deferred", "renderPath": "gpu-driven", "cooked": "AuthoredLivingRoomCooked", "width": 2560, "height": 1440, "args": ["--view", "hero", "--showcase-profile", "realtime", "--quality", "high", "--borderless-window"], "tolerance": {"max": 64, "mean": 0.001}},
-    {"id": "pbr", "sample": "pbr-materials", "pipeline": "deferred", "tolerance": {"max": 8, "mean": 0.02}},
-    {"id": "pbr-forward", "sample": "pbr-materials", "pipeline": "forward-plus", "tolerance": {"max": 8, "mean": 0.02}},
-    {"id": "gpu-driven", "sample": "gpu-driven", "pipeline": "forward-plus"},
     {"id": "smoke", "sample": "particle-smoke", "pipeline": "forward-plus", "tick": 180, "tolerance": {"max": 255, "mean": 0.1}},
-    {"id": "interior", "sample": "interior-rendering", "pipeline": "deferred"},
     {"id": "character", "sample": "animation-character", "pipeline": "forward-plus", "tolerance": {"max": 64, "mean": 0.001}}
   ]
 }

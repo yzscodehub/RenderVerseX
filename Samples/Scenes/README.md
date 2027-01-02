@@ -16,7 +16,7 @@ RenderVerseViewer Samples/Scenes/sponza.json --measure 600
 | `camera` | `position`、`target`、`fov`、`near`、`far`；`moveTo` 让相机在 `frames` 帧内直线移到新的 `position` 和 `target`，用来检验移动画面 |
 | `environment` | `hdr`（贴图，会照亮场景；`maxBrightness` 压暗贴图里的太阳，避免和场景的太阳光重复），或 `color`，或 `zenith`/`horizon`/`ground`（后两种只作背景） |
 | `lights` | `type` 为 `sun`（`direction`、`lux`）、`point` 或 `spot`（`position`、`lumens` 或 `candela`、`range`，聚光另有 `target`、`innerAngle`、`outerAngle`）；`color`、`shadows` |
-| `settings` | `ev100`、`antialiasing`（`taa`/`fxaa`/`none`）、`bloom`、`ambientOcclusion`、`shadowDistance`、`contrast`、`saturation` |
+| `settings` | `ev100`、`antialiasing`（`taa`/`fxaa`/`none`）、`bloom`、`ambientOcclusion`、`reflections`（屏幕空间反射）、`shadowDistance`、`contrast`、`saturation` |
 | `materials` | 命名材质：`color`、`alpha`、`metallic`、`roughness`、`emissive`、`emissiveStrength`、`clearcoat`、`clearcoatRoughness`、`specular`、`ior`、`transmission`、`thickness`、`attenuationColor`、`attenuationDistance`、`doubleSided` |
 | `objects` | 基本形状，见下 |
 | `models` | 要加载的 glTF 文件列表 |

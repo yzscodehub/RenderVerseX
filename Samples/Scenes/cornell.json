@@ -3,7 +3,7 @@
   "shows": "Light bounces. With global illumination the white surfaces next to the colored walls turn red and green, and the shadows are not black.",
   "camera": {"position": [0, 1, 3.75], "target": [0, 1, 0], "fov": 38},
   "environment": {"color": [0, 0, 0]},
-  "settings": {"ev100": 0, "ambientOcclusion": false},
+  "settings": {"ev100": 0, "ambientOcclusion": false, "antialiasing": "fxaa"},
   "lights": [
     {"type": "point", "position": [0, 1.8, 0], "lumens": 40, "range": 6, "color": "#ffe2b8"}
   ],
