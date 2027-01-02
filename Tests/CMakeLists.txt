@@ -20,10 +20,6 @@ endif()
 
 # Keep the existing independently buildable ECS validation targets. Each child
 # registers its own explicit lane through rvx_add_gtest().
-add_subdirectory(EcsParticleFeatureBridgeValidation)
-add_subdirectory(EcsWaterFeatureBridgeValidation)
-add_subdirectory(ParticleEcsRuntimeGatewayValidation)
-add_subdirectory(WaterEcsRuntimeGatewayValidation)
 
 include(${CMAKE_CURRENT_LIST_DIR}/CMake/ArchitectureTests.cmake)
 include(${CMAKE_CURRENT_LIST_DIR}/CMake/UnitTests.cmake)

@@ -10,7 +10,6 @@ target_sources(RVX_AssetPipeline PRIVATE
     Private/VirtualGeometryPages.cpp
     Private/AssetDatabase.cpp
     Private/AnimationRootMotionDeriver.cpp
-    Private/Importers/ParticleEffectImporter.cpp
 )
 
 target_include_directories(RVX_AssetPipeline PUBLIC

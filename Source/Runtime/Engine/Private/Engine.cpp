@@ -10,13 +10,11 @@
 #include "Modules/ModuleHost.h"
 #include "Core/Job/JobSystem.h"
 #include "Core/Log.h"
-#include "Particle/ECS/ParticleEcsRuntimeGateway.h"
 #include "Render/RenderSubsystem.h"
 #include "RenderContracts/RenderFrameValidation.h"
 #include "Resource/ResourceSubsystem.h"
 #include "Runtime/Time/Time.h"
 #include "Runtime/Window/WindowSubsystem.h"
-#include "Water/ECS/WaterEcsRuntimeGateway.h"
 #include "World/World.h"
 
 #include <algorithm>
@@ -215,19 +213,6 @@ bool Engine::Initialize()
             m_resourceAnimationEvaluator =
                 std::make_shared<AnimationSceneAdapters::ResourceAnimationEcsEvaluator>(
                     m_ecsAnimationAssetService->CreateResolver());
-        }
-
-        if (resources == nullptr || !resources->GetManager().IsInitialized())
-        {
-            RVX_CORE_WARN(
-                "ECS feature runtime gateways are unavailable because ResourceSubsystem is not active; World creation will fail closed.");
-        }
-        else
-        {
-            stage = "feature-gateway-construction-failed";
-            m_particleEcsGateway = std::make_unique<Particle::ParticleEcsRuntimeGateway>(
-                resources->GetManager(), resources);
-            m_waterEcsGateway = std::make_unique<Water::WaterEcsRuntimeGateway>();
         }
 
         stage = "module-start-failed";
@@ -442,12 +427,9 @@ void Engine::Shutdown()
     }
     shutdown.render = m_lastRenderShutdownResult;
 
-    // Every World composition has completed its owner-thread drain, including feature bridge
-    // side tables and frozen feature snapshots. The Engine-global gateways can now release their
-    // final Resource leases while ResourceSubsystem is still initialized.
+    // Every World composition has completed its owner-thread drain. The modules can now
+    // release their last resources while ResourceSubsystem is still initialized.
     m_modules->Stop();
-    m_waterEcsGateway.reset();
-    m_particleEcsGateway.reset();
 
     // All World drains completed above. Release evaluator-owned immutable leases before the
     // request service cancels its remaining scene-qualified subscriptions, while Resource is
@@ -533,15 +515,6 @@ World* Engine::CreateWorld(const WorldConfig& config)
             config.name);
         return nullptr;
     }
-    if ((config.features.particles && m_particleEcsGateway == nullptr) ||
-        (config.features.water && m_waterEcsGateway == nullptr))
-    {
-        RVX_CORE_ERROR(
-            "Cannot create World '{}' without its requested ECS feature runtime gateways",
-            config.name);
-        return nullptr;
-    }
-
     const auto existing = m_worlds.find(config.name);
     if (existing != m_worlds.end())
     {
@@ -573,8 +546,6 @@ World* Engine::CreateWorld(const WorldConfig& config)
             options.animationAssetService = m_ecsAnimationAssetService;
             options.resourceAnimationEvaluator = m_resourceAnimationEvaluator;
         }
-        options.particleGateway = config.features.particles ? m_particleEcsGateway.get() : nullptr;
-        options.waterGateway = config.features.water ? m_waterEcsGateway.get() : nullptr;
         options.modules = m_modules.get();
         Resource::ResourceSubsystem* resources = GetSubsystem<Resource::ResourceSubsystem>();
         entry.ecsRuntime = std::make_unique<WorldEcsRuntimeComposition>(
@@ -1067,8 +1038,6 @@ bool Engine::DrainFailedInitialization(EngineShutdownDiagnostics& shutdown)
     // Failed initialization never publishes a World, so no bridge consumer can retain these
     // owners. Release them before ResourceSubsystem is deinitialized.
     m_modules->Stop();
-    m_waterEcsGateway.reset();
-    m_particleEcsGateway.reset();
 
     // An unconfigured prepared owner has no Render state or proof to drain.
     m_ecsRenderComposition.reset();

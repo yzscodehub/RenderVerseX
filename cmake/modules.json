@@ -39,7 +39,7 @@
     {"id": "World", "path": "Source/Runtime/World", "layer": "adapter", "also": ["AnimationSceneAdapters", "ResourceSceneAdapters"]},
     {"id": "Particle", "path": "Source/Runtime/Particle", "layer": "module"},
     {"id": "Water", "path": "Source/Runtime/Water", "layer": "module"},
-    {"id": "Engine", "path": "Source/Runtime/Engine", "layer": "engine", "also": ["Particle", "Water"]},
+    {"id": "Engine", "path": "Source/Runtime/Engine", "layer": "engine"},
     {"id": "AssetImport", "path": "Source/Developer/AssetImport", "layer": "developer"},
     {"id": "AssetPipeline", "path": "Source/Developer/AssetPipeline", "layer": "developer", "prefixes": ["Tools"]},
     {"id": "DebugTools", "path": "Source/Developer/DebugTools", "layer": "developer", "prefixes": ["Debug"]},

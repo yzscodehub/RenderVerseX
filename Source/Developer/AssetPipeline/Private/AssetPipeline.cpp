@@ -13,7 +13,6 @@
 #include "Resource/Cooked/CookedEnvironmentArtifact.h"
 #include "Resource/Cooked/CookedMaterialArtifact.h"
 #include "Resource/Cooked/CookedModelArtifact.h"
-#include "Resource/Cooked/CookedParticleEffectArtifact.h"
 #include "AssetImport/GLTFImporter.h"
 #if defined(RVX_ENABLE_FBX)
 #include "AssetImport/FBXImporter.h"
@@ -172,7 +171,6 @@ namespace
             case AssetType::Shader:    return "Shader";
             case AssetType::Animation: return "Animation";
             case AssetType::Environment: return "Environment";
-            case AssetType::Effect:    return "Effect";
             case AssetType::Font:      return "Font";
             case AssetType::Prefab:    return "Prefab";
             case AssetType::Scene:     return "Scene";
@@ -2573,12 +2571,6 @@ namespace
                     settings += "environment.localIrradiance=" + *resolved.localIrradiance + '\n';
                 break;
             }
-            case AssetType::Effect:
-            {
-                settings += "effect.schema=RVX_PARTICLE_EFFECT_AUTHORING_V1\n";
-                settings += "effect.runtime=cpu-billboard-only\n";
-                break;
-            }
             default:
                 settings += "options=none\n";
                 break;
@@ -4028,29 +4020,7 @@ CookManifest Detail::CookDirectory(AssetPipeline& pipeline,
 
     try
     {
-        std::vector<fs::path> filesToImport =
-            CollectImportableFiles(pipeline, canonicalSourceRoot, recursive);
-        // Effects bind an already cooked sidecar product (for example a
-        // flipbook .rva). Keep the lexical order within each phase, but make
-        // the dependency contract explicit: every non-Effect product cooks
-        // before every Effect. This deliberately is not a general asset DAG.
-        std::vector<fs::path> nonEffectFiles;
-        std::vector<fs::path> effectFiles;
-        nonEffectFiles.reserve(filesToImport.size());
-        effectFiles.reserve(filesToImport.size());
-        for (const fs::path& filePath : filesToImport)
-        {
-            const IAssetImporter* const importer =
-                pipeline.GetImporter(filePath.extension().string());
-            const AssetType type = importer
-                ? importer->GetAssetType()
-                : AssetPipeline::GetAssetTypeFromExtension(ToLower(filePath.extension().string()));
-            (type == AssetType::Effect ? effectFiles : nonEffectFiles).push_back(filePath);
-        }
-        filesToImport.clear();
-        filesToImport.reserve(nonEffectFiles.size() + effectFiles.size());
-        filesToImport.insert(filesToImport.end(), nonEffectFiles.begin(), nonEffectFiles.end());
-        filesToImport.insert(filesToImport.end(), effectFiles.begin(), effectFiles.end());
+        const std::vector<fs::path> filesToImport = CollectImportableFiles(pipeline, canonicalSourceRoot, recursive);
         size_t processed = 0;
         for (const fs::path& filePath : filesToImport)
         {
@@ -4073,13 +4043,10 @@ CookManifest Detail::CookDirectory(AssetPipeline& pipeline,
             else
             {
                 entry.sourcePath = relativePath.generic_string();
-                const std::string outputExtension = assetType == AssetType::Effect
-                    ? ".rvxvfx"
-                    : ".rva";
                 fs::path outPath = publication.stagingOutputRoot / relativePath;
-                outPath.replace_extension(outputExtension);
+                outPath.replace_extension(".rva");
                 fs::path relativeOutputPath = relativePath;
-                relativeOutputPath.replace_extension(outputExtension);
+                relativeOutputPath.replace_extension(".rva");
                 entry.outputPath = ToGenericPathString(relativeOutputPath);
                 if (!IsCanonicalRelativePath(entry.outputPath))
                 {
@@ -4369,7 +4336,6 @@ AssetType AssetPipeline::GetAssetTypeFromExtension(const std::string& ext)
         {".anim", AssetType::Animation},
         {".animation", AssetType::Animation},
         {".rvxanim", AssetType::Animation},
-        {".rvxparticle", AssetType::Effect},
         {".ttf", AssetType::Font},
         {".otf", AssetType::Font},
     };

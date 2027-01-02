@@ -16,8 +16,6 @@ namespace RVX
     struct WorldFeatureConfig
     {
         bool animation = true;
-        bool particles = true;
-        bool water = true;
 
         [[nodiscard]] bool operator==(const WorldFeatureConfig&) const = default;
     };

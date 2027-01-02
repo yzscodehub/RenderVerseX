@@ -45,9 +45,7 @@ enum class AssetType : uint8
     Scene = 9,
     Script = 10,
     Model = 11,
-    Environment = 12,
-    /** @brief Strict authoring JSON cooked to a .rvxvfx product. */
-    Effect = 13
+    Environment = 12
 };
 
 /** @brief Content-addressed identity for a source, dependency, or cooked artifact. */

@@ -16,8 +16,7 @@ namespace RVX
         std::filesystem::path cookedShaderRoot)
     {
         EngineRuntimeDependencies dependencies;
-        dependencies.resourceManager.emplace(
-            CreateEngineResourceManagerDependencies());
+        dependencies.resourceManager.emplace(Resource::CreateRuntimeResourceManagerDependencies());
         dependencies.shaderPrograms =
             CreateCookedShaderProgramProviderFactory(
                 std::move(cookedShaderRoot));

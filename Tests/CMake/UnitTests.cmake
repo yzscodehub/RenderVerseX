@@ -919,15 +919,6 @@ rvx_add_gtest(
 )
 
 rvx_add_gtest(
-    NAME WaterValidation
-    LANE unit
-    SOURCES WaterValidation/main.cpp
-    LIBS RVX::Water
-    TAGS subsystem.water subsystem.scene suite.water
-    TIMEOUT 30
-)
-
-rvx_add_gtest(
     NAME RenderResourceRuntimeValidation
     LANE unit
     SOURCES RenderResourceRuntimeValidation/main.cpp
@@ -1424,15 +1415,6 @@ rvx_add_gtest(
     SOURCES CookedMaterialArtifactValidation/main.cpp
     LIBS RVX::Core RVX::ResourceRuntime
     TAGS subsystem.resource suite.cook suite.material
-    TIMEOUT 30
-)
-
-rvx_add_gtest(
-    NAME CookedParticleEffectArtifactValidation
-    LANE unit
-    SOURCES CookedParticleEffectArtifactValidation/main.cpp
-    LIBS RVX::Core RVX::ResourceRuntime
-    TAGS subsystem.particle subsystem.resource suite.cook trait.artifact
     TIMEOUT 30
 )
 

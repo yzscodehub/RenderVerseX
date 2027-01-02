@@ -1235,8 +1235,7 @@ namespace
             "cooked-environment-v1",
             "studio",
             "environment");
-        fixture.WritePackageOnlyCatalog("environments/studio.rvxvfx",
-                                        "environments/studio.rvxvfx");
+        fixture.WritePackageOnlyCatalog("environments/studio.bin", "environments/studio.bin");
 
         RVX::SampleAssetCatalog catalog;
         std::string error;

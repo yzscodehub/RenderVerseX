@@ -1,4 +1,4 @@
-#include "Emitter/ParticleSimulation.h"
+#include "ParticleSimulation.h"
 #include "Features/TransparentDrawQueue.h"
 
 #include <gtest/gtest.h>

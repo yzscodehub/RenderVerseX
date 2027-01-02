@@ -67,7 +67,7 @@ namespace RVX
     [[nodiscard]] inline SampleWorldRequirements MakeRenderShowcaseWorldRequirements()
     {
         SampleWorldRequirements requirements;
-        requirements.world.features = {.animation = false, .particles = false, .water = false};
+        requirements.world.features = {.animation = false};
         return requirements;
     }
 

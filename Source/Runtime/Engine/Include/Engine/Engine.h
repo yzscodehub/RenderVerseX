@@ -32,14 +32,6 @@ namespace RVX
     class WorldEcsRuntimeComposition;
     class World;
     struct WorldConfig;
-    namespace Particle
-    {
-        class ParticleEcsRuntimeGateway;
-    }
-    namespace Water
-    {
-        class WaterEcsRuntimeGateway;
-    }
     /**
      * @brief Engine configuration
      */
@@ -404,11 +396,6 @@ namespace RVX
             m_ecsAnimationAssetService;
         std::shared_ptr<AnimationSceneAdapters::ResourceAnimationEcsEvaluator>
             m_resourceAnimationEvaluator;
-        // These Engine-global feature gateway owners deliberately precede World entries. Every
-        // World owns only a bridge consumer, so World destruction and its exact drain proof run
-        // before the resource-owning Particle gateway or value-only Water gateway resets.
-        std::unique_ptr<Particle::ParticleEcsRuntimeGateway> m_particleEcsGateway;
-        std::unique_ptr<Water::WaterEcsRuntimeGateway> m_waterEcsGateway;
         // Worlds hold parts of the modules, so the modules go after them.
         std::unique_ptr<ModuleHost> m_modules;
         std::map<std::string, WorldEntry> m_worlds;

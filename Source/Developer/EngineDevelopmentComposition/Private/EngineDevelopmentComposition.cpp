@@ -206,8 +206,7 @@ ShaderProgramProviderFactory CreateDevelopmentShaderProgramProviderFactory(
 
 ResourceManagerDependencies CreateDevelopmentResourceManagerDependencies()
 {
-    ResourceManagerDependencies dependencies =
-        CreateEngineResourceManagerDependencies();
+    ResourceManagerDependencies dependencies = Resource::CreateRuntimeResourceManagerDependencies();
     std::string error;
     const bool added = ResourceSource::AddSourceResourceDependencies(
         dependencies, error);

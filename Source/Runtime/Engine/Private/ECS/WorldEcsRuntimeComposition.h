@@ -29,30 +29,6 @@ namespace RVX::Resource
 
 namespace RVX
 {
-    namespace Particle
-    {
-        class IParticleEcsGateway;
-        class ParticleEcsBridge;
-    }
-
-    namespace Water
-    {
-        class IWaterEcsGateway;
-        class WaterEcsBridge;
-    }
-
-    /** @brief Flat non-owning feature bridge diagnostics safe to expose from this assembly. */
-    struct WorldEcsFeatureBridgeDiagnostics
-    {
-        uint32 bindingCount = 0;
-        uint32 outstandingRuntimeCount = 0;
-        uint32 publishedSnapshotCount = 0;
-        uint32 pendingCleanupCount = 0;
-        uint64 structuralContinuityLossCount = 0;
-        uint64 cleanupContinuityLossCount = 0;
-        uint64 authoritativeReconcileCount = 0;
-    };
-
     /** @brief Construction-only dependencies for one isolated ECS World runtime. */
     struct WorldEcsRuntimeCompositionOptions
     {
@@ -64,10 +40,6 @@ namespace RVX
         /** Optional shared owner whose resolver must be created by animationAssetService. */
         std::shared_ptr<AnimationSceneAdapters::ResourceAnimationEcsEvaluator>
             resourceAnimationEvaluator;
-        /** Optional Engine-global gateway which must outlive this composition. */
-        Particle::IParticleEcsGateway* particleGateway = nullptr;
-        /** Optional Engine-global gateway which must outlive this composition. */
-        Water::IWaterEcsGateway* waterGateway = nullptr;
         /** The modules of the engine, already started. They must outlive this composition. */
         const ModuleHost* modules = nullptr;
     };
@@ -105,8 +77,6 @@ namespace RVX
             animationAssetService;
         SceneECS::SceneEcsDiagnosticsSnapshot scene;
         AnimationSceneAdapters::AnimationEcsBridgeDiagnosticsSnapshot animationBridge;
-        std::optional<WorldEcsFeatureBridgeDiagnostics> particleBridge;
-        std::optional<WorldEcsFeatureBridgeDiagnostics> waterBridge;
         std::optional<AnimationSceneAdapters::ResourceAnimationEcsEvaluatorDiagnosticsSnapshot>
             resourceAnimationEvaluator;
         std::optional<EcsRenderEntityRetirementDiagnostics> genericRetirement;
@@ -117,9 +87,9 @@ namespace RVX
     /**
      * @brief Non-owning pure-ECS World assembly which does not alter legacy World composition.
      *
-     * The caller owns the Scene runtime, render pipeline, optional Resource subsystem, and
-     * optional gateways. This owner creates enabled bridge state, compiles all registrations as one transaction, and
-     * leaves failed shutdown evidence intact for the host to continue ticking.
+     * The caller owns the Scene runtime, render pipeline, and optional Resource subsystem.
+     * This owner creates enabled bridge state, compiles all registrations as one transaction,
+     * and leaves failed shutdown evidence intact for the host to continue ticking.
      */
     class WorldEcsRuntimeComposition final : public IWorldEcsRuntimeServices
     {
@@ -239,8 +209,6 @@ namespace RVX
         WorldEcsRuntimeCompositionOptions m_options;
 
         std::unique_ptr<AnimationSceneAdapters::AnimationEcsBridge> m_animationBridge;
-        std::unique_ptr<Particle::ParticleEcsBridge> m_particleBridge;
-        std::unique_ptr<Water::WaterEcsBridge> m_waterBridge;
         WorldModules m_worldModules;
         std::unique_ptr<EcsRenderEntityRetirementCoordinator> m_genericRetirement;
         std::unique_ptr<ResourceSceneAdapters::EcsSceneAssetLoadCoordinator> m_modelCoordinator;

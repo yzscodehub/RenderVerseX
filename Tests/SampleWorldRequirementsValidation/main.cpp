@@ -40,8 +40,6 @@ namespace RVX
 
         EXPECT_EQ(requirements.world.name, "World");
         EXPECT_TRUE(requirements.world.features.animation);
-        EXPECT_TRUE(requirements.world.features.particles);
-        EXPECT_TRUE(requirements.world.features.water);
     }
 
     TEST(SampleWorldRequirementsValidation, RenderShowcaseOptsOutOfSimulationAndKeepsCameraMotion)
@@ -52,8 +50,6 @@ namespace RVX
         World world(requirements.world);
         const auto& config = world.GetConfig();
         EXPECT_FALSE(config.features.animation);
-        EXPECT_FALSE(config.features.particles);
-        EXPECT_FALSE(config.features.water);
 
         auto& cameras = world.GetCameraService();
         const auto camera = cameras.CreateMainCamera();

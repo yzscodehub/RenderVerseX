@@ -46,23 +46,6 @@ namespace RVX
         uint64 animationRejectedEvaluationCount = 0;
         bool resourceAnimationEvaluatorAvailable = false;
         uint32 resourceAnimationPlaybackSideTableEntryCount = 0;
-        /** @brief Feature bridges are per-World consumers of Engine-global gateway owners. */
-        bool particleBridgeAvailable = false;
-        uint32 particleBindingSideTableEntryCount = 0;
-        uint32 particleOutstandingRuntimeCount = 0;
-        uint32 particlePublishedSnapshotCount = 0;
-        uint32 pendingParticleBridgeCleanupCount = 0;
-        uint64 particleBridgeStructuralContinuityLossCount = 0;
-        uint64 particleBridgeCleanupContinuityLossCount = 0;
-        uint64 particleBridgeAuthoritativeReconcileCount = 0;
-        bool waterBridgeAvailable = false;
-        uint32 waterBindingSideTableEntryCount = 0;
-        uint32 waterOutstandingRuntimeCount = 0;
-        uint32 waterPublishedSnapshotCount = 0;
-        uint32 pendingWaterBridgeCleanupCount = 0;
-        uint64 waterBridgeStructuralContinuityLossCount = 0;
-        uint64 waterBridgeCleanupContinuityLossCount = 0;
-        uint64 waterBridgeAuthoritativeReconcileCount = 0;
         bool featureSnapshotStoreAvailable = false;
         uint32 particleFeatureSnapshotCount = 0;
         uint32 waterFeatureSnapshotCount = 0;

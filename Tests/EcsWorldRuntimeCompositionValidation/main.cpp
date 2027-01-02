@@ -1,7 +1,6 @@
 #include "WorldEcsRuntimeComposition.h"
 
 #include "Core/Log.h"
-#include "../../Source/Runtime/Particle/Include/Particle/ECS/ParticleEcsBridge.h"
 #include "AssetImport/EnvironmentLoader.h"
 #include "Resource/PreparedResourceBundle.h"
 #include "Resource/ResourceSubsystem.h"
@@ -9,7 +8,6 @@
 #include "Resource/Types/TextureResource.h"
 #include "Scene/ECS/RenderFragments.h"
 #include "Scene/ECS/RetirementFragments.h"
-#include "../../Source/Runtime/Water/Include/Water/ECS/WaterEcsBridge.h"
 
 #include <gtest/gtest.h>
 
@@ -367,146 +365,6 @@ namespace
         Resource::ResourceSubsystem m_resources;
     };
 
-    class ParticleFeatureGateway final : public Particle::IParticleEcsGateway
-    {
-    public:
-        [[nodiscard]] Particle::ParticleEcsRuntimeHandle Create(
-            const Particle::ParticleEcsRuntimeRequest& request) override
-        {
-            m_alive = true;
-            m_maxParticleCount = request.config.maxParticleCount;
-            m_simulationTicks.push_back(request.simulationTick);
-            return Particle::ParticleEcsRuntimeHandle::Create(0, 1);
-        }
-
-        [[nodiscard]] bool Update(Particle::ParticleEcsRuntimeHandle handle,
-                                  const Particle::ParticleEcsRuntimeRequest& request) override
-        {
-            m_simulationTicks.push_back(request.simulationTick);
-            return IsAlive(handle);
-        }
-
-        [[nodiscard]] bool CaptureSnapshot(
-            Particle::ParticleEcsRuntimeHandle handle,
-            Particle::ParticleEcsRuntimeSnapshot& outSnapshot) const override
-        {
-            if (!IsAlive(handle))
-            {
-                return false;
-            }
-            outSnapshot.item.instanceId = handle.GetPackedValue();
-            outSnapshot.item.systemId = 17;
-            outSnapshot.item.systemAssetId = AssetId{17};
-            outSnapshot.item.maxParticleCount = m_maxParticleCount;
-            outSnapshot.item.simulationSupported = true;
-            outSnapshot.payloadRevision = 1;
-            return true;
-        }
-
-        [[nodiscard]] Particle::ParticleEcsReleaseResult Release(
-            Particle::ParticleEcsRuntimeHandle handle) override
-        {
-            if (!IsAlive(handle))
-            {
-                return Particle::ParticleEcsReleaseResult::AlreadyAbsent;
-            }
-            m_alive = false;
-            return Particle::ParticleEcsReleaseResult::Released;
-        }
-
-        [[nodiscard]] bool IsAlive(Particle::ParticleEcsRuntimeHandle handle) const override
-        {
-            return m_alive && handle == Particle::ParticleEcsRuntimeHandle::Create(0, 1);
-        }
-
-        [[nodiscard]] const std::vector<uint64>& GetSimulationTicks() const
-        {
-            return m_simulationTicks;
-        }
-
-    private:
-        bool m_alive = false;
-        uint32 m_maxParticleCount = 0;
-        std::vector<uint64> m_simulationTicks;
-    };
-
-    class WaterFeatureGateway final : public Water::IWaterEcsGateway
-    {
-    public:
-        [[nodiscard]] Water::WaterEcsRuntimeHandle Create(
-            const Water::WaterEcsRuntimeRequest& request) override
-        {
-            m_config = request.config;
-            m_alive = true;
-            return Water::WaterEcsRuntimeHandle::Create(0, 1);
-        }
-
-        [[nodiscard]] bool Update(Water::WaterEcsRuntimeHandle handle,
-                                  const Water::WaterEcsRuntimeRequest&) override
-        {
-            return IsAlive(handle);
-        }
-
-        [[nodiscard]] bool CaptureSnapshot(
-            Water::WaterEcsRuntimeHandle handle,
-            Water::WaterEcsRuntimeSnapshot& outSnapshot) const override
-        {
-            if (!IsAlive(handle))
-            {
-                return false;
-            }
-            WaterRenderSnapshotItem item;
-            item.payloadStatus = WaterRenderSnapshotPayloadStatus::Ready;
-            item.componentId = handle.GetPackedValue();
-            item.surfaceAssetId = m_config.surfaceAssetId;
-            item.materialAssetId = m_config.materialAssetId;
-            item.worldBounds = AABB({-1.8f, -1.3f, -1.8f}, {1.8f, 0.3f, 1.8f});
-            item.size = m_config.size;
-            item.depth = m_config.depth;
-            item.surfaceType = m_config.surfaceType;
-            item.simulationType = m_config.simulationType;
-            item.gerstnerWaves = m_config.gerstnerWaves;
-            item.shallowColor = m_config.shallowColor;
-            item.deepColor = m_config.deepColor;
-            item.foamColor = m_config.foamColor;
-            item.absorptionCoefficient = m_config.absorptionCoefficient;
-            item.transparency = m_config.transparency;
-            item.reflectionStrength = m_config.reflectionStrength;
-            item.refractionStrength = m_config.refractionStrength;
-            item.roughness = m_config.roughness;
-            item.normalScale = m_config.normalScale;
-            item.foamIntensity = m_config.foamIntensity;
-            item.foamCrestThreshold = m_config.foamCrestThreshold;
-            item.reflectionEnabled = m_config.reflectionEnabled;
-            item.refractionEnabled = m_config.refractionEnabled;
-            item.foamEnabled = m_config.foamEnabled;
-            item.contentHash = item.ComputeContentHash();
-            outSnapshot.item = item;
-            outSnapshot.payloadRevision = m_config.configurationRevision;
-            return item.IsStructurallyValid();
-        }
-
-        [[nodiscard]] Water::WaterEcsReleaseResult Release(
-            Water::WaterEcsRuntimeHandle handle) override
-        {
-            if (!IsAlive(handle))
-            {
-                return Water::WaterEcsReleaseResult::AlreadyAbsent;
-            }
-            m_alive = false;
-            return Water::WaterEcsReleaseResult::Released;
-        }
-
-        [[nodiscard]] bool IsAlive(Water::WaterEcsRuntimeHandle handle) const override
-        {
-            return m_alive && handle == Water::WaterEcsRuntimeHandle::Create(0, 1);
-        }
-
-    private:
-        bool m_alive = false;
-        Water::WaterEcsConfig m_config;
-    };
-
     void ExpectStandaloneCleanupDefault(SceneECS::SceneEcsRuntime& runtime)
     {
         const auto entity = runtime.CreateEntity();
@@ -856,46 +714,6 @@ TEST(EcsWorldRuntimeCompositionValidation, R02UnavailableExistingDisabledOwnerRe
     EXPECT_TRUE(composition.IsShutdownComplete()) << composition.GetDiagnostics().lastDiagnostic;
 }
 
-TEST(EcsWorldRuntimeCompositionValidation, R02RemovedTagStillRequiresItsLiveBridge)
-{
-    using namespace SceneECS;
-    SceneEcsRuntime runtime;
-    AdvancingTransport transport;
-    EcsRenderFramePipeline pipeline(transport);
-    ParticleFeatureGateway gateway;
-    WorldEcsRuntimeCompositionOptions options;
-    options.particleGateway = &gateway;
-    WorldEcsRuntimeComposition composition(runtime, pipeline, nullptr, options);
-    ASSERT_TRUE(composition.Initialize());
-    const auto camera = AddCamera(runtime);
-    ASSERT_TRUE(composition.Tick(TickRequest()).succeeded);
-    PublishLatest(runtime, pipeline, 1);
-    const auto entity = runtime.CreateEntity();
-    ASSERT_TRUE(runtime.AddFragment<ParticleRuntimeTag>(entity));
-    ASSERT_TRUE(runtime.AddFragment<Particle::ParticleEcsConfig>(
-        entity, {.systemAssetId = AssetId{17}, .configurationRevision = 1, .maxParticleCount = 16}));
-    ASSERT_TRUE(runtime.AddFragment<Particle::ParticleEcsIntent>(entity));
-    ASSERT_TRUE(runtime.AddFragment<Particle::ParticleEcsState>(entity));
-    ASSERT_TRUE(composition.Tick(TickRequest()).succeeded);
-    ASSERT_EQ(composition.GetRuntimeDiagnostics().particleBindingSideTableEntryCount, 1u);
-    ASSERT_TRUE(runtime.RemoveFragment<ParticleRuntimeTag>(entity));
-    ASSERT_EQ(runtime.RequestDestroy(entity), DestroyRequestResult::Accepted);
-    const auto* state = runtime.GetRegistry().TryGet<EntityLifecycleState>(entity);
-    ASSERT_NE(state, nullptr);
-    EXPECT_NE(state->requiredCleanupDomains & ToCleanupDomainMask(CleanupDomain::ParticleFeature), 0u);
-    EXPECT_NE(state->requiredCleanupDomains & ToCleanupDomainMask(CleanupDomain::Render), 0u);
-    for (uint32 tick = 0; tick < 10 && runtime.GetRegistry().IsAlive(entity); ++tick)
-    {
-        ASSERT_TRUE(composition.Tick(TickRequest()).succeeded);
-    }
-    EXPECT_FALSE(runtime.GetRegistry().IsAlive(entity));
-    EXPECT_EQ(composition.GetRuntimeDiagnostics().particleBindingSideTableEntryCount, 0u);
-    EXPECT_FALSE(gateway.IsAlive(Particle::ParticleEcsRuntimeHandle::Create(0, 1)));
-    ASSERT_EQ(runtime.RequestDestroy(camera, ToCleanupDomainMask(CleanupDomain::None)),
-              DestroyRequestResult::Accepted);
-    EXPECT_TRUE(composition.PrepareForShutdown(TickRequest()));
-}
-
 TEST(EcsWorldRuntimeCompositionValidation, RegistersTheAnimationPhasesAndReportsThem)
 {
     SceneECS::SceneEcsRuntime runtime;
@@ -929,135 +747,6 @@ TEST(EcsWorldRuntimeCompositionValidation, RegistersTheAnimationPhasesAndReports
     EXPECT_EQ(diagnostics.waterFeatureSnapshotCount, 0u);
     EXPECT_EQ(diagnostics.featureSnapshotInstanceCount, 0u);
     EXPECT_TRUE(composition.PrepareForShutdown(TickRequest()));
-}
-
-TEST(EcsWorldRuntimeCompositionValidation,
-     FeatureGatewaysRegisterInTheSharedScopeAndDrainBeforeTheirOwnersMayReset)
-{
-    SceneECS::SceneEcsRuntime runtime;
-    AdvancingTransport transport;
-    EcsRenderFramePipeline pipeline(transport);
-    ParticleFeatureGateway particleGateway;
-    WaterFeatureGateway waterGateway;
-    WorldEcsRuntimeCompositionOptions options;
-    options.particleGateway = &particleGateway;
-    options.waterGateway = &waterGateway;
-    WorldEcsRuntimeComposition composition(runtime, pipeline, nullptr, options);
-
-    ASSERT_TRUE(composition.Initialize());
-    const WorldEcsRuntimeServicesDiagnostics beforeSpawn = composition.GetRuntimeDiagnostics();
-    EXPECT_TRUE(beforeSpawn.particleBridgeAvailable);
-    EXPECT_TRUE(beforeSpawn.waterBridgeAvailable);
-    EXPECT_EQ(beforeSpawn.particleBindingSideTableEntryCount, 0u);
-    EXPECT_EQ(beforeSpawn.waterBindingSideTableEntryCount, 0u);
-
-    const ECS::EntityHandle featureEntity = runtime.CreateEntity();
-    ASSERT_TRUE(featureEntity.IsValid());
-    ASSERT_TRUE(runtime.AddFragment<SceneECS::ParticleRuntimeTag>(featureEntity));
-    ASSERT_TRUE(runtime.AddFragment<Particle::ParticleEcsConfig>(
-        featureEntity,
-        {.systemAssetId = AssetId{17}, .configurationRevision = 1, .maxParticleCount = 16}));
-    ASSERT_TRUE(runtime.AddFragment<Particle::ParticleEcsIntent>(featureEntity));
-    ASSERT_TRUE(runtime.AddFragment<Particle::ParticleEcsState>(featureEntity));
-    ASSERT_TRUE(runtime.AddFragment<SceneECS::WaterRuntimeTag>(featureEntity));
-    Water::WaterEcsConfig waterConfig{.surfaceAssetId = AssetId{18},
-                                       .materialAssetId = AssetId{19},
-                                       .configurationRevision = 1};
-    waterConfig.gerstnerWaves.waveCount = 1;
-    waterConfig.gerstnerWaves.waves[0] = {
-        .direction = {1.0f, 0.0f}, .amplitude = 0.3f,
-        .wavelength = 8.0f, .steepness = 0.5f,
-        .speed = 1.0f, .phaseOffsetRadians = 0.0f};
-    ASSERT_TRUE(CanonicalizeWaterGerstnerWaveSet(waterConfig.gerstnerWaves));
-    ASSERT_TRUE(runtime.AddFragment<Water::WaterEcsConfig>(featureEntity, waterConfig));
-    ASSERT_TRUE(runtime.AddFragment<Water::WaterEcsIntent>(featureEntity));
-    ASSERT_TRUE(runtime.AddFragment<Water::WaterEcsState>(featureEntity));
-
-    ASSERT_TRUE(composition.Tick(TickRequest()).succeeded)
-        << composition.GetDiagnostics().lastDiagnostic;
-    const WorldEcsRuntimeServicesDiagnostics active = composition.GetRuntimeDiagnostics();
-    EXPECT_EQ(active.particleBindingSideTableEntryCount, 1u);
-    EXPECT_EQ(active.particleOutstandingRuntimeCount, 1u);
-    EXPECT_EQ(active.particlePublishedSnapshotCount, 1u);
-    EXPECT_EQ(active.waterBindingSideTableEntryCount, 1u);
-    EXPECT_EQ(active.waterOutstandingRuntimeCount, 1u);
-    EXPECT_EQ(active.waterPublishedSnapshotCount, 1u);
-    EXPECT_GE(active.particleBridgeAuthoritativeReconcileCount, 1u);
-    EXPECT_GE(active.waterBridgeAuthoritativeReconcileCount, 1u);
-
-    ASSERT_EQ(runtime.RequestDestroy(
-                  featureEntity,
-                  SceneECS::ToCleanupDomainMask(SceneECS::CleanupDomain::None)),
-              SceneECS::DestroyRequestResult::Accepted);
-    ASSERT_TRUE(composition.Tick(TickRequest()).succeeded)
-        << composition.GetDiagnostics().lastDiagnostic;
-    ASSERT_TRUE(runtime.AcknowledgeCleanup(
-        featureEntity,
-        SceneECS::ToCleanupDomainMask(SceneECS::CleanupDomain::Render)));
-    ASSERT_TRUE(composition.Tick(TickRequest()).succeeded)
-        << composition.GetDiagnostics().lastDiagnostic;
-    EXPECT_FALSE(particleGateway.IsAlive(Particle::ParticleEcsRuntimeHandle::Create(0, 1)));
-    EXPECT_FALSE(waterGateway.IsAlive(Water::WaterEcsRuntimeHandle::Create(0, 1)));
-
-    EXPECT_TRUE(composition.PrepareForShutdown(TickRequest()))
-        << composition.GetDiagnostics().lastDiagnostic;
-    const WorldEcsRuntimeServicesDiagnostics drained = composition.GetRuntimeDiagnostics();
-    EXPECT_FALSE(drained.initialized);
-    EXPECT_TRUE(drained.shutdownComplete);
-}
-
-TEST(EcsWorldRuntimeCompositionValidation,
-     ParticleGatewayUsesVariableStepSequenceAcrossRestartEpoch)
-{
-    SceneECS::SceneEcsRuntime runtime;
-    AdvancingTransport transport;
-    EcsRenderFramePipeline pipeline(transport);
-    ParticleFeatureGateway particleGateway;
-    WorldEcsRuntimeCompositionOptions options;
-    options.particleGateway = &particleGateway;
-    WorldEcsRuntimeComposition composition(runtime, pipeline, nullptr, options);
-    ASSERT_TRUE(composition.Initialize());
-
-    const ECS::EntityHandle entity = runtime.CreateEntity();
-    ASSERT_TRUE(entity.IsValid());
-    ASSERT_TRUE(runtime.AddFragment<SceneECS::ParticleRuntimeTag>(entity));
-    ASSERT_TRUE(runtime.AddFragment<Particle::ParticleEcsConfig>(
-        entity,
-        {.systemAssetId = AssetId{17}, .configurationRevision = 1, .maxParticleCount = 16}));
-    ASSERT_TRUE(runtime.AddFragment<Particle::ParticleEcsIntent>(entity));
-    ASSERT_TRUE(runtime.AddFragment<Particle::ParticleEcsState>(entity));
-
-    WorldEcsRuntimeCompositionTickRequest request = TickRequest();
-    request.sceneTick.fixedStepCount = 0;
-    request.sceneTick.variableStepSequence = 73;
-    const WorldEcsRuntimeCompositionTickResult first = composition.Tick(request);
-    ASSERT_TRUE(first.succeeded) << composition.GetDiagnostics().lastDiagnostic;
-    ASSERT_TRUE(runtime.SetFragment<Particle::ParticleEcsIntent>(
-        entity,
-        {.command = Particle::ParticleEcsCommand::Restart, .sequence = 1}));
-    const WorldEcsRuntimeCompositionTickResult second = composition.Tick(request);
-    ASSERT_TRUE(second.succeeded) << composition.GetDiagnostics().lastDiagnostic;
-
-    EXPECT_NE(first.scene.frameSequence, second.scene.frameSequence);
-    ASSERT_FALSE(particleGateway.GetSimulationTicks().empty());
-    for (const uint64 tick : particleGateway.GetSimulationTicks())
-    {
-        EXPECT_EQ(tick, 73u);
-    }
-
-    ASSERT_EQ(runtime.RequestDestroy(
-                  entity,
-                  SceneECS::ToCleanupDomainMask(SceneECS::CleanupDomain::None)),
-              SceneECS::DestroyRequestResult::Accepted);
-    ASSERT_TRUE(composition.Tick(TickRequest()).succeeded)
-        << composition.GetDiagnostics().lastDiagnostic;
-    ASSERT_TRUE(runtime.AcknowledgeCleanup(
-        entity,
-        SceneECS::ToCleanupDomainMask(SceneECS::CleanupDomain::Render)));
-    ASSERT_TRUE(composition.Tick(TickRequest()).succeeded)
-        << composition.GetDiagnostics().lastDiagnostic;
-    EXPECT_TRUE(composition.PrepareForShutdown(TickRequest()))
-        << composition.GetDiagnostics().lastDiagnostic;
 }
 
 namespace

@@ -2,9 +2,7 @@
 
 #include "Core/Assert.h"
 #include "Core/Log.h"
-#include "Particle/ECS/ParticleEcsBridge.h"
 #include "Resource/ResourceSubsystem.h"
-#include "Water/ECS/WaterEcsBridge.h"
 
 #include <algorithm>
 #include <utility>
@@ -43,34 +41,6 @@ namespace
         const AnimationSceneAdapters::AnimationEcsBridgeDiagnosticsSnapshot& diagnostics)
     {
         return diagnostics.activeBindingCount == 0 && diagnostics.pendingCleanupCount == 0;
-    }
-
-    [[nodiscard]] bool IsParticleDrained(
-        const Particle::ParticleEcsBridgeDiagnosticsSnapshot& diagnostics)
-    {
-        return diagnostics.bindingCount == 0 && diagnostics.outstandingRuntimeCount == 0 &&
-               diagnostics.publishedSnapshotCount == 0 && diagnostics.pendingCleanupCount == 0;
-    }
-
-    [[nodiscard]] bool IsWaterDrained(const Water::WaterEcsBridgeDiagnosticsSnapshot& diagnostics)
-    {
-        return diagnostics.bindingCount == 0 && diagnostics.outstandingRuntimeCount == 0 &&
-               diagnostics.publishedSnapshotCount == 0 && diagnostics.pendingCleanupCount == 0;
-    }
-
-    template<typename TFeatureDiagnostics>
-    [[nodiscard]] WorldEcsFeatureBridgeDiagnostics ToFeatureBridgeDiagnostics(
-        const TFeatureDiagnostics& diagnostics)
-    {
-        return {
-            .bindingCount = diagnostics.bindingCount,
-            .outstandingRuntimeCount = diagnostics.outstandingRuntimeCount,
-            .publishedSnapshotCount = diagnostics.publishedSnapshotCount,
-            .pendingCleanupCount = diagnostics.pendingCleanupCount,
-            .structuralContinuityLossCount = diagnostics.structuralContinuityLossCount,
-            .cleanupContinuityLossCount = diagnostics.cleanupContinuityLossCount,
-            .authoritativeReconcileCount = diagnostics.authoritativeReconcileCount,
-        };
     }
 } // namespace
 
@@ -142,16 +112,6 @@ bool WorldEcsRuntimeComposition::Initialize()
                 m_runtime,
                 std::move(animationEvaluator),
                 std::move(animationCleanup));
-        }
-        if (m_options.particleGateway != nullptr)
-        {
-            m_particleBridge = std::make_unique<Particle::ParticleEcsBridge>(
-                m_runtime, *m_options.particleGateway);
-        }
-        if (m_options.waterGateway != nullptr)
-        {
-            m_waterBridge = std::make_unique<Water::WaterEcsBridge>(
-                m_runtime, *m_options.waterGateway);
         }
         m_processorRegistrationScope = m_runtime.BeginProcessorRegistrationScope();
         if (!m_processorRegistrationScope.has_value())
@@ -550,37 +510,6 @@ WorldEcsRuntimeComposition::GetRuntimeDiagnostics() const
         composition.resourceAnimationEvaluator.has_value() ?
             composition.resourceAnimationEvaluator->activePlaybackCount :
             0;
-    diagnostics.particleBridgeAvailable = composition.particleBridge.has_value();
-    if (composition.particleBridge.has_value())
-    {
-        diagnostics.particleBindingSideTableEntryCount = composition.particleBridge->bindingCount;
-        diagnostics.particleOutstandingRuntimeCount =
-            composition.particleBridge->outstandingRuntimeCount;
-        diagnostics.particlePublishedSnapshotCount =
-            composition.particleBridge->publishedSnapshotCount;
-        diagnostics.pendingParticleBridgeCleanupCount =
-            composition.particleBridge->pendingCleanupCount;
-        diagnostics.particleBridgeStructuralContinuityLossCount =
-            composition.particleBridge->structuralContinuityLossCount;
-        diagnostics.particleBridgeCleanupContinuityLossCount =
-            composition.particleBridge->cleanupContinuityLossCount;
-        diagnostics.particleBridgeAuthoritativeReconcileCount =
-            composition.particleBridge->authoritativeReconcileCount;
-    }
-    diagnostics.waterBridgeAvailable = composition.waterBridge.has_value();
-    if (composition.waterBridge.has_value())
-    {
-        diagnostics.waterBindingSideTableEntryCount = composition.waterBridge->bindingCount;
-        diagnostics.waterOutstandingRuntimeCount = composition.waterBridge->outstandingRuntimeCount;
-        diagnostics.waterPublishedSnapshotCount = composition.waterBridge->publishedSnapshotCount;
-        diagnostics.pendingWaterBridgeCleanupCount = composition.waterBridge->pendingCleanupCount;
-        diagnostics.waterBridgeStructuralContinuityLossCount =
-            composition.waterBridge->structuralContinuityLossCount;
-        diagnostics.waterBridgeCleanupContinuityLossCount =
-            composition.waterBridge->cleanupContinuityLossCount;
-        diagnostics.waterBridgeAuthoritativeReconcileCount =
-            composition.waterBridge->authoritativeReconcileCount;
-    }
     const SceneECS::SceneFeatureSnapshotStoreCounts featureSnapshots =
         m_runtime.GetFeatureSnapshotCounts();
     diagnostics.featureSnapshotStoreAvailable =
@@ -695,19 +624,6 @@ bool WorldEcsRuntimeComposition::PrepareForShutdown(
         return false;
     }
 
-    const bool particleDrained =
-        m_particleBridge == nullptr || m_particleBridge->PrepareForShutdown();
-    const bool waterDrained = m_waterBridge == nullptr || m_waterBridge->PrepareForShutdown();
-    if (!particleDrained)
-    {
-        SetDiagnostic("Particle ECS shutdown drain remains incomplete; continue owner-thread ticks.");
-        return false;
-    }
-    if (!waterDrained)
-    {
-        SetDiagnostic("Water ECS shutdown drain remains incomplete; continue owner-thread ticks.");
-        return false;
-    }
     if (!IsShutdownDrained())
     {
         return false;
@@ -751,16 +667,6 @@ WorldEcsRuntimeCompositionDiagnostics WorldEcsRuntimeComposition::GetDiagnostics
     {
         diagnostics.animationBridge = m_animationBridge->GetDiagnosticsSnapshot();
     }
-    if (m_particleBridge != nullptr)
-    {
-        diagnostics.particleBridge = ToFeatureBridgeDiagnostics(
-            m_particleBridge->GetDiagnosticsSnapshot());
-    }
-    if (m_waterBridge != nullptr)
-    {
-        diagnostics.waterBridge = ToFeatureBridgeDiagnostics(
-            m_waterBridge->GetDiagnosticsSnapshot());
-    }
     if (m_genericRetirement != nullptr)
     {
         diagnostics.genericRetirement = m_genericRetirement->GetDiagnostics();
@@ -786,20 +692,17 @@ WorldEcsRuntimeCompositionDiagnostics WorldEcsRuntimeComposition::GetDiagnostics
 
 bool WorldEcsRuntimeComposition::RegisterProcessors(SceneECS::CleanupDomainMask& consumers)
 {
-    using SceneECS::CleanupDomain;
-    const auto registerBridge = [&consumers](auto& bridge, CleanupDomain domain)
+    if (m_animationBridge == nullptr)
     {
-        if (!bridge)
-            return true;
-        using Registration = decltype(bridge->RegisterProcessors());
-        if (bridge->RegisterProcessors() != Registration::Registered)
-            return false;
-        consumers |= ToCleanupDomainMask(domain);
         return true;
-    };
-    return registerBridge(m_animationBridge, CleanupDomain::Animation) &&
-        registerBridge(m_particleBridge, CleanupDomain::ParticleFeature) &&
-        registerBridge(m_waterBridge, CleanupDomain::WaterFeature);
+    }
+    using Registration = decltype(m_animationBridge->RegisterProcessors());
+    if (m_animationBridge->RegisterProcessors() != Registration::Registered)
+    {
+        return false;
+    }
+    consumers |= SceneECS::ToCleanupDomainMask(SceneECS::CleanupDomain::Animation);
+    return true;
 }
 
 void WorldEcsRuntimeComposition::RollBackInitialization(std::string diagnostic) noexcept
@@ -809,8 +712,6 @@ void WorldEcsRuntimeComposition::RollBackInitialization(std::string diagnostic) 
     m_environmentCoordinator.reset();
     m_genericRetirement.reset();
     m_worldModules.Clear();
-    m_waterBridge.reset();
-    m_particleBridge.reset();
     m_animationBridge.reset();
     m_initialized = false;
     m_processorsCleared = processorsRemoved;
@@ -999,10 +900,6 @@ bool WorldEcsRuntimeComposition::IsShutdownDrained() noexcept
         m_genericRetirement != nullptr && m_genericRetirement->PrepareForShutdown();
     const bool animationDrained = m_animationBridge == nullptr ||
                                   IsAnimationDrained(m_animationBridge->GetDiagnosticsSnapshot());
-    const bool particleDrained = m_particleBridge == nullptr ||
-                                 IsParticleDrained(m_particleBridge->GetDiagnosticsSnapshot());
-    const bool waterDrained = m_waterBridge == nullptr ||
-                              IsWaterDrained(m_waterBridge->GetDiagnosticsSnapshot());
     const bool resourceAnimationDrained =
         m_options.resourceAnimationEvaluator == nullptr ||
         m_options.resourceAnimationEvaluator
@@ -1031,16 +928,6 @@ bool WorldEcsRuntimeComposition::IsShutdownDrained() noexcept
     if (!animationDrained)
     {
         SetDiagnostic("Animation ECS bridge cleanup remains active during shutdown drain.");
-        return false;
-    }
-    if (!particleDrained)
-    {
-        SetDiagnostic("Particle ECS bridge cleanup remains active during shutdown drain.");
-        return false;
-    }
-    if (!waterDrained)
-    {
-        SetDiagnostic("Water ECS bridge cleanup remains active during shutdown drain.");
         return false;
     }
     if (!resourceAnimationDrained)
@@ -1079,8 +966,6 @@ bool WorldEcsRuntimeComposition::ReleaseRuntimeStateAfterDrain() noexcept
     m_environmentCoordinator.reset();
     m_genericRetirement.reset();
     m_worldModules.Clear();
-    m_waterBridge.reset();
-    m_particleBridge.reset();
     if (m_options.resourceAnimationEvaluator != nullptr)
     {
         static_cast<void>(m_options.resourceAnimationEvaluator->RemoveScene(
