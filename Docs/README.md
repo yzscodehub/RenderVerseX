@@ -17,7 +17,7 @@
 
 | 文档 | 内容 |
 | --- | --- |
-| [验证](build-truth.md) | 本机和 CI 的验证命令 |
+| [验证](validation.md) | 检查命令、测试分组和 CI |
 | [烘焙资源](rvxcook-workflow.md) | `RVXCook` 的用法 |
 | [出货验证](shipping-validation.md) | 出货版的检查 |
 | [测试场景](../Samples/Scenes/README.md) | 场景文件的格式和要求 |

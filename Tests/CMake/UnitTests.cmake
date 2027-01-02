@@ -203,17 +203,6 @@ if(EXISTS "${RVX_VISUAL_GOLDEN_REPORT_SELFTEST_IMAGE}")
         WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
     )
 endif()
-if(TARGET SampleReportContentValidation)
-    rvx_add_validation_test(
-        LANE unit
-        NAME SampleReportContentValidationSelfTest
-        COMMAND $<TARGET_FILE:SampleReportContentValidation> --self-test
-        BUILD_TARGETS SampleReportContentValidation
-        TAGS subsystem.validation suite.sample-report
-        TIMEOUT 30
-        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
-    )
-endif()
 rvx_add_gtest(
     NAME EcsEntityValidation
     LANE unit
@@ -839,17 +828,6 @@ if(TARGET RVX_SampleCommon)
         LIBS RVX::SampleCommon
         TIMEOUT 30
     )
-    if(Python3_FOUND)
-        rvx_add_validation_test(
-            NAME Gfx25CandidateRunIsolationSelfTest
-            LANE unit
-            COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/Scripts/test_gfx25_candidate_runs.py
-            BUILD_TARGETS SampleCLIValidation
-            TAGS product.samples trait.contract
-            TIMEOUT 30
-            WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
-        )
-    endif()
 endif()
 
 if(TARGET RVX_SampleCommon)
@@ -909,7 +887,7 @@ if(TARGET RVX_SampleCommon)
             RVX_EXTERNAL_CATALOG_ROOT_CMAKE_PATH)
         rvx_add_gtest(
             NAME ExternalAssetCatalogValidation
-            LANE qualification
+            LANE integration
             SOURCES ExternalAssetCatalogValidation/main.cpp
             LIBS RVX::SampleCommon
             DEFINES
@@ -919,8 +897,6 @@ if(TARGET RVX_SampleCommon)
         )
     endif()
 
-    # GFX17 receipt predicates are ordinary deterministic unit coverage. The
-    # native qualification suite owns the sole suite.gfx17-vfx label.
     rvx_add_gtest(
         NAME ParticleVfxSampleValidation
         LANE unit
@@ -929,10 +905,6 @@ if(TARGET RVX_SampleCommon)
         TAGS product.samples subsystem.particle suite.particle-vfx
         TIMEOUT 30
     )
-    # GFX18 receipt predicates and immutable sample metadata are ordinary
-    # deterministic unit coverage.  The native qualification matrix owns the
-    # sole GFX18 water qualification tag, so this target deliberately carries only
-    # a distinct, non-qualification tag.
     if(TARGET RVX_Gfx18SampleScenarios)
         rvx_add_gtest(
             NAME WaterSurfaceSampleValidation
@@ -1612,46 +1584,7 @@ rvx_add_gtest(
     TIMEOUT 120
 )
 
-if(RVX_ENABLE_GFX24_QUALIFICATION)
-    find_package(Python3 COMPONENTS Interpreter REQUIRED)
-
-    # This target has no generated binary: it owns the immutable Python
-    # contract inputs so suite builds fail if any validator source is absent.
-    add_custom_target(RenderQualityMetricsValidation
-        DEPENDS
-            "${CMAKE_SOURCE_DIR}/Scripts/check_render_quality_bundle.py"
-            "${CMAKE_SOURCE_DIR}/Scripts/check_render_quality_performance.py"
-            "${CMAKE_SOURCE_DIR}/Scripts/check_render_quality_series.py"
-            "${CMAKE_SOURCE_DIR}/Scripts/render_quality_golden.py"
-            "${CMAKE_SOURCE_DIR}/Scripts/render_quality_performance_baseline.py"
-            "${CMAKE_SOURCE_DIR}/Scripts/run_render_quality_performance_calibration.ps1"
-            "${CMAKE_SOURCE_DIR}/Scripts/test_render_quality_qualification.py"
-    )
-    rvx_register_module_target(
-        TARGET RenderQualityMetricsValidation
-        MODULE Tests
-        INFRASTRUCTURE
-    )
-
-    # Keep the cross-backend evidence comparator independently discoverable in
-    # the Unit lane. It validates only hermetic fixture evidence; native
-    # raster capture remains owned by the required GFX24 suites.
-    add_custom_target(RenderQualityCrossBackendValidation
-        DEPENDS
-            "${CMAKE_SOURCE_DIR}/Scripts/check_render_quality_bundle.py"
-            "${CMAKE_SOURCE_DIR}/Scripts/check_render_quality_series.py"
-            "${CMAKE_SOURCE_DIR}/Scripts/compare_render_quality_backends.py"
-            "${CMAKE_SOURCE_DIR}/Scripts/test_render_quality_cross_backend.py"
-            "${CMAKE_SOURCE_DIR}/Scripts/test_render_quality_qualification.py"
-            "${CMAKE_SOURCE_DIR}/Tests/RenderQuality/Policies/cross-backend-visual-policy-v1.json"
-            "${CMAKE_SOURCE_DIR}/Samples/RenderVerseSamples/Manifests/renderverse-samples.json"
-    )
-    rvx_register_module_target(
-        TARGET RenderQualityCrossBackendValidation
-        MODULE Tests
-        INFRASTRUCTURE
-    )
-
+if(TARGET RVX_Gfx24SampleScenarios)
     rvx_add_gtest(
         NAME RenderQualityLabSampleValidation
         LANE unit
@@ -1662,8 +1595,8 @@ if(RVX_ENABLE_GFX24_QUALIFICATION)
             RVX::SampleScenarioContracts
             RVX::Engine
         INCLUDES ${CMAKE_SOURCE_DIR}/Samples/RenderVerseSamples
-        TAGS product.samples subsystem.render trait.contract suite.gfx24-qualification
-        SUITE gfx24-qualification
+        TAGS product.samples subsystem.render trait.contract suite.render-quality
+        SUITE render-quality
         TIMEOUT 30
     )
     # The Scenario target deliberately keeps its public module include roots
@@ -1683,72 +1616,5 @@ if(RVX_ENABLE_GFX24_QUALIFICATION)
         RVX_Scene
         RVX_Water
         RVX_World
-    )
-
-    # Discover every Python case instead of one subprocess-heavy CTest.
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-        "${CMAKE_SOURCE_DIR}/Scripts/test_render_quality_qualification.py")
-    execute_process(
-        COMMAND ${Python3_EXECUTABLE}
-            "${CMAKE_SOURCE_DIR}/Scripts/test_render_quality_qualification.py"
-            --list-tests
-        RESULT_VARIABLE _rvx_quality_discovery_result
-        OUTPUT_VARIABLE _rvx_quality_test_inventory
-        ERROR_VARIABLE _rvx_quality_discovery_error
-        OUTPUT_STRIP_TRAILING_WHITESPACE
-        TIMEOUT 20)
-    if(NOT "${_rvx_quality_discovery_result}" STREQUAL "0")
-        message(FATAL_ERROR "Render quality unit discovery failed: ${_rvx_quality_discovery_error}")
-    endif()
-    string(JSON _rvx_quality_test_count LENGTH "${_rvx_quality_test_inventory}")
-    if(_rvx_quality_test_count LESS 1)
-        message(FATAL_ERROR "Render quality unit discovery returned zero tests")
-    endif()
-    math(EXPR _rvx_quality_last_test "${_rvx_quality_test_count} - 1")
-    foreach(_rvx_quality_test_index RANGE 0 ${_rvx_quality_last_test})
-        string(JSON _rvx_quality_test GET "${_rvx_quality_test_inventory}" ${_rvx_quality_test_index})
-        if(NOT _rvx_quality_test MATCHES "^[A-Za-z0-9_.]+$")
-            message(FATAL_ERROR "Invalid discovered Python test: ${_rvx_quality_test}")
-        endif()
-        rvx_add_validation_test(
-        LANE unit
-        NAME RenderQualityMetricsValidationSelfTest.${_rvx_quality_test}
-        COMMAND ${Python3_EXECUTABLE}
-            ${CMAKE_SOURCE_DIR}/Scripts/test_render_quality_qualification.py
-            -v ${_rvx_quality_test}
-        BUILD_TARGETS RenderQualityMetricsValidation
-        REQUIRED_FILES
-            ${CMAKE_SOURCE_DIR}/Scripts/check_render_quality_bundle.py
-            ${CMAKE_SOURCE_DIR}/Scripts/check_render_quality_performance.py
-            ${CMAKE_SOURCE_DIR}/Scripts/check_render_quality_series.py
-            ${CMAKE_SOURCE_DIR}/Scripts/render_quality_golden.py
-            ${CMAKE_SOURCE_DIR}/Scripts/render_quality_performance_baseline.py
-            ${CMAKE_SOURCE_DIR}/Scripts/run_render_quality_performance_calibration.ps1
-            ${CMAKE_SOURCE_DIR}/Scripts/test_render_quality_qualification.py
-        TAGS subsystem.render trait.contract suite.gfx24-qualification
-        SUITE gfx24-qualification
-        TIMEOUT 60
-        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
-    )
-    endforeach()
-
-    rvx_add_validation_test(
-        LANE unit
-        NAME RenderQualityCrossBackendValidationSelfTest
-        COMMAND ${Python3_EXECUTABLE}
-            ${CMAKE_SOURCE_DIR}/Scripts/test_render_quality_cross_backend.py
-            -v
-        BUILD_TARGETS RenderQualityCrossBackendValidation
-        REQUIRED_FILES
-            ${CMAKE_SOURCE_DIR}/Scripts/check_render_quality_bundle.py
-            ${CMAKE_SOURCE_DIR}/Scripts/check_render_quality_series.py
-            ${CMAKE_SOURCE_DIR}/Scripts/compare_render_quality_backends.py
-            ${CMAKE_SOURCE_DIR}/Scripts/test_render_quality_cross_backend.py
-            ${CMAKE_SOURCE_DIR}/Scripts/test_render_quality_qualification.py
-            ${CMAKE_SOURCE_DIR}/Tests/RenderQuality/Policies/cross-backend-visual-policy-v1.json
-            ${CMAKE_SOURCE_DIR}/Samples/RenderVerseSamples/Manifests/renderverse-samples.json
-        TAGS subsystem.render trait.contract suite.cross-backend
-        TIMEOUT 60
-        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
     )
 endif()

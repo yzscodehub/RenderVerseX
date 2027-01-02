@@ -11,19 +11,10 @@
     "configurePresets": [
       "win_x64_debug",
       "win_x64_release",
-      "win_x64_qualification_debug",
-      "win_x64_pr_debug",
-      "win_x64_nightly_compatibility_debug",
-      "win_x64_weekly_soak_debug",
       "linux_x64_debug",
-      "linux_x64_pr_debug",
-      "linux_x64_nightly_compatibility_debug",
-      "linux_x64_weekly_soak_debug",
       "linux_x64_tsan",
       "linux_x64_release",
       "mac_arm64_debug",
-      "mac_arm64_pr_debug",
-      "mac_arm64_weekly_soak_debug",
       "mac_arm64_release",
       "win_x64_shipping_host_release",
       "linux_x64_shipping_host_release",
@@ -33,14 +24,6 @@
       "mac_arm64_shipping_release"
     ],
     "testPresets": [
-      "win_x64_nightly_compatibility_debug",
-      "linux_x64_nightly_compatibility_debug",
-      "win_x64_weekly_soak_debug",
-      "linux_x64_weekly_soak_debug",
-      "mac_arm64_weekly_soak_debug",
-      "win_x64_pr_debug_smoke",
-      "linux_x64_pr_debug_smoke",
-      "mac_arm64_pr_debug_smoke",
       "win_x64_shipping_release_shipping",
       "linux_x64_shipping_release_shipping",
       "mac_arm64_shipping_release_shipping",
@@ -48,7 +31,6 @@
       "win_x64_debug_unit",
       "win_x64_debug_integration",
       "win_x64_debug_native",
-      "win_x64_qualification_debug_qualification",
       "linux_x64_debug_architecture",
       "linux_x64_debug_unit",
       "linux_x64_debug_integration",
@@ -100,7 +82,7 @@
       "CONTRIBUTING.md",
       "Docs/README.md",
       "Docs/roadmap.md",
-      "Docs/build-truth.md",
+      "Docs/validation.md",
       "Docs/engine-capabilities.json",
       "Docs/module-boundaries.json",
       "Docs/module-boundaries.md",
@@ -122,7 +104,10 @@
       "runtimeComposition": "engine-required",
       "shippingSupported": true,
       "requiredEvidence": [
-        { "path": "Tests/CMake/UnitTests.cmake", "contains": "CorePathValidation" }
+        {
+          "path": "Tests/CMake/UnitTests.cmake",
+          "contains": "CorePathValidation"
+        }
       ]
     },
     {
@@ -132,7 +117,10 @@
       "runtimeComposition": "engine-required",
       "shippingSupported": true,
       "requiredEvidence": [
-        { "path": "Tests/CMake/IntegrationTests.cmake", "contains": "SceneLifecycleSampleValidation" }
+        {
+          "path": "Tests/CMake/IntegrationTests.cmake",
+          "contains": "SceneLifecycleSampleValidation"
+        }
       ]
     },
     {
@@ -142,7 +130,10 @@
       "runtimeComposition": "engine-required",
       "shippingSupported": true,
       "requiredEvidence": [
-        { "path": "Tests/CMake/UnitTests.cmake", "contains": "RHIContractValidation" }
+        {
+          "path": "Tests/CMake/UnitTests.cmake",
+          "contains": "RHIContractValidation"
+        }
       ]
     },
     {
@@ -152,7 +143,10 @@
       "runtimeComposition": "engine-required",
       "shippingSupported": true,
       "requiredEvidence": [
-        { "path": "Tests/CMake/UnitTests.cmake", "contains": "RenderGraphValidation" }
+        {
+          "path": "Tests/CMake/UnitTests.cmake",
+          "contains": "RenderGraphValidation"
+        }
       ]
     },
     {
@@ -162,7 +156,10 @@
       "runtimeComposition": "engine-required",
       "shippingSupported": true,
       "requiredEvidence": [
-        { "path": "Tests/CMake/UnitTests.cmake", "contains": "EcsSceneOrchestrationValidation" }
+        {
+          "path": "Tests/CMake/UnitTests.cmake",
+          "contains": "EcsSceneOrchestrationValidation"
+        }
       ]
     },
     {
@@ -172,7 +169,10 @@
       "runtimeComposition": "engine-required",
       "shippingSupported": true,
       "requiredEvidence": [
-        { "path": "Tests/CMake/UnitTests.cmake", "contains": "EcsEntityValidation" }
+        {
+          "path": "Tests/CMake/UnitTests.cmake",
+          "contains": "EcsEntityValidation"
+        }
       ]
     },
     {
@@ -182,7 +182,10 @@
       "runtimeComposition": "engine-required",
       "shippingSupported": true,
       "requiredEvidence": [
-        { "path": "Tests/CMake/UnitTests.cmake", "contains": "WorldEcsAuthorityValidation" }
+        {
+          "path": "Tests/CMake/UnitTests.cmake",
+          "contains": "WorldEcsAuthorityValidation"
+        }
       ]
     },
     {
@@ -192,7 +195,10 @@
       "runtimeComposition": "engine-required",
       "shippingSupported": true,
       "requiredEvidence": [
-        { "path": "Tests/CMake/UnitTests.cmake", "contains": "EcsAnimationValidation" }
+        {
+          "path": "Tests/CMake/UnitTests.cmake",
+          "contains": "EcsAnimationValidation"
+        }
       ]
     },
     {
@@ -202,7 +208,10 @@
       "runtimeComposition": "engine-required",
       "shippingSupported": true,
       "requiredEvidence": [
-        { "path": "Tests/CMake/UnitTests.cmake", "contains": "EcsPhysicsValidation" }
+        {
+          "path": "Tests/CMake/UnitTests.cmake",
+          "contains": "EcsPhysicsValidation"
+        }
       ]
     },
     {
@@ -212,8 +221,14 @@
       "runtimeComposition": "engine-required",
       "shippingSupported": false,
       "requiredEvidence": [
-        { "path": "Tests/ParticleEcsRuntimeGatewayValidation/CMakeLists.txt", "contains": "ParticleEcsRuntimeGatewayValidation" },
-        { "path": "Tests/ParticleEcsRuntimeGatewayValidation/main.cpp", "contains": "create particle runtime with exact residency proof" }
+        {
+          "path": "Tests/ParticleEcsRuntimeGatewayValidation/CMakeLists.txt",
+          "contains": "ParticleEcsRuntimeGatewayValidation"
+        },
+        {
+          "path": "Tests/ParticleEcsRuntimeGatewayValidation/main.cpp",
+          "contains": "create particle runtime with exact residency proof"
+        }
       ]
     },
     {
@@ -223,10 +238,22 @@
       "runtimeComposition": "engine-required",
       "shippingSupported": false,
       "requiredEvidence": [
-        { "path": "Tests/RenderHonestyValidation/main.cpp", "contains": "ParticleRenderingAndSimulationExposeDisconnectedState" },
-        { "path": "Source/Runtime/Render/Private/Passes/ParticleFeaturePass.cpp", "contains": "Particle snapshots contain metadata-only items" },
-        { "path": "Tests/ParticleNativeValidation/main.cpp", "contains": "DX12CookedBillboardsExecuteWithoutFallback" },
-        { "path": "Tests/ParticleNativeValidation/main.cpp", "contains": "VulkanCookedBillboardsExecuteWithoutFallback" }
+        {
+          "path": "Tests/RenderHonestyValidation/main.cpp",
+          "contains": "ParticleRenderingAndSimulationExposeDisconnectedState"
+        },
+        {
+          "path": "Source/Runtime/Render/Private/Passes/ParticleFeaturePass.cpp",
+          "contains": "Particle snapshots contain metadata-only items"
+        },
+        {
+          "path": "Tests/ParticleNativeValidation/main.cpp",
+          "contains": "DX12CookedBillboardsExecuteWithoutFallback"
+        },
+        {
+          "path": "Tests/ParticleNativeValidation/main.cpp",
+          "contains": "VulkanCookedBillboardsExecuteWithoutFallback"
+        }
       ]
     },
     {
@@ -236,8 +263,14 @@
       "runtimeComposition": "engine-required",
       "shippingSupported": false,
       "requiredEvidence": [
-        { "path": "Tests/WaterEcsRuntimeGatewayValidation/CMakeLists.txt", "contains": "WaterEcsRuntimeGatewayValidation" },
-        { "path": "Tests/WaterEcsRuntimeGatewayValidation/main.cpp", "contains": "capture sealed water snapshot" }
+        {
+          "path": "Tests/WaterEcsRuntimeGatewayValidation/CMakeLists.txt",
+          "contains": "WaterEcsRuntimeGatewayValidation"
+        },
+        {
+          "path": "Tests/WaterEcsRuntimeGatewayValidation/main.cpp",
+          "contains": "capture sealed water snapshot"
+        }
       ]
     },
     {
@@ -247,9 +280,18 @@
       "runtimeComposition": "engine-required",
       "shippingSupported": false,
       "requiredEvidence": [
-        { "path": "Source/Runtime/Render/Include/Render/Passes/WaterFeaturePass.h", "contains": "Render-owned deterministic Gerstner water pass" },
-        { "path": "Source/Runtime/Render/Private/Passes/WaterFeaturePass.cpp", "contains": "WaterSurface.GerstnerPipeline" },
-        { "path": "Tests/WaterRenderValidation/main.cpp", "contains": "ValidV3SnapshotRequiresDistinctOpaqueDepthAndReactiveInputs" }
+        {
+          "path": "Source/Runtime/Render/Include/Render/Passes/WaterFeaturePass.h",
+          "contains": "Render-owned deterministic Gerstner water pass"
+        },
+        {
+          "path": "Source/Runtime/Render/Private/Passes/WaterFeaturePass.cpp",
+          "contains": "WaterSurface.GerstnerPipeline"
+        },
+        {
+          "path": "Tests/WaterRenderValidation/main.cpp",
+          "contains": "ValidV3SnapshotRequiresDistinctOpaqueDepthAndReactiveInputs"
+        }
       ]
     },
     {
@@ -259,8 +301,14 @@
       "runtimeComposition": "engine-required",
       "shippingSupported": false,
       "requiredEvidence": [
-        { "path": "Tests/TerrainEcsRuntimeGatewayValidation/CMakeLists.txt", "contains": "TerrainEcsRuntimeGatewayValidation" },
-        { "path": "Tests/TerrainEcsRuntimeGatewayValidation/main.cpp", "contains": "fail closed when the terrain resource seam is unavailable" }
+        {
+          "path": "Tests/TerrainEcsRuntimeGatewayValidation/CMakeLists.txt",
+          "contains": "TerrainEcsRuntimeGatewayValidation"
+        },
+        {
+          "path": "Tests/TerrainEcsRuntimeGatewayValidation/main.cpp",
+          "contains": "fail closed when the terrain resource seam is unavailable"
+        }
       ]
     },
     {
@@ -270,8 +318,14 @@
       "runtimeComposition": "engine-required",
       "shippingSupported": false,
       "requiredEvidence": [
-        { "path": "Source/Runtime/Terrain/Private/ECS/TerrainEcsRuntimeGateway.cpp", "contains": "Terrain has no Resource-backed heightfield/material contract" },
-        { "path": "Source/Runtime/Render/Private/Passes/TerrainPass.cpp", "contains": "Declare snapshot-driven resource usage once terrain pass scheduling is enabled" }
+        {
+          "path": "Source/Runtime/Terrain/Private/ECS/TerrainEcsRuntimeGateway.cpp",
+          "contains": "Terrain has no Resource-backed heightfield/material contract"
+        },
+        {
+          "path": "Source/Runtime/Render/Private/Passes/TerrainPass.cpp",
+          "contains": "Declare snapshot-driven resource usage once terrain pass scheduling is enabled"
+        }
       ]
     },
     {
@@ -281,7 +335,10 @@
       "runtimeComposition": "engine-required",
       "shippingSupported": true,
       "requiredEvidence": [
-        { "path": "Tests/CMake/UnitTests.cmake", "contains": "ShaderArtifactValidation" }
+        {
+          "path": "Tests/CMake/UnitTests.cmake",
+          "contains": "ShaderArtifactValidation"
+        }
       ]
     },
     {
@@ -291,8 +348,14 @@
       "runtimeComposition": "engine-required",
       "shippingSupported": true,
       "requiredEvidence": [
-        { "path": "Tests/CMake/UnitTests.cmake", "contains": "ResourcePreparedLoadingValidation" },
-        { "path": "Tests/CMake/UnitTests.cmake", "contains": "CookedModelProductValidation" }
+        {
+          "path": "Tests/CMake/UnitTests.cmake",
+          "contains": "ResourcePreparedLoadingValidation"
+        },
+        {
+          "path": "Tests/CMake/UnitTests.cmake",
+          "contains": "CookedModelProductValidation"
+        }
       ]
     },
     {
@@ -302,9 +365,18 @@
       "runtimeComposition": "runtime-optional",
       "shippingSupported": true,
       "requiredEvidence": [
-        { "path": "Tests/CMake/UnitTests.cmake", "contains": "EcsAudioValidation" },
-        { "path": "Tests/CMake/IntegrationTests.cmake", "contains": "CookedEnvironmentAudioArtifactValidation" },
-        { "path": "Tests/EngineWorldLifecycleValidation/main.cpp", "contains": "WorldReportsGatewayComposition" }
+        {
+          "path": "Tests/CMake/UnitTests.cmake",
+          "contains": "EcsAudioValidation"
+        },
+        {
+          "path": "Tests/CMake/IntegrationTests.cmake",
+          "contains": "CookedEnvironmentAudioArtifactValidation"
+        },
+        {
+          "path": "Tests/EngineWorldLifecycleValidation/main.cpp",
+          "contains": "WorldReportsGatewayComposition"
+        }
       ]
     },
     {
@@ -314,8 +386,14 @@
       "runtimeComposition": "runtime-optional",
       "shippingSupported": true,
       "requiredEvidence": [
-        { "path": "Tests/CMake/UnitTests.cmake", "contains": "EcsScriptingValidation" },
-        { "path": "Tests/EngineWorldLifecycleValidation/main.cpp", "contains": "WorldReportsGatewayComposition" }
+        {
+          "path": "Tests/CMake/UnitTests.cmake",
+          "contains": "EcsScriptingValidation"
+        },
+        {
+          "path": "Tests/EngineWorldLifecycleValidation/main.cpp",
+          "contains": "WorldReportsGatewayComposition"
+        }
       ]
     },
     {
@@ -325,7 +403,10 @@
       "runtimeComposition": "runtime-optional",
       "shippingSupported": false,
       "requiredEvidence": [
-        { "path": "Tests/CMake/UnitTests.cmake", "contains": "UIRenderPacketValidation" }
+        {
+          "path": "Tests/CMake/UnitTests.cmake",
+          "contains": "UIRenderPacketValidation"
+        }
       ]
     },
     {
@@ -335,7 +416,10 @@
       "runtimeComposition": "not-composed",
       "shippingSupported": false,
       "requiredEvidence": [
-        { "path": "Source/Runtime/AI/CMakeLists.txt", "contains": "RVX_AI" }
+        {
+          "path": "Source/Runtime/AI/CMakeLists.txt",
+          "contains": "RVX_AI"
+        }
       ]
     },
     {
@@ -345,7 +429,10 @@
       "runtimeComposition": "not-composed",
       "shippingSupported": false,
       "requiredEvidence": [
-        { "path": "Source/Runtime/Networking/CMakeLists.txt", "contains": "RVX_Networking" }
+        {
+          "path": "Source/Runtime/Networking/CMakeLists.txt",
+          "contains": "RVX_Networking"
+        }
       ]
     },
     {
@@ -355,7 +442,10 @@
       "runtimeComposition": "not-composed",
       "shippingSupported": false,
       "requiredEvidence": [
-        { "path": "Source/Runtime/Physics/CMakeLists.txt", "contains": "RVX_ENABLE_EXPERIMENTAL_JOLT_BACKEND" }
+        {
+          "path": "Source/Runtime/Physics/CMakeLists.txt",
+          "contains": "RVX_ENABLE_EXPERIMENTAL_JOLT_BACKEND"
+        }
       ]
     },
     {

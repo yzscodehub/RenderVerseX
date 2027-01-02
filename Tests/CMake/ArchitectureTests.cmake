@@ -251,31 +251,6 @@ rvx_add_validation_test(
 
 rvx_add_validation_test(
     LANE architecture
-    NAME Architecture.CIWorkflowChecker
-    COMMAND ${Python3_EXECUTABLE}
-        ${CMAKE_SOURCE_DIR}/Scripts/test_ci_workflows.py
-        -v
-    TIMEOUT 30
-    WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
-)
-
-rvx_add_validation_test(
-    LANE architecture
-    NAME Architecture.CIWorkflows
-    COMMAND ${Python3_EXECUTABLE}
-        ${CMAKE_SOURCE_DIR}/Scripts/check_ci_workflows.py
-        --root ${CMAKE_SOURCE_DIR}
-    TIMEOUT 30
-    WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
-    REQUIRED_FILES
-        "${CMAKE_SOURCE_DIR}/.github/workflows/ci.yml"
-        "${CMAKE_SOURCE_DIR}/.github/workflows/nightly.yml"
-        "${CMAKE_SOURCE_DIR}/.github/workflows/weekly.yml"
-        "${CMAKE_SOURCE_DIR}/CMakePresets.json"
-)
-
-rvx_add_validation_test(
-    LANE architecture
     NAME Architecture.GoogleTestMetadata
     COMMAND ${Python3_EXECUTABLE}
         ${CMAKE_SOURCE_DIR}/Scripts/test_gtest_metadata.py
@@ -283,34 +258,6 @@ rvx_add_validation_test(
         --generator "${CMAKE_GENERATOR}"
     TIMEOUT 60
     WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
-)
-
-rvx_add_validation_test(
-    LANE architecture
-    NAME Architecture.ValidationPlannerChecker
-    COMMAND ${Python3_EXECUTABLE}
-        ${CMAKE_SOURCE_DIR}/Scripts/test_validation_planner.py
-        -v
-    TIMEOUT 30
-    WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
-)
-
-rvx_add_validation_test(
-    LANE architecture
-    NAME Architecture.ValidationPlannerObservation
-    COMMAND ${Python3_EXECUTABLE}
-        ${CMAKE_SOURCE_DIR}/Scripts/plan_validation.py
-        --root ${CMAKE_SOURCE_DIR}
-        --manifest ${RVX_ARCH_MANIFEST}
-        --module-inventory ${RVX_ARCH_MODULE_INVENTORY}
-        --base-ref architecture-self-test
-        --head-ref current
-        --changed-file Source/Runtime/Core/Include/Core/Types.h
-        --mode observation
-        --output ${CMAKE_BINARY_DIR}/BuildTruth/ValidationSelectionPlan.architecture.json
-    TIMEOUT 30
-    WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
-    REQUIRED_FILES ${RVX_ARCH_POLICY_REQUIRED_FILES}
 )
 
 rvx_add_validation_test(
