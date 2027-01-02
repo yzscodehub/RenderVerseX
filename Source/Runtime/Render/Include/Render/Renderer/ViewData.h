@@ -288,6 +288,11 @@ namespace RVX
         /// Delta time (seconds)
         float deltaTime = 0.0f;
 
+        /**
+         * Modules have something to show in this frame. It can move without any change in the scene,
+         * and it writes into the same targets as the transparent objects.
+         */
+        bool modulesMayDraw = false;
         /** See EvaluateWind for the parts. */
         Vec4 currentWind{0.0f};
         Vec4 previousWind{0.0f};

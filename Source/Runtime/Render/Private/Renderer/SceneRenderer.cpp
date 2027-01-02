@@ -2288,6 +2288,7 @@ RenderFrameApplyResult SceneRenderer::FinalizeFrameApply(
         m_renderScene.GetFeatures());
     const RenderFeatureSnapshotMetadata featureMetadata =
         m_featureSnapshot->GetMetadata();
+    m_viewData.modulesMayDraw = m_channels.GetChannelCount() != 0;
     m_viewData.currentWind =
         EvaluateWind(frameSettings.wind, m_renderScene.GetViewFamily().effectTime.simulationSeconds);
     const bool previousWindAvailable = !result.temporalHistoryReset &&
@@ -8106,9 +8107,9 @@ void SceneRenderer::BuildRenderGraph()
         FindCompositionPass<ParticleFeaturePass>()->GetStatus().requestedEnabled &&
         FindCompositionPass<ParticleFeaturePass>()->GetStatus().supported &&
         FindCompositionPass<ParticleFeaturePass>()->GetStatus().enabled;
-    const bool requiresHDRSceneColor = postProcessActive ||
-        deferredRecipeRequested || transparentSnapshotMayExecute ||
-        particleSnapshotMayExecute;
+    const bool modulesMayDraw = m_viewData.modulesMayDraw;
+    const bool requiresHDRSceneColor = postProcessActive || deferredRecipeRequested || transparentSnapshotMayExecute ||
+        particleSnapshotMayExecute || modulesMayDraw;
     m_sceneColorFormatPolicy = ResolveSceneColorFormatPolicy(
         backBufferFormat, requiresHDRSceneColor);
     if (m_sceneColorFormatPolicy.toneMappingOutputColorSpace !=
@@ -8214,10 +8215,8 @@ void SceneRenderer::BuildRenderGraph()
     m_postProcessStats.frameInputTemporalHistoryAvailable =
         !m_viewData.resetTemporalHistory && m_viewData.previousViewProjectionValid != 0;
 
-    if ((effectivePostProcessSettings.antiAliasingMode ==
-             RenderAntiAliasingMode::TAA ||
-         transparentSnapshotMayExecute ||
-         particleSnapshotMayExecute) &&
+    if ((effectivePostProcessSettings.antiAliasingMode == RenderAntiAliasingMode::TAA ||
+         transparentSnapshotMayExecute || particleSnapshotMayExecute || modulesMayDraw) &&
         m_viewData.viewportWidth > 0 && m_viewData.viewportHeight > 0)
     {
         RHITextureDesc reactiveMaskDesc = RHITextureDesc::RenderTarget(
@@ -8242,8 +8241,7 @@ void SceneRenderer::BuildRenderGraph()
     }
 
     if (backBufferTarget.IsValid() &&
-        (postProcessActive || transparentSnapshotMayExecute ||
-         particleSnapshotMayExecute))
+        (postProcessActive || transparentSnapshotMayExecute || particleSnapshotMayExecute || modulesMayDraw))
     {
         if (backBufferDesc)
         {
@@ -8843,7 +8841,7 @@ void SceneRenderer::BuildRenderGraph()
             !m_renderScene.GetSettings().rayTracing.enabled && features.metadata.complete &&
             features.metadata.skippedProviderCount == 0 && features.particles.items.empty() &&
             features.water.items.empty() && features.terrain.items.empty() && features.vegetation.empty() &&
-            features.rivers.empty() &&
+            features.rivers.empty() && !m_viewData.modulesMayDraw && !m_viewData.HasWind() &&
             std::none_of(m_preparedSceneDraws->classification.entries.begin(),
                          m_preparedSceneDraws->classification.entries.end(),
                          [](const auto& item) { return item.skinned; });
