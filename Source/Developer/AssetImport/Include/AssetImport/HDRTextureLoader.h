@@ -228,7 +228,6 @@ namespace RVX::Resource
          */
         CubemapFaces GenerateIrradianceMap(const CubemapFaces& envMap,
                                             uint32_t outputSize,
-                                            uint32_t numSamples = 1024,
                                             const CancellationPredicate& cancellationRequested = {});
 
         /**

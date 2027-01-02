@@ -389,19 +389,6 @@ TEST(HDRTextureLoaderValidation, QualityProfileResolutionPolicyLivesInResource)
     }
 }
 
-TEST(HDRTextureLoaderValidation, IrradianceSampleCountChangesNonUniformOutput)
-{
-    HDRTextureLoader loader;
-    const CubemapFaces envMap = MakeNonUniformCubemap(4);
-
-    const CubemapFaces oneSample = loader.GenerateIrradianceMap(envMap, 2, 1);
-    const CubemapFaces eightSamples = loader.GenerateIrradianceMap(envMap, 2, 8);
-
-    ExpectFiniteCubemap(oneSample);
-    ExpectFiniteCubemap(eightSamples);
-    EXPECT_TRUE(CubemapDiffers(oneSample, eightSamples));
-}
-
 TEST(HDRTextureLoaderValidation, ConstantEnvironmentProducesPiTimesRadianceIrradiance)
 {
     constexpr float pi = 3.14159265358979323846f;
@@ -422,40 +409,59 @@ TEST(HDRTextureLoaderValidation, ConstantEnvironmentProducesPiTimesRadianceIrrad
         }
 
         // This is true irradiance, not the Lambertian-convolved radiance E/PI.
-        // Its integral is PI*L for every normal and every nonzero sample count.
-        for (uint32 samples : {1u, 16u, 128u})
+        // Its integral is PI*L for every normal.
+        const CubemapFaces irradiance = loader.GenerateIrradianceMap(environment, 2);
+        ASSERT_EQ(2u, irradiance.faceSize);
+        for (const auto& face : irradiance.faces)
         {
-            const CubemapFaces irradiance = loader.GenerateIrradianceMap(
-                environment, 2, samples);
-            ASSERT_EQ(2u, irradiance.faceSize);
-            for (const auto& face : irradiance.faces)
+            ASSERT_EQ(16u, face.size());
+            for (size_t texel = 0; texel < face.size(); texel += 4)
             {
-                ASSERT_EQ(16u, face.size());
-                for (size_t texel = 0; texel < face.size(); texel += 4)
+                for (size_t channel = 0; channel < radiance.size(); ++channel)
                 {
-                    for (size_t channel = 0; channel < radiance.size(); ++channel)
-                    {
-                        EXPECT_NEAR(pi * radiance[channel], face[texel + channel], 1.0e-5f)
-                            << "samples=" << samples << " channel=" << channel;
-                    }
-                    EXPECT_FLOAT_EQ(1.0f, face[texel + 3]);
+                    EXPECT_NEAR(pi * radiance[channel], face[texel + channel], 1.0e-5f) << channel;
                 }
+                EXPECT_FLOAT_EQ(1.0f, face[texel + 3]);
             }
         }
     }
 }
 
-TEST(HDRTextureLoaderValidation, IrradianceZeroSamplesClampToOneSample)
+TEST(HDRTextureLoaderValidation, SmallBrightSunLightsEveryNormalByItsCosine)
 {
+    // One bright texel in the middle of the upward face.
+    constexpr uint32 size = 64;
+    constexpr float radiance = 10000.0f;
+    CubemapFaces environment;
+    environment.faceSize = size;
+    for (auto& face : environment.faces)
+    {
+        face.assign(size_t{size} * size * 4, 0.0f);
+    }
+    environment.faces[CubemapFaces::PositiveY][(size / 2 * size + size / 2) * 4] = radiance;
+    const float fullLight = radiance * 4.0f / static_cast<float>(size * size);
+
     HDRTextureLoader loader;
-    const CubemapFaces envMap = MakeNonUniformCubemap(4);
-
-    const CubemapFaces zeroSamples = loader.GenerateIrradianceMap(envMap, 2, 0);
-    const CubemapFaces oneSample = loader.GenerateIrradianceMap(envMap, 2, 1);
-
-    ExpectFiniteCubemap(zeroSamples);
-    ExpectFiniteCubemap(oneSample);
-    EXPECT_FALSE(CubemapDiffers(zeroSamples, oneSample));
+    constexpr uint32 outputSize = 16;
+    const CubemapFaces irradiance = loader.GenerateIrradianceMap(environment, outputSize);
+    for (int face = 0; face < CubemapFaces::FACE_COUNT; ++face)
+    {
+        for (uint32 y = 0; y < outputSize; ++y)
+        {
+            for (uint32 x = 0; x < outputSize; ++x)
+            {
+                const float u = (static_cast<float>(x) + 0.5f) / outputSize * 2.0f - 1.0f;
+                const float v = (static_cast<float>(y) + 0.5f) / outputSize * 2.0f - 1.0f;
+                const float length = std::sqrt(1.0f + u * u + v * v);
+                // On a side face v points down. The sun is straight up.
+                const float cosine = face == CubemapFaces::PositiveY   ? 1.0f / length
+                                     : face == CubemapFaces::NegativeY ? 0.0f
+                                                                       : std::max(0.0f, -v / length);
+                EXPECT_NEAR(irradiance.faces[face][(y * outputSize + x) * 4], fullLight * cosine, fullLight * 0.05f)
+                    << "face=" << face << " x=" << x << " y=" << y;
+            }
+        }
+    }
 }
 
 TEST(HDRTextureLoaderValidation, PrefilteredMapHandlesZeroSamplesAndOneMip)

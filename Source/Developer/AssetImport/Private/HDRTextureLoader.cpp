@@ -326,10 +326,9 @@ namespace RVX::Resource
                                                const HDRLoadOptions& options)
         {
             std::ostringstream stream;
-            stream << "ibl_irradiance_v1|path=" << absolutePath
+            stream << "ibl_irradiance_v2|path=" << absolutePath
                    << "|envResolution=" << options.cubemapResolution
-                   << "|irradianceResolution=" << options.irradianceResolution
-                   << "|samples=" << std::max(1u, options.convolutionSamples);
+                   << "|irradianceResolution=" << options.irradianceResolution;
             AppendBoolOption(stream, "applyGamma", options.applyGamma);
             AppendFloatOption(stream, "exposure", options.exposure);
             return stream.str();
@@ -772,7 +771,7 @@ namespace RVX::Resource
 
         // Generate irradiance map
         CubemapFaces irradianceCubemap = GenerateIrradianceMap(
-            envCubemap, options.irradianceResolution, options.convolutionSamples, cancellationRequested);
+            envCubemap, options.irradianceResolution, cancellationRequested);
         const bool cancelledAfterIrradiance = IsCancellationRequested(cancellationRequested);
         if (cancelledAfterIrradiance || irradianceCubemap.faceSize == 0)
         {
@@ -967,20 +966,55 @@ namespace RVX::Resource
 
     CubemapFaces HDRTextureLoader::GenerateIrradianceMap(const CubemapFaces& envMap,
                                                            uint32_t outputSize,
-                                                           uint32_t numSamples,
                                                            const CancellationPredicate& cancellationRequested)
     {
-        CubemapFaces result;
-        result.faceSize = outputSize;
-
+        // Add up every texel, weighted by the solid angle it covers. Random
+        // samples would hit or miss a small sun and leave bright spots.
+        struct Source
+        {
+            Vec3 direction;
+            Vec3 light;
+            float solidAngle;
+        };
+        // Diffuse light changes slowly, so texels can be averaged first.
+        uint32_t step = 1;
+        while (envMap.faceSize / step > 32 && envMap.faceSize % (step * 2) == 0)
+        {
+            step *= 2;
+        }
+        const uint32_t sourceSize = envMap.faceSize / step;
+        std::vector<Source> sources;
+        sources.reserve(size_t{CubemapFaces::FACE_COUNT} * sourceSize * sourceSize);
         for (int face = 0; face < CubemapFaces::FACE_COUNT; ++face)
         {
-            if (IsCancellationRequested(cancellationRequested))
+            for (uint32_t y = 0; y < sourceSize; ++y)
             {
-                return {};
+                for (uint32_t x = 0; x < sourceSize; ++x)
+                {
+                    Vec3 sum(0.0f);
+                    for (uint32_t row = y * step; row < (y + 1) * step; ++row)
+                    {
+                        for (uint32_t column = x * step; column < (x + 1) * step; ++column)
+                        {
+                            const float* texel = &envMap.faces[face][(size_t{row} * envMap.faceSize + column) * 4];
+                            sum += Vec3(texel[0], texel[1], texel[2]);
+                        }
+                    }
+                    const float u = (static_cast<float>(x) + 0.5f) / sourceSize * 2.0f - 1.0f;
+                    const float v = (static_cast<float>(y) + 0.5f) / sourceSize * 2.0f - 1.0f;
+                    const float distanceSquared = 1.0f + u * u + v * v;
+                    sources.push_back({glm::normalize(GetCubemapDirection(static_cast<CubemapFaces::Face>(face), u, v)),
+                                       sum / static_cast<float>(step * step),
+                                       1.0f / (distanceSquared * std::sqrt(distanceSquared))});
+                }
             }
-            result.faces[face].resize(outputSize * outputSize * 4);
+        }
 
+        CubemapFaces result;
+        result.faceSize = outputSize;
+        for (int face = 0; face < CubemapFaces::FACE_COUNT; ++face)
+        {
+            result.faces[face].resize(size_t{outputSize} * outputSize * 4);
             for (uint32_t y = 0; y < outputSize; ++y)
             {
                 if (IsCancellationRequested(cancellationRequested))
@@ -989,42 +1023,28 @@ namespace RVX::Resource
                 }
                 for (uint32_t x = 0; x < outputSize; ++x)
                 {
-                    float u = (static_cast<float>(x) + 0.5f) / outputSize * 2.0f - 1.0f;
-                    float v = (static_cast<float>(y) + 0.5f) / outputSize * 2.0f - 1.0f;
-
-                    Vec3 N = glm::normalize(GetCubemapDirection(
+                    const float u = (static_cast<float>(x) + 0.5f) / outputSize * 2.0f - 1.0f;
+                    const float v = (static_cast<float>(y) + 0.5f) / outputSize * 2.0f - 1.0f;
+                    const Vec3 normal = glm::normalize(GetCubemapDirection(
                         static_cast<CubemapFaces::Face>(face), u, v));
 
-                    // Hemisphere convolution
-                    Vec3 irradiance(0.0f);
-
-                    // Create tangent space
-                    Vec3 up = std::abs(N.y) < 0.999f ? Vec3(0.0f, 1.0f, 0.0f) : Vec3(0.0f, 0.0f, 1.0f);
-                    Vec3 right = glm::normalize(glm::cross(up, N));
-                    up = glm::cross(N, right);
-
-                    const uint32_t sampleCount = std::max(1u, numSamples);
-                    for (uint32_t i = 0; i < sampleCount; ++i)
+                    glm::dvec3 light(0.0);
+                    double weight = 0.0;
+                    for (const Source& source : sources)
                     {
-                        if ((i % 16u) == 0u && IsCancellationRequested(cancellationRequested))
+                        const float cosine = glm::dot(normal, source.direction);
+                        if (cosine > 0.0f)
                         {
-                            return {};
+                            const double share = static_cast<double>(cosine * source.solidAngle);
+                            light += glm::dvec3(source.light) * share;
+                            weight += share;
                         }
-                        const Vec2 xi = Hammersley(i, sampleCount);
-                        const float radius = std::sqrt(xi.y);
-                        const float phi = TWO_PI * xi.x;
-                        const Vec3 tangentSample(radius * std::cos(phi),
-                                                 radius * std::sin(phi),
-                                                 std::sqrt(std::max(0.0f, 1.0f - xi.y)));
-                        const Vec3 sampleVec = glm::normalize(tangentSample.x * right +
-                                                              tangentSample.y * up +
-                                                              tangentSample.z * N);
-                        irradiance += SampleCubemapNearest(envMap, sampleVec);
                     }
+                    // Over the hemisphere the cosine adds up to PI.
+                    const Vec3 irradiance = SanitizeFiniteColor(
+                        weight > 0.0 ? Vec3(light / weight) * PI : Vec3(0.0f));
 
-                    irradiance = SanitizeFiniteColor(PI * irradiance / static_cast<float>(sampleCount));
-
-                    size_t dstIdx = (y * outputSize + x) * 4;
+                    const size_t dstIdx = (size_t{y} * outputSize + x) * 4;
                     result.faces[face][dstIdx] = irradiance.r;
                     result.faces[face][dstIdx + 1] = irradiance.g;
                     result.faces[face][dstIdx + 2] = irradiance.b;
