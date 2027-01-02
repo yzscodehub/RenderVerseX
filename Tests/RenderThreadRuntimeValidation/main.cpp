@@ -4212,7 +4212,8 @@ namespace
             std::make_shared<RenderFatalPolicyTestProbe>();
         RenderRuntimeConfig config;
         config.backendType = RHIBackendType::DX11;
-        config.startupWatchdog = 20ms;
+        // Long enough for the render thread to reach the hook on a busy machine.
+        config.startupWatchdog = 500ms;
         config.shutdownWatchdog = 50ms;
         RenderThreadRuntime runtime(
             config,

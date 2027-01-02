@@ -29,7 +29,8 @@ ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "build/rvx"
 LATEST = OUT / "latest"
 BASELINE = OUT / "baseline"
-# Lanes in the first group need no GPU and run side by side.
+# Lanes in the first group need no GPU and run side by side. Native tests compile shaders on all
+# cores, so they get the machine for themselves. Those that open a window take turns on a CTest lock.
 LANE_GROUPS = ((("unit", 8), ("integration", 6), ("architecture", 3)), (("native", 4),))
 FIXED_DELTA = "0.0166666666666667"
 

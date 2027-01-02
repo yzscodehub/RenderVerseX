@@ -156,7 +156,6 @@ if(RVX_ENABLE_DX12)
             ${CMAKE_SOURCE_DIR}/Source/Runtime/Render/Private
         TAGS backend.dx12 trait.gpu ${RVX_NATIVE_DX12_PRIMARY_TAGS}
         TIMEOUT 120
-        RESOURCE_LOCK rvx_gpu
     )
 endif()
 
