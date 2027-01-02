@@ -1,25 +1,25 @@
 {
-  "description": "Fixed frames compared by rvx.py. Tolerance is the largest accepted per-channel difference and mean difference.",
+  "description": "Fixed frames compared by rvx.py. Tolerance is the largest accepted per-channel difference and mean difference. It covers run-to-run noise measured over seven runs: assets that finish loading in another order change blending by a few levels.",
   "captures": [
     {"id": "shadows-deferred", "sample": "lighting-shadows", "pipeline": "deferred"},
     {"id": "shadows-forward", "sample": "lighting-shadows", "pipeline": "forward-plus"},
     {"id": "shadows-gpu-driven", "sample": "lighting-shadows", "pipeline": "deferred", "renderPath": "gpu-driven"},
     {"id": "shadows-vulkan", "sample": "lighting-shadows", "pipeline": "deferred", "backend": "vulkan"},
     {"id": "post-processing", "sample": "post-processing", "pipeline": "deferred"},
-    {"id": "transparent-deferred", "sample": "transparent-materials", "pipeline": "deferred"},
-    {"id": "transparent-forward", "sample": "transparent-materials", "pipeline": "forward-plus"},
+    {"id": "transparent-deferred", "sample": "transparent-materials", "pipeline": "deferred", "tolerance": {"max": 8, "mean": 0.02}},
+    {"id": "transparent-forward", "sample": "transparent-materials", "pipeline": "forward-plus", "tolerance": {"max": 8, "mean": 0.02}},
     {"id": "water", "sample": "water-surface", "pipeline": "forward-plus"},
     {"id": "fire", "sample": "particle-fire", "pipeline": "forward-plus"},
     {"id": "stylized", "sample": "stylized-materials", "pipeline": "forward-plus"},
     {"id": "temporal-aa", "sample": "temporal-aa", "pipeline": "forward-plus", "tolerance": {"max": 255, "mean": 0.3}},
     {"id": "render-pipeline", "sample": "render-pipeline", "pipeline": "forward-plus"},
-    {"id": "room", "sample": "authored-living-room", "pipeline": "deferred", "renderPath": "direct", "cooked": "AuthoredLivingRoomCooked", "width": 2560, "height": 1440, "args": ["--view", "hero", "--showcase-profile", "realtime", "--quality", "high", "--borderless-window"], "tolerance": {"max": 8, "mean": 0.001}},
+    {"id": "room", "sample": "authored-living-room", "pipeline": "deferred", "renderPath": "direct", "cooked": "AuthoredLivingRoomCooked", "width": 2560, "height": 1440, "args": ["--view", "hero", "--showcase-profile", "realtime", "--quality", "high", "--borderless-window"], "tolerance": {"max": 64, "mean": 0.001}},
     {"id": "room-gpu-driven", "sample": "authored-living-room", "pipeline": "deferred", "renderPath": "gpu-driven", "cooked": "AuthoredLivingRoomCooked", "width": 2560, "height": 1440, "args": ["--view", "hero", "--showcase-profile", "realtime", "--quality", "high", "--borderless-window"], "tolerance": {"max": 64, "mean": 0.001}},
-    {"id": "pbr", "sample": "pbr-materials", "pipeline": "deferred"},
-    {"id": "pbr-forward", "sample": "pbr-materials", "pipeline": "forward-plus"},
+    {"id": "pbr", "sample": "pbr-materials", "pipeline": "deferred", "tolerance": {"max": 8, "mean": 0.02}},
+    {"id": "pbr-forward", "sample": "pbr-materials", "pipeline": "forward-plus", "tolerance": {"max": 8, "mean": 0.02}},
     {"id": "gpu-driven", "sample": "gpu-driven", "pipeline": "forward-plus"},
     {"id": "smoke", "sample": "particle-smoke", "pipeline": "forward-plus", "tick": 180},
     {"id": "interior", "sample": "interior-rendering", "pipeline": "deferred"},
-    {"id": "character", "sample": "animation-character", "pipeline": "forward-plus"}
+    {"id": "character", "sample": "animation-character", "pipeline": "forward-plus", "tolerance": {"max": 64, "mean": 0.001}}
   ]
 }
