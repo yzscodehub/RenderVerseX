@@ -17,7 +17,7 @@ MAX_LINES = 1500
 MAX_GROWTH = 20
 SUFFIXES = (".cpp", ".h")
 TIDY_TREE = ROOT / "build/tidy"
-SUBJECT = re.compile(r"(feat|fix|refactor|perf|test|docs|build|ci|chore)(\([a-z0-9,/-]+\))?: \S.*")
+SUBJECT = re.compile(r"(feat|fix|refactor|perf|style|test|docs|build|ci|chore)(\([a-z0-9,/-]+\))?: \S.*")
 
 
 def git(*arguments: str) -> str:

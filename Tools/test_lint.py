@@ -25,8 +25,8 @@ class LintTests(unittest.TestCase):
         self.assertEqual(lint.check_size("Tests/main.cpp", 9000, 100), "")
 
     def test_checks_commit_subjects(self) -> None:
-        good = ["fix(render): keep depth", "docs: plan", "feat(asset-import, render): glass", "Merge branch 'x'"]
-        self.assertEqual(lint.check_subjects([good[0], good[1], good[3]]), [])
+        good = ["fix(render): keep depth", "docs: plan", "style: format", "Merge branch 'x'"]
+        self.assertEqual(lint.check_subjects(good), [])
         self.assertEqual(len(lint.check_subjects(["Add a viewer", "fix(render) missing colon", "fix: "])), 3)
 
 

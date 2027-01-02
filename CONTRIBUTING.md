@@ -42,6 +42,7 @@
 - 画面有意改变时，在提交说明里写明原因，再用 `python Tools/rvx.py baseline` 更新基线。
 - 路线图上每完成一步，就用一个 PR 合进 `master`，然后继续在 `develop` 上开发。
 - 提交信息写成 `type(scope): subject`，例如 `fix(render): keep depth state after clears`。
+  类型有 feat、fix、refactor、perf、style、test、docs、build、ci、chore，由 `lint` 检查。
 
 ## 文档
 
