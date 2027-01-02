@@ -1,6 +1,8 @@
-# Normalize text files in the repository so Windows Git and WSL/Linux Git
-# agree on content even when the working tree uses platform line endings.
-* text=auto
+# Text files use LF in the repository and in every checkout, so tests and hashes
+# see the same bytes on all platforms.
+* text=auto eol=lf
+*.bat text eol=crlf
+*.cmd text eol=crlf
 
 # Keep binary assets out of text normalization.
 *.png binary
