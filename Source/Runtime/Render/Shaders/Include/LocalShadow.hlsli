@@ -54,11 +54,16 @@ uint RVX_SelectPointShadowFace(float3 lightToReceiver)
     return lightToReceiver.z >= 0.0 ? 4u : 5u;
 }
 
+float3 RVX_BiasLocalShadowReceiver(float3 worldPos, float3 worldNormal)
+{
+    return worldPos + RVX_LocalShadowSafeNormalize(worldNormal, float3(0.0, 1.0, 0.0)) *
+        max(LocalShadowNormalBias, 0.0);
+}
+
 float RVX_SampleLocalShadowPage(
     int firstPage,
     uint pageOffset,
-    float3 worldPos,
-    float3 worldNormal)
+    float3 biasedWorldPos)
 {
     if (!RVX_IsLocalShadowPageValid(firstPage, pageOffset))
     {
@@ -66,10 +71,6 @@ float RVX_SampleLocalShadowPage(
     }
 
     const uint pageIndex = uint(firstPage) + pageOffset;
-    const float3 receiverNormal = RVX_LocalShadowSafeNormalize(
-        worldNormal, float3(0.0, 1.0, 0.0));
-    const float3 biasedWorldPos = worldPos + receiverNormal *
-        max(LocalShadowNormalBias, 0.0);
     const float4 shadowClip = mul(
         LocalShadowViewProjections[pageIndex], float4(biasedWorldPos, 1.0));
     if (abs(shadowClip.w) <= 1.0e-6)
@@ -122,7 +123,10 @@ float RVX_SamplePointLocalShadow(
     {
         return 1.0;
     }
-    const float3 lightToReceiver = worldPos - light.position;
+    // Choose the face with the same position that is projected onto it. The
+    // offset can cross into the next face, where the first one has no depth.
+    const float3 biasedWorldPos = RVX_BiasLocalShadowReceiver(worldPos, worldNormal);
+    const float3 lightToReceiver = biasedWorldPos - light.position;
     if (dot(lightToReceiver, lightToReceiver) <= 1.0e-8)
     {
         return 1.0;
@@ -130,8 +134,7 @@ float RVX_SamplePointLocalShadow(
     return RVX_SampleLocalShadowPage(
         light.shadowMapIndex,
         RVX_SelectPointShadowFace(lightToReceiver),
-        worldPos,
-        worldNormal);
+        biasedWorldPos);
 }
 
 float RVX_SampleSpotLocalShadow(
@@ -140,7 +143,7 @@ float RVX_SampleSpotLocalShadow(
     float3 worldNormal)
 {
     return RVX_SampleLocalShadowPage(
-        light.shadowMapIndex, 0u, worldPos, worldNormal);
+        light.shadowMapIndex, 0u, RVX_BiasLocalShadowReceiver(worldPos, worldNormal));
 }
 
 #endif // RVX_LOCAL_SHADOW_HLSLI

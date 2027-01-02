@@ -15,8 +15,6 @@ namespace RVX
 {
 namespace
 {
-    constexpr size_t RVX_ECS_RENDER_PROOF_MAX_MEMBER_HISTORY = 4096;
-    constexpr size_t RVX_ECS_RENDER_PROOF_MAX_REMOVAL_HISTORY = 4096;
     constexpr size_t RVX_ECS_RENDER_PROOF_MAX_PRESENTATION_CANDIDATES = 64;
     constexpr char DeviceLostDiagnostic[] =
         "Render reported device loss before ECS proof completion.";
@@ -121,10 +119,9 @@ namespace
         }
     }
 
-    void AddOrReplaceEvidence(
-        std::vector<EcsSceneRenderProofGateway::RemovalEvidence>& target,
-        EcsSceneRenderProofGateway::RemovalEvidence value,
-        bool& outContinuityLost)
+    void AddOrReplaceEvidence(std::vector<EcsSceneRenderProofGateway::RemovalEvidence>& target,
+                              EcsSceneRenderProofGateway::RemovalEvidence value, size_t maxHistory,
+                              bool& outContinuityLost)
     {
         const auto existing = std::find_if(
             target.begin(), target.end(), [&value](const auto& current)
@@ -134,7 +131,7 @@ namespace
             *existing = std::move(value);
             return;
         }
-        if (target.size() >= RVX_ECS_RENDER_PROOF_MAX_REMOVAL_HISTORY)
+        if (target.size() >= maxHistory)
         {
             // Retaining a conservative failure mode is safer than silently
             // forgetting a prior RenderScene identity and calling it absent.
@@ -145,9 +142,8 @@ namespace
     }
 } // namespace
 
-EcsSceneRenderProofGateway::EcsSceneRenderProofGateway(
-    EcsFrameExtractor& extractor) noexcept
-    : m_extractor(extractor)
+EcsSceneRenderProofGateway::EcsSceneRenderProofGateway(EcsFrameExtractor& extractor, size_t maxMemberHistory) noexcept
+    : m_extractor(extractor), m_maxMemberHistory(maxMemberHistory)
 {
 }
 
@@ -453,8 +449,7 @@ try
     }
     // Publication consumes the extractor's resolution exactly once. Prepare
     // both possible reliable outcomes before admitting this candidate.
-    const size_t knownCapacity = std::min(RVX_ECS_RENDER_PROOF_MAX_MEMBER_HISTORY,
-        m_knownReliableMembers.size() + candidate.members.size());
+    const size_t knownCapacity = std::min(m_maxMemberHistory, m_knownReliableMembers.size() + candidate.members.size());
     m_knownReliableMembers.reserve(knownCapacity);
     m_knownMemberIndex.reserve(knownCapacity);
     m_incompleteEntityHistory.reserve(knownCapacity);
@@ -462,8 +457,7 @@ try
     m_currentReliableMembers.reserve(candidate.members.size());
     const size_t possibleRemovals = m_unpresentedRemovals.size() + m_currentReliableMembers.size();
     m_unpresentedRemovals.reserve(possibleRemovals);
-    m_removalEvidence.reserve(std::min(RVX_ECS_RENDER_PROOF_MAX_REMOVAL_HISTORY,
-                                       m_removalEvidence.size() + possibleRemovals));
+    m_removalEvidence.reserve(std::min(m_maxMemberHistory, m_removalEvidence.size() + possibleRemovals));
     for (RetirementEntry& entry : m_retirements)
     {
         if (entry.token.IsValid())
@@ -568,7 +562,7 @@ void EcsSceneRenderProofGateway::UpdateMembershipHistory(
         {
             continue;
         }
-        if (m_knownReliableMembers.size() >= RVX_ECS_RENDER_PROOF_MAX_MEMBER_HISTORY)
+        if (m_knownReliableMembers.size() >= m_maxMemberHistory)
         {
             m_historyContinuityLost = true;
             omittedTypes = true;
@@ -603,7 +597,7 @@ void EcsSceneRenderProofGateway::UpdateMembershipHistory(
                              {.member = member,
                               .renderSceneRevision = candidate.renderSceneRevision,
                               .carryingFrameSequence = candidate.frameSequence},
-                             m_historyContinuityLost);
+                             m_maxMemberHistory, m_historyContinuityLost);
     };
 
     for (const RenderedMember& previous : m_currentReliableMembers)
@@ -671,8 +665,9 @@ void EcsSceneRenderProofGateway::RecordReliableCandidate(
         if (m_presentedCandidates.size() >
             RVX_ECS_RENDER_PROOF_MAX_PRESENTATION_CANDIDATES)
         {
+            // A receipt needs one retained frame that carries the exact version
+            // and was presented. Dropping older frames cannot fake that.
             m_presentedCandidates.erase(m_presentedCandidates.begin());
-            m_presentationHistoryContinuityLost = true;
         }
     }
     else
@@ -1016,9 +1011,7 @@ EcsSceneRenderProofGateway::BuildEnvironmentPresentationReceipt(
     ECS::EntityHandle skyboxEntity,
     uint64 skyboxWriteVersion) const
 {
-    if (m_progress.deviceLost || m_historyContinuityLost ||
-        m_presentationHistoryContinuityLost || !sceneRuntimeId.IsValid() ||
-        !skyboxEntity.IsValid() ||
+    if (m_progress.deviceLost || m_historyContinuityLost || !sceneRuntimeId.IsValid() || !skyboxEntity.IsValid() ||
         m_presentedCandidates.empty())
     {
         return std::nullopt;

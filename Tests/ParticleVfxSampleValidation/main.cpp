@@ -117,6 +117,12 @@ namespace
         EXPECT_TRUE(diagnostics.HasSmokeExecution());
         EXPECT_FALSE(diagnostics.HasFireExecution());
 
+        diagnostics.reactiveMaskWriteEnabled = false;
+        diagnostics.reactiveMaskWriteDrawCount = 0;
+        EXPECT_TRUE(diagnostics.HasSmokeExecution());
+        diagnostics.reactiveMaskRequested = false;
+        EXPECT_FALSE(diagnostics.HasSmokeExecution());
+        diagnostics.reactiveMaskRequested = true;
         diagnostics.softDepthLinearizationReady = false;
         EXPECT_FALSE(diagnostics.HasSmokeExecution());
         diagnostics.softDepthLinearizationReady = true;

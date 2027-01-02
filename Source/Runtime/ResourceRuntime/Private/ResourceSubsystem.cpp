@@ -2860,6 +2860,10 @@ namespace
         const auto failBuild = [&](const char* reason)
         {
             ++m_renderStats.buildFailures;
+            // Whatever waits for this resource would otherwise wait without a hint.
+            RVX_CORE_ERROR("Resource {} (kind {}) cannot be uploaded: build code {}, request code {}",
+                           pending.assetId.value, static_cast<uint32>(pending.kind), static_cast<uint32>(build.code),
+                           static_cast<uint32>(build.requestCode));
             if (pending.operation ==
                 RenderResourceContentOperation::Replace)
             {

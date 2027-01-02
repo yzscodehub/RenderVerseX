@@ -462,19 +462,33 @@ MaterialResource* ModelLoader::CreateMaterialResource(
     resource->SetName(material->GetName());
     resource->SetMaterialData(material);
 
-    auto associate = [&](const std::optional<TextureInfo>& info, const std::string& slot)
+    // Every slot of the definition needs its texture, otherwise the material is
+    // never uploaded. Slots without an effect are not part of the definition.
+    const std::vector<MaterialTextureSlotDefinition> declared = resource->GetMaterialDefinition().textureSlots;
+    const auto associate =
+        [&](const std::optional<TextureInfo>& info, MaterialTextureSlot slot, const std::string& name)
     {
-        if (info && info->imageId >= 0 && info->imageId < static_cast<int>(textures.size()) &&
+        const bool used =
+            std::any_of(declared.begin(), declared.end(),
+                        [slot](const MaterialTextureSlotDefinition& entry) { return entry.slot == slot; });
+        if (used && info && info->imageId >= 0 && info->imageId < static_cast<int>(textures.size()) &&
             textures[info->imageId])
         {
-            resource->SetTexture(slot, textures[info->imageId]);
+            resource->SetTexture(name, textures[info->imageId]);
         }
     };
-    associate(material->GetBaseColorTexture(), "albedo");
-    associate(material->GetNormalTexture(), "normal");
-    associate(material->GetMetallicRoughnessTexture(), "metallic_roughness");
-    associate(material->GetOcclusionTexture(), "ao");
-    associate(material->GetEmissiveTexture(), "emissive");
+    associate(material->GetBaseColorTexture(), MaterialTextureSlot::BaseColor, "albedo");
+    associate(material->GetNormalTexture(), MaterialTextureSlot::Normal, "normal");
+    associate(material->GetMetallicRoughnessTexture(), MaterialTextureSlot::MetallicRoughness, "metallic_roughness");
+    associate(material->GetOcclusionTexture(), MaterialTextureSlot::Occlusion, "ao");
+    associate(material->GetEmissiveTexture(), MaterialTextureSlot::Emissive, "emissive");
+    associate(material->GetSpecularTexture(), MaterialTextureSlot::Specular, "specular");
+    associate(material->GetSpecularColorTexture(), MaterialTextureSlot::SpecularColor, "specular_color");
+    associate(material->GetClearcoatTexture(), MaterialTextureSlot::Clearcoat, "clearcoat");
+    associate(material->GetClearcoatRoughnessTexture(), MaterialTextureSlot::ClearcoatRoughness, "clearcoat_roughness");
+    associate(material->GetClearcoatNormalTexture(), MaterialTextureSlot::ClearcoatNormal, "clearcoat_normal");
+    associate(material->GetTransmissionTexture(), MaterialTextureSlot::Transmission, "transmission");
+    associate(material->GetThicknessTexture(), MaterialTextureSlot::Thickness, "thickness");
     return resource;
 }
 

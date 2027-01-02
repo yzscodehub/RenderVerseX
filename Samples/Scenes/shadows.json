@@ -1,0 +1,34 @@
+{
+  "title": "Shadow corridor",
+  "shows": "Sun from the left through the columns, a spot light on the statue in the middle, a hanging lamp at the end. Shadows touch their objects, have no stripes, and stay whole around the lamp.",
+  "camera": {"position": [-0.5, 1.7, 5.6], "target": [0.35, 1.2, -3], "fov": 55, "far": 120},
+  "environment": {"hdr": "../RenderVerseSamples/Assets/environments/kloofendal-48d-partly-cloudy-pure-sky/kloofendal_48d_partly_cloudy_puresky_2k.hdr", "maxBrightness": 20},
+  "settings": {"ev100": 0.6, "shadowDistance": 40},
+  "lights": [
+    {"type": "sun", "direction": [0.8, -0.4, -0.3], "lux": 9, "color": "#ffdcae"},
+    {"type": "spot", "position": [2.1, 3.1, 1.6], "target": [0.7, 0.9, -1.2], "lumens": 420, "range": 9, "innerAngle": 15, "outerAngle": 24, "color": "#cfe0ff"},
+    {"type": "point", "position": [0, 1.9, -5.4], "lumens": 260, "range": 9, "color": "#ffb066"}
+  ],
+  "materials": {
+    "stone": {"color": "#b4aa9a", "roughness": 0.85},
+    "floor": {"color": "#8d8578", "roughness": 0.6},
+    "bronze": {"color": [0.72, 0.45, 0.2], "metallic": 1, "roughness": 0.35},
+    "marble": {"color": "#e6e2da", "roughness": 0.3},
+    "dark": {"color": "#3a3d42", "roughness": 0.5},
+    "lamp": {"color": [0, 0, 0], "emissive": "#ffb066", "emissiveStrength": 12}
+  },
+  "objects": [
+    {"shape": "box", "material": "floor", "position": [0, -0.1, -1], "scale": [30, 0.2, 24]},
+    {"shape": "box", "material": "stone", "position": [2.6, 1.7, -1], "scale": [0.3, 3.4, 14]},
+    {"shape": "box", "material": "stone", "position": [0, 1.7, -7.9], "scale": [5.5, 3.4, 0.3]},
+    {"shape": "box", "material": "stone", "position": [0.05, 3.5, -1], "scale": [5.4, 0.25, 14]},
+    {"shape": "cylinder", "material": "stone", "position": [-2.35, 1.7, -1], "scale": [0.5, 3.4, 0.5], "repeat": {"count": [1, 1, 7], "step": [1, 1, 2.1]}},
+    {"shape": "box", "material": "stone", "position": [-2.35, 0.08, -1], "scale": [0.8, 0.16, 0.8], "repeat": {"count": [1, 1, 7], "step": [1, 1, 2.1]}},
+    {"shape": "box", "material": "marble", "position": [0.7, 0.35, -1.2], "scale": [0.8, 0.7, 0.8]},
+    {"shape": "sphere", "material": "bronze", "position": [0.7, 1.15, -1.2], "scale": 0.9},
+    {"shape": "sphere", "material": "lamp", "position": [0, 1.9, -5.4], "scale": 0.08},
+    {"shape": "box", "material": "dark", "position": [-1.3, 0.55, -6.2], "rotation": [0, 25, 0], "scale": [0.5, 1.1, 0.5]},
+    {"shape": "cylinder", "material": "marble", "position": [-0.35, 0.45, -6.6], "scale": [0.4, 0.9, 0.4]},
+    {"shape": "box", "material": "dark", "position": [-0.8, 0.25, -4.3], "rotation": [0, 40, 0], "scale": [0.5, 0.5, 0.5]}
+  ]
+}

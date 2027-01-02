@@ -105,13 +105,15 @@ namespace RVX::Resource
 
         /// Exposure multiplier
         float exposure = 1.0f;
+
+        /// Limits the brightness of a single texel, so that a sun in the image does not
+        /// light the scene a second time. Zero keeps the image as it is.
+        float maxRadiance = 0.0f;
     };
 
     /** @brief Resolve one named IBL profile into explicit deterministic bake options. */
-    [[nodiscard]] HDRLoadOptions ResolveHDRIBLQualityProfile(
-        HDRIBLQualityProfile profile,
-        float exposure = 1.0f,
-        bool applyGamma = false);
+    [[nodiscard]] HDRLoadOptions ResolveHDRIBLQualityProfile(HDRIBLQualityProfile profile, float exposure = 1.0f,
+                                                             bool applyGamma = false, float maxRadiance = 0.0f);
 
     /**
      * @brief Cubemap face data
@@ -228,7 +230,6 @@ namespace RVX::Resource
          */
         CubemapFaces GenerateIrradianceMap(const CubemapFaces& envMap,
                                             uint32_t outputSize,
-                                            uint32_t numSamples = 1024,
                                             const CancellationPredicate& cancellationRequested = {});
 
         /**

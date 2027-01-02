@@ -12,11 +12,14 @@ Deferred、Forward+、硬件光追、实时全局光照和虚拟几何，并且�
 运行 `Scripts` 下的验证脚本还需要 PowerShell 7。
 
 ```powershell
-cmake --list-presets
-cmake --preset win_x64_debug
-cmake --build --preset win_x64_debug --target RVXValidationAll
-ctest --preset win_x64_debug_unit --output-on-failure
+python Tools/rvx.py build      # 配置并构建 Release
+python Tools/rvx.py test       # 运行四组测试
+python Tools/rvx.py capture    # 渲染全部固定帧
+python Tools/rvx.py check      # 以上全部，并和基线对比
+python Tools/rvx.py baseline   # 把最近一次的结果设为基线
 ```
+
+结果写在 `build/rvx`。显卡测试会短暂打开几个很小的窗口，不会抢走焦点。
 
 ## 接下来看什么
 

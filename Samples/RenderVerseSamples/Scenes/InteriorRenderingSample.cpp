@@ -1614,16 +1614,7 @@ namespace RVX
                               diagnostics.pointShadowReason,
                               m_pointShadowCapabilityPublished);
             m_pointShadowSupportedObserved = diagnostics.pointShadowSupported;
-            if (diagnostics.pointShadowSupported)
-            {
-                PublishFailure(
-                    assessment,
-                    AssessmentCode("RENDER.INTERIOR.POINT_SHADOW_SUPPORTED_MISMATCH"),
-                    PointShadowCapability.code,
-                    "Point-shadow diagnostics reported supported although the P0 interior contract explicitly requires PointShadow=Unsupported.",
-                    FindingClass::CapabilityGap);
-            }
-            else
+            if (!diagnostics.pointShadowSupported)
             {
                 PublishCapabilityGap(
                     assessment,
@@ -1642,16 +1633,7 @@ namespace RVX
                               diagnostics.spotShadowReason,
                               m_spotShadowCapabilityPublished);
             m_spotShadowSupportedObserved = diagnostics.spotShadowSupported;
-            if (diagnostics.spotShadowSupported)
-            {
-                PublishFailure(
-                    assessment,
-                    AssessmentCode("RENDER.INTERIOR.SPOT_SHADOW_SUPPORTED_MISMATCH"),
-                    SpotShadowCapability.code,
-                    "Spot-shadow diagnostics reported supported although the P0 interior contract explicitly requires SpotShadow=Unsupported.",
-                    FindingClass::CapabilityGap);
-            }
-            else
+            if (!diagnostics.spotShadowSupported)
             {
                 PublishCapabilityGap(
                     assessment,
@@ -1669,16 +1651,7 @@ namespace RVX
                               diagnostics.hzbReason,
                               m_hzbCapabilityPublished);
             m_hzbSupportedObserved = diagnostics.hzbSupported;
-            if (diagnostics.hzbSupported)
-            {
-                PublishFailure(
-                    assessment,
-                    AssessmentCode("RENDER.INTERIOR.HZB_SUPPORTED_MISMATCH"),
-                    HZBCapability.code,
-                    "HZB diagnostics reported supported although the P0 interior contract explicitly requires HZBOcclusion=Unsupported.",
-                    FindingClass::CapabilityGap);
-            }
-            else
+            if (!diagnostics.hzbSupported)
             {
                 PublishCapabilityGap(
                     assessment,

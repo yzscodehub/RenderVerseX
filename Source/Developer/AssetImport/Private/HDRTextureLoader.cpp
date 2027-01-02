@@ -26,16 +26,15 @@
 
 namespace RVX::Resource
 {
-    HDRLoadOptions ResolveHDRIBLQualityProfile(
-        HDRIBLQualityProfile profile,
-        float exposure,
-        bool applyGamma)
+    HDRLoadOptions ResolveHDRIBLQualityProfile(HDRIBLQualityProfile profile, float exposure, bool applyGamma,
+                                               float maxRadiance)
     {
         HDRLoadOptions options;
         options.generateCubemap = true;
         options.generateIBL = true;
         options.applyGamma = applyGamma;
         options.exposure = exposure;
+        options.maxRadiance = maxRadiance;
 
         switch (profile)
         {
@@ -113,100 +112,24 @@ namespace RVX::Resource
             ibl = {};
         }
 
-        Vec3 SampleCubemapNearest(const CubemapFaces& envMap, const Vec3& direction)
+        /** Scales the whole pixel down, which keeps its color. */
+        void LimitRadiance(std::vector<float>& pixels, float maxRadiance)
         {
-            if (envMap.faceSize == 0)
+            if (maxRadiance <= 0.0f)
             {
-                return Vec3(0.0f);
+                return;
             }
-
-            const Vec3 sampleVec = glm::normalize(direction);
-            const float maxAxis = std::max({std::abs(sampleVec.x),
-                                            std::abs(sampleVec.y),
-                                            std::abs(sampleVec.z)});
-
-            if (maxAxis <= 0.0f || !std::isfinite(maxAxis))
+            for (size_t pixel = 0; pixel + 3 < pixels.size(); pixel += 4)
             {
-                return Vec3(0.0f);
+                const float brightest = std::max({pixels[pixel], pixels[pixel + 1], pixels[pixel + 2]});
+                if (brightest > maxRadiance)
+                {
+                    for (size_t channel = 0; channel < 3; ++channel)
+                    {
+                        pixels[pixel + channel] *= maxRadiance / brightest;
+                    }
+                }
             }
-
-            int sampleFace = 0;
-            float sc = 0.0f;
-            float tc = 0.0f;
-            float ma = 1.0f;
-
-            if (sampleVec.x > 0.0f && std::abs(sampleVec.x) >= maxAxis)
-            {
-                sampleFace = CubemapFaces::PositiveX;
-                sc = -sampleVec.z;
-                tc = -sampleVec.y;
-                ma = sampleVec.x;
-            }
-            else if (sampleVec.x < 0.0f && std::abs(sampleVec.x) >= maxAxis)
-            {
-                sampleFace = CubemapFaces::NegativeX;
-                sc = sampleVec.z;
-                tc = -sampleVec.y;
-                ma = -sampleVec.x;
-            }
-            else if (sampleVec.y > 0.0f && std::abs(sampleVec.y) >= maxAxis)
-            {
-                sampleFace = CubemapFaces::PositiveY;
-                sc = sampleVec.x;
-                tc = sampleVec.z;
-                ma = sampleVec.y;
-            }
-            else if (sampleVec.y < 0.0f && std::abs(sampleVec.y) >= maxAxis)
-            {
-                sampleFace = CubemapFaces::NegativeY;
-                sc = sampleVec.x;
-                tc = -sampleVec.z;
-                ma = -sampleVec.y;
-            }
-            else if (sampleVec.z > 0.0f && std::abs(sampleVec.z) >= maxAxis)
-            {
-                sampleFace = CubemapFaces::PositiveZ;
-                sc = sampleVec.x;
-                tc = -sampleVec.y;
-                ma = sampleVec.z;
-            }
-            else
-            {
-                sampleFace = CubemapFaces::NegativeZ;
-                sc = -sampleVec.x;
-                tc = -sampleVec.y;
-                ma = -sampleVec.z;
-            }
-
-            const std::vector<float>& faceData = envMap.faces[static_cast<size_t>(sampleFace)];
-            if (faceData.empty())
-            {
-                return Vec3(0.0f);
-            }
-
-            const float sampleU = 0.5f * (sc / ma + 1.0f);
-            const float sampleV = 0.5f * (tc / ma + 1.0f);
-            const int px = std::clamp(static_cast<int>(sampleU * envMap.faceSize),
-                                      0,
-                                      static_cast<int>(envMap.faceSize) - 1);
-            const int py = std::clamp(static_cast<int>(sampleV * envMap.faceSize),
-                                      0,
-                                      static_cast<int>(envMap.faceSize) - 1);
-
-            const size_t idx = (static_cast<size_t>(py) * envMap.faceSize + static_cast<size_t>(px)) * 4u;
-            if (idx + 2 >= faceData.size())
-            {
-                return Vec3(0.0f);
-            }
-
-            return Vec3(faceData[idx], faceData[idx + 1], faceData[idx + 2]);
-        }
-
-        Vec3 SanitizeFiniteColor(const Vec3& color)
-        {
-            return Vec3(std::isfinite(color.r) ? color.r : 0.0f,
-                        std::isfinite(color.g) ? color.g : 0.0f,
-                        std::isfinite(color.b) ? color.b : 0.0f);
         }
 
         float SanitizeFiniteNonNegative(float value)
@@ -297,6 +220,7 @@ namespace RVX::Resource
             stream << "hdr_equirect_v1|path=" << absolutePath;
             AppendBoolOption(stream, "applyGamma", options.applyGamma);
             AppendFloatOption(stream, "exposure", options.exposure);
+            AppendFloatOption(stream, "maxRadiance", options.maxRadiance);
             return stream.str();
         }
 
@@ -308,6 +232,7 @@ namespace RVX::Resource
                    << "|resolution=" << options.cubemapResolution;
             AppendBoolOption(stream, "applyGamma", options.applyGamma);
             AppendFloatOption(stream, "exposure", options.exposure);
+            AppendFloatOption(stream, "maxRadiance", options.maxRadiance);
             return stream.str();
         }
 
@@ -315,10 +240,10 @@ namespace RVX::Resource
                                                 const HDRLoadOptions& options)
         {
             std::ostringstream stream;
-            stream << "ibl_environment_v1|path=" << absolutePath
-                   << "|resolution=" << options.cubemapResolution;
+            stream << "ibl_environment_v2|path=" << absolutePath << "|resolution=" << options.cubemapResolution;
             AppendBoolOption(stream, "applyGamma", options.applyGamma);
             AppendFloatOption(stream, "exposure", options.exposure);
+            AppendFloatOption(stream, "maxRadiance", options.maxRadiance);
             return stream.str();
         }
 
@@ -326,12 +251,11 @@ namespace RVX::Resource
                                                const HDRLoadOptions& options)
         {
             std::ostringstream stream;
-            stream << "ibl_irradiance_v1|path=" << absolutePath
-                   << "|envResolution=" << options.cubemapResolution
-                   << "|irradianceResolution=" << options.irradianceResolution
-                   << "|samples=" << std::max(1u, options.convolutionSamples);
+            stream << "ibl_irradiance_v2|path=" << absolutePath << "|envResolution=" << options.cubemapResolution
+                   << "|irradianceResolution=" << options.irradianceResolution;
             AppendBoolOption(stream, "applyGamma", options.applyGamma);
             AppendFloatOption(stream, "exposure", options.exposure);
+            AppendFloatOption(stream, "maxRadiance", options.maxRadiance);
             return stream.str();
         }
 
@@ -339,13 +263,13 @@ namespace RVX::Resource
                                                 const HDRLoadOptions& options)
         {
             std::ostringstream stream;
-            stream << "ibl_prefiltered_v1|path=" << absolutePath
-                   << "|envResolution=" << options.cubemapResolution
+            stream << "ibl_prefiltered_v2|path=" << absolutePath << "|envResolution=" << options.cubemapResolution
                    << "|prefilteredResolution=" << options.prefilteredResolution
                    << "|mips=" << options.prefilteredMipLevels
                    << "|samples=" << std::max(1u, options.convolutionSamples);
             AppendBoolOption(stream, "applyGamma", options.applyGamma);
             AppendFloatOption(stream, "exposure", options.exposure);
+            AppendFloatOption(stream, "maxRadiance", options.maxRadiance);
             return stream.str();
         }
 
@@ -606,6 +530,8 @@ namespace RVX::Resource
             }
         }
 
+        LimitRadiance(pixels, options.maxRadiance);
+
         // Convert to cubemap if requested
         if (options.generateCubemap)
         {
@@ -751,6 +677,8 @@ namespace RVX::Resource
             }
         }
 
+        LimitRadiance(pixels, options.maxRadiance);
+
         // Generate environment cubemap
         CubemapFaces envCubemap = EquirectangularToCubemap(
             pixels.data(), width, height, options.cubemapResolution, cancellationRequested);
@@ -771,8 +699,8 @@ namespace RVX::Resource
         }
 
         // Generate irradiance map
-        CubemapFaces irradianceCubemap = GenerateIrradianceMap(
-            envCubemap, options.irradianceResolution, options.convolutionSamples, cancellationRequested);
+        CubemapFaces irradianceCubemap =
+            GenerateIrradianceMap(envCubemap, options.irradianceResolution, cancellationRequested);
         const bool cancelledAfterIrradiance = IsCancellationRequested(cancellationRequested);
         if (cancelledAfterIrradiance || irradianceCubemap.faceSize == 0)
         {
@@ -863,273 +791,6 @@ namespace RVX::Resource
             path,
             ResolveHDRIBLQualityProfile(profile, exposure, applyGamma),
             cancellationRequested);
-    }
-
-    // =========================================================================
-    // Equirectangular to Cubemap Conversion
-    // =========================================================================
-
-    CubemapFaces HDRTextureLoader::EquirectangularToCubemap(const float* equirectData,
-                                                              uint32_t width, uint32_t height,
-                                                              uint32_t cubemapSize,
-                                                              const CancellationPredicate& cancellationRequested)
-    {
-        CubemapFaces result;
-        result.faceSize = cubemapSize;
-
-        for (int face = 0; face < CubemapFaces::FACE_COUNT; ++face)
-        {
-            if (IsCancellationRequested(cancellationRequested))
-            {
-                return {};
-            }
-            result.faces[face].resize(cubemapSize * cubemapSize * 4);
-
-            for (uint32_t y = 0; y < cubemapSize; ++y)
-            {
-                if (IsCancellationRequested(cancellationRequested))
-                {
-                    return {};
-                }
-                for (uint32_t x = 0; x < cubemapSize; ++x)
-                {
-                    // Convert pixel coordinates to direction
-                    float u = (static_cast<float>(x) + 0.5f) / cubemapSize * 2.0f - 1.0f;
-                    float v = (static_cast<float>(y) + 0.5f) / cubemapSize * 2.0f - 1.0f;
-
-                    Vec3 dir = GetCubemapDirection(static_cast<CubemapFaces::Face>(face), u, v);
-                    dir = glm::normalize(dir);
-
-                    // Convert direction to equirectangular coordinates
-                    Vec2 uv = DirectionToEquirectangular(dir);
-
-                    // Sample equirectangular map (bilinear interpolation)
-                    float fx = uv.x * (width - 1);
-                    float fy = uv.y * (height - 1);
-                    
-                    int x0 = static_cast<int>(fx);
-                    int y0 = static_cast<int>(fy);
-                    int x1 = std::min(x0 + 1, static_cast<int>(width) - 1);
-                    int y1 = std::min(y0 + 1, static_cast<int>(height) - 1);
-                    
-                    float tx = fx - x0;
-                    float ty = fy - y0;
-
-                    size_t dstIdx = (y * cubemapSize + x) * 4;
-
-                    for (int c = 0; c < 4; ++c)
-                    {
-                        float c00 = equirectData[(y0 * width + x0) * 4 + c];
-                        float c10 = equirectData[(y0 * width + x1) * 4 + c];
-                        float c01 = equirectData[(y1 * width + x0) * 4 + c];
-                        float c11 = equirectData[(y1 * width + x1) * 4 + c];
-
-                        float c0 = c00 * (1.0f - tx) + c10 * tx;
-                        float c1 = c01 * (1.0f - tx) + c11 * tx;
-
-                        result.faces[face][dstIdx + c] = c0 * (1.0f - ty) + c1 * ty;
-                    }
-                }
-            }
-        }
-
-        return result;
-    }
-
-    Vec3 HDRTextureLoader::GetCubemapDirection(CubemapFaces::Face face, float u, float v) const
-    {
-        switch (face)
-        {
-            case CubemapFaces::PositiveX: return Vec3( 1.0f, -v, -u);
-            case CubemapFaces::NegativeX: return Vec3(-1.0f, -v,  u);
-            case CubemapFaces::PositiveY: return Vec3( u,  1.0f,  v);
-            case CubemapFaces::NegativeY: return Vec3( u, -1.0f, -v);
-            case CubemapFaces::PositiveZ: return Vec3( u, -v,  1.0f);
-            case CubemapFaces::NegativeZ: return Vec3(-u, -v, -1.0f);
-            default: return Vec3(0.0f);
-        }
-    }
-
-    Vec2 HDRTextureLoader::DirectionToEquirectangular(const Vec3& dir) const
-    {
-        float phi = std::atan2(dir.z, dir.x);
-        float theta = std::asin(std::clamp(dir.y, -1.0f, 1.0f));
-
-        float u = (phi + PI) / TWO_PI;
-        float v = (theta + HALF_PI) / PI;
-
-        return Vec2(u, 1.0f - v);  // Flip V for texture coordinates
-    }
-
-    // =========================================================================
-    // IBL Generation
-    // =========================================================================
-
-    CubemapFaces HDRTextureLoader::GenerateIrradianceMap(const CubemapFaces& envMap,
-                                                           uint32_t outputSize,
-                                                           uint32_t numSamples,
-                                                           const CancellationPredicate& cancellationRequested)
-    {
-        CubemapFaces result;
-        result.faceSize = outputSize;
-
-        for (int face = 0; face < CubemapFaces::FACE_COUNT; ++face)
-        {
-            if (IsCancellationRequested(cancellationRequested))
-            {
-                return {};
-            }
-            result.faces[face].resize(outputSize * outputSize * 4);
-
-            for (uint32_t y = 0; y < outputSize; ++y)
-            {
-                if (IsCancellationRequested(cancellationRequested))
-                {
-                    return {};
-                }
-                for (uint32_t x = 0; x < outputSize; ++x)
-                {
-                    float u = (static_cast<float>(x) + 0.5f) / outputSize * 2.0f - 1.0f;
-                    float v = (static_cast<float>(y) + 0.5f) / outputSize * 2.0f - 1.0f;
-
-                    Vec3 N = glm::normalize(GetCubemapDirection(
-                        static_cast<CubemapFaces::Face>(face), u, v));
-
-                    // Hemisphere convolution
-                    Vec3 irradiance(0.0f);
-
-                    // Create tangent space
-                    Vec3 up = std::abs(N.y) < 0.999f ? Vec3(0.0f, 1.0f, 0.0f) : Vec3(0.0f, 0.0f, 1.0f);
-                    Vec3 right = glm::normalize(glm::cross(up, N));
-                    up = glm::cross(N, right);
-
-                    const uint32_t sampleCount = std::max(1u, numSamples);
-                    for (uint32_t i = 0; i < sampleCount; ++i)
-                    {
-                        if ((i % 16u) == 0u && IsCancellationRequested(cancellationRequested))
-                        {
-                            return {};
-                        }
-                        const Vec2 xi = Hammersley(i, sampleCount);
-                        const float radius = std::sqrt(xi.y);
-                        const float phi = TWO_PI * xi.x;
-                        const Vec3 tangentSample(radius * std::cos(phi),
-                                                 radius * std::sin(phi),
-                                                 std::sqrt(std::max(0.0f, 1.0f - xi.y)));
-                        const Vec3 sampleVec = glm::normalize(tangentSample.x * right +
-                                                              tangentSample.y * up +
-                                                              tangentSample.z * N);
-                        irradiance += SampleCubemapNearest(envMap, sampleVec);
-                    }
-
-                    irradiance = SanitizeFiniteColor(PI * irradiance / static_cast<float>(sampleCount));
-
-                    size_t dstIdx = (y * outputSize + x) * 4;
-                    result.faces[face][dstIdx] = irradiance.r;
-                    result.faces[face][dstIdx + 1] = irradiance.g;
-                    result.faces[face][dstIdx + 2] = irradiance.b;
-                    result.faces[face][dstIdx + 3] = 1.0f;
-                }
-            }
-        }
-
-        return result;
-    }
-
-    std::vector<CubemapFaces> HDRTextureLoader::GeneratePrefilteredMap(const CubemapFaces& envMap,
-                                                                         uint32_t outputSize,
-                                                                         uint32_t numMipLevels,
-                                                                         uint32_t numSamples,
-                                                                         const CancellationPredicate& cancellationRequested)
-    {
-        std::vector<CubemapFaces> mipChain;
-        mipChain.reserve(numMipLevels);
-        const uint32_t sampleCount = std::max(1u, numSamples);
-
-        for (uint32_t mip = 0; mip < numMipLevels; ++mip)
-        {
-            if (IsCancellationRequested(cancellationRequested))
-            {
-                return {};
-            }
-            const float roughness = numMipLevels > 1 ?
-                static_cast<float>(mip) / static_cast<float>(numMipLevels - 1) :
-                0.0f;
-            const uint32_t mipSize = std::max(1u, outputSize >> mip);
-
-            CubemapFaces mipFaces;
-            mipFaces.faceSize = mipSize;
-
-            for (int face = 0; face < CubemapFaces::FACE_COUNT; ++face)
-            {
-                if (IsCancellationRequested(cancellationRequested))
-                {
-                    return {};
-                }
-                mipFaces.faces[face].resize(mipSize * mipSize * 4);
-
-                for (uint32_t y = 0; y < mipSize; ++y)
-                {
-                    if (IsCancellationRequested(cancellationRequested))
-                    {
-                        return {};
-                    }
-                    for (uint32_t x = 0; x < mipSize; ++x)
-                    {
-                        float u = (static_cast<float>(x) + 0.5f) / mipSize * 2.0f - 1.0f;
-                        float v = (static_cast<float>(y) + 0.5f) / mipSize * 2.0f - 1.0f;
-
-                        Vec3 N = glm::normalize(GetCubemapDirection(
-                            static_cast<CubemapFaces::Face>(face), u, v));
-                        Vec3 R = N;
-                        Vec3 V = R;
-
-                        Vec3 prefilteredColor(0.0f);
-                        float totalWeight = 0.0f;
-
-                        for (uint32_t i = 0; i < sampleCount; ++i)
-                        {
-                            if ((i % 16u) == 0u && IsCancellationRequested(cancellationRequested))
-                            {
-                                return {};
-                            }
-                            Vec2 xi = Hammersley(i, sampleCount);
-                            Vec3 H = ImportanceSampleGGX(xi, N, roughness);
-                            Vec3 L = glm::normalize(2.0f * glm::dot(V, H) * H - V);
-
-                            float NdotL = std::max(glm::dot(N, L), 0.0f);
-                            if (NdotL > 0.0f)
-                            {
-                                const Vec3 envColor = SampleCubemapNearest(envMap, L);
-                                prefilteredColor += envColor * NdotL;
-                                totalWeight += NdotL;
-                            }
-                        }
-
-                        if (totalWeight > 0.0f && std::isfinite(totalWeight))
-                        {
-                            prefilteredColor /= totalWeight;
-                        }
-                        else
-                        {
-                            prefilteredColor = SampleCubemapNearest(envMap, N);
-                        }
-
-                        prefilteredColor = SanitizeFiniteColor(prefilteredColor);
-
-                        size_t dstIdx = (y * mipSize + x) * 4;
-                        mipFaces.faces[face][dstIdx] = prefilteredColor.r;
-                        mipFaces.faces[face][dstIdx + 1] = prefilteredColor.g;
-                        mipFaces.faces[face][dstIdx + 2] = prefilteredColor.b;
-                        mipFaces.faces[face][dstIdx + 3] = 1.0f;
-                    }
-                }
-            }
-
-            mipChain.push_back(std::move(mipFaces));
-        }
-
-        return mipChain;
     }
 
     TextureResource* HDRTextureLoader::GenerateBRDFLUT(
@@ -1231,45 +892,6 @@ namespace RVX::Resource
 
         texture->SetData(std::move(byteData), metadata);
         return texture;
-    }
-
-    // =========================================================================
-    // IBL Helpers
-    // =========================================================================
-
-    Vec3 HDRTextureLoader::ImportanceSampleGGX(Vec2 xi, Vec3 N, float roughness) const
-    {
-        float a = roughness * roughness;
-
-        float phi = TWO_PI * xi.x;
-        float cosTheta = std::sqrt((1.0f - xi.y) / (1.0f + (a * a - 1.0f) * xi.y));
-        float sinTheta = std::sqrt(1.0f - cosTheta * cosTheta);
-
-        Vec3 H;
-        H.x = std::cos(phi) * sinTheta;
-        H.y = std::sin(phi) * sinTheta;
-        H.z = cosTheta;
-
-        Vec3 up = std::abs(N.z) < 0.999f ? Vec3(0.0f, 0.0f, 1.0f) : Vec3(1.0f, 0.0f, 0.0f);
-        Vec3 tangent = glm::normalize(glm::cross(up, N));
-        Vec3 bitangent = glm::cross(N, tangent);
-
-        return glm::normalize(tangent * H.x + bitangent * H.y + N * H.z);
-    }
-
-    float HDRTextureLoader::RadicalInverse_VdC(uint32_t bits) const
-    {
-        bits = (bits << 16u) | (bits >> 16u);
-        bits = ((bits & 0x55555555u) << 1u) | ((bits & 0xAAAAAAAAu) >> 1u);
-        bits = ((bits & 0x33333333u) << 2u) | ((bits & 0xCCCCCCCCu) >> 2u);
-        bits = ((bits & 0x0F0F0F0Fu) << 4u) | ((bits & 0xF0F0F0F0u) >> 4u);
-        bits = ((bits & 0x00FF00FFu) << 8u) | ((bits & 0xFF00FF00u) >> 8u);
-        return static_cast<float>(bits) * 2.3283064365386963e-10f;
-    }
-
-    Vec2 HDRTextureLoader::Hammersley(uint32_t i, uint32_t N) const
-    {
-        return Vec2(static_cast<float>(i) / static_cast<float>(N), RadicalInverse_VdC(i));
     }
 
     // =========================================================================

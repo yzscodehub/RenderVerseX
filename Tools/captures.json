@@ -1,0 +1,31 @@
+{
+  "description": "Fixed frames compared by rvx.py. 'scene' names a file in Samples/Scenes, 'sample' an older C++ sample. Tolerance is the largest accepted per-channel difference and mean difference, measured over seven runs. Scenes without one must match exactly.",
+  "captures": [
+    {"id": "scene-materials", "scene": "materials"},
+    {"id": "scene-materials-forward", "scene": "materials", "pipeline": "forward-plus"},
+    {"id": "scene-cornell", "scene": "cornell"},
+    {"id": "scene-shadows", "scene": "shadows"},
+    {"id": "scene-shadows-forward", "scene": "shadows", "pipeline": "forward-plus"},
+    {"id": "scene-shadows-gpu-driven", "scene": "shadows", "renderPath": "gpu-driven"},
+    {"id": "scene-shadows-vulkan", "scene": "shadows", "backend": "vulkan"},
+    {"id": "scene-glass", "scene": "glass"},
+    {"id": "scene-glass-forward", "scene": "glass", "pipeline": "forward-plus"},
+    {"id": "scene-sponza", "scene": "sponza"},
+    {"id": "scene-sponza-forward", "scene": "sponza", "pipeline": "forward-plus"},
+    {"id": "scene-sponza-vulkan", "scene": "sponza", "backend": "vulkan"},
+    {"id": "scene-bistro", "scene": "bistro", "needs": ["assets/models/bistro/bistro-exterior.glb"]},
+    {"id": "scene-bistro-gpu-driven", "scene": "bistro", "renderPath": "gpu-driven", "needs": ["assets/models/bistro/bistro-exterior.glb"]},
+    {"id": "scene-field", "scene": "field"},
+    {"id": "scene-field-gpu-driven", "scene": "field", "renderPath": "gpu-driven"},
+    {"id": "scene-field-vulkan", "scene": "field", "backend": "vulkan"},
+    {"id": "water", "sample": "water-surface", "pipeline": "forward-plus"},
+    {"id": "fire", "sample": "particle-fire", "pipeline": "forward-plus", "tolerance": {"max": 255, "mean": 0.1}},
+    {"id": "stylized", "sample": "stylized-materials", "pipeline": "forward-plus"},
+    {"id": "temporal-aa", "sample": "temporal-aa", "pipeline": "forward-plus", "tolerance": {"max": 255, "mean": 0.3}},
+    {"id": "render-pipeline", "sample": "render-pipeline", "pipeline": "forward-plus"},
+    {"id": "room", "sample": "authored-living-room", "pipeline": "deferred", "renderPath": "direct", "cooked": "AuthoredLivingRoomCooked", "width": 2560, "height": 1440, "args": ["--view", "hero", "--showcase-profile", "realtime", "--quality", "high", "--borderless-window"], "tolerance": {"max": 64, "mean": 0.001}},
+    {"id": "room-gpu-driven", "sample": "authored-living-room", "pipeline": "deferred", "renderPath": "gpu-driven", "cooked": "AuthoredLivingRoomCooked", "width": 2560, "height": 1440, "args": ["--view", "hero", "--showcase-profile", "realtime", "--quality", "high", "--borderless-window"], "tolerance": {"max": 64, "mean": 0.001}},
+    {"id": "smoke", "sample": "particle-smoke", "pipeline": "forward-plus", "tick": 180, "tolerance": {"max": 255, "mean": 0.1}},
+    {"id": "character", "sample": "animation-character", "pipeline": "forward-plus", "tolerance": {"max": 64, "mean": 0.001}}
+  ]
+}

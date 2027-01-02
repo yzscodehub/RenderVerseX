@@ -136,14 +136,13 @@ namespace RVX
 
         [[nodiscard]] bool HasSmokeExecution() const noexcept
         {
-            return HasCommonExecution() && premultipliedBatchCount != 0 &&
-                   additiveBatchCount == 0 && softDepthRequested &&
-                   softDepthRequired && softDepthSnapshotReady &&
-                   softDepthLinearizationReady && softDepthEnabled &&
-                   !softDepthOptionalFallback && reactiveMaskRequested &&
-                   reactiveMaskWriteEnabled && reactiveMaskWriteDrawCount != 0 &&
-                   !distortionRequested && !distortionPassScheduled &&
-                   !distortionPassExecuted && !distortionCompositeExecuted;
+            return HasCommonExecution() && premultipliedBatchCount != 0 && additiveBatchCount == 0 &&
+                softDepthRequested && softDepthRequired && softDepthSnapshotReady && softDepthLinearizationReady &&
+                softDepthEnabled &&
+                // Premultiplied smoke uses weighted blending. Its composite
+                // writes the reactive mask, not the particle draws.
+                !softDepthOptionalFallback && reactiveMaskRequested && !distortionRequested &&
+                !distortionPassScheduled && !distortionPassExecuted && !distortionCompositeExecuted;
         }
 
         /** @brief Exact two-emitter fire+smoke composition used by GFX24. */

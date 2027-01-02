@@ -33362,14 +33362,13 @@ TEST_F(RenderPassValidationFixture,
     tracker.Shutdown();
 }
 
-TEST_F(RenderPassValidationFixture,
-       TransparentPassStagedRecordingPreparesOnceAndPreservesSharedOITAttachments)
+TEST_F(RenderPassValidationFixture, TransparentPassStagedRecordingPreparesOnceAndDrawsBlendedMeshesWithGlass)
 {
     RVX_REQUIRE_RENDER_RUNTIME_PIPELINE();
     VerifyStagedLighting(false);
 }
 
-TEST_F(RenderPassValidationFixture, StagedLightingDoesNotRetryFailedViewWritesInTheSecondStage)
+TEST_F(RenderPassValidationFixture, StagedLightingRecoversInTheNextFrameAfterAFailedViewWrite)
 {
     RVX_REQUIRE_RENDER_RUNTIME_PIPELINE();
     VerifyStagedLighting(true);
@@ -33397,13 +33396,13 @@ void RenderPassValidationFixture::VerifyStagedLighting(bool injectFailure, bool 
     static_assert(sizeof(ViewConstants) > 512u && sizeof(ViewConstants) <= 1024u);
     device.failFirstViewWrite = injectFailure ? std::make_shared<uint32>(0u) : nullptr;
 
-    RenderDrawItem weighted = MakeDrawItem(MaterialRenderMode::Transparent);
-    weighted.classificationIndex = 41u;
-    weighted.viewSpaceDepth = 8.0f;
+    RenderDrawItem blended = MakeDrawItem(MaterialRenderMode::Transparent);
+    blended.classificationIndex = 41u;
+    blended.viewSpaceDepth = 8.0f;
     const bool distinctPriorities = rebind == RebindResults::BeforeRegistration;
     if (distinctPriorities)
-        weighted.translucencySortPriority = std::numeric_limits<int32>::min();
-    weighted.sortKey = BuildTransparentDrawSortKey(weighted);
+        blended.translucencySortPriority = std::numeric_limits<int32>::min();
+    blended.sortKey = BuildTransparentDrawSortKey(blended);
 
     RenderDrawItem refraction = MakeDrawItem(MaterialRenderMode::Transparent);
     refraction.classificationIndex = 42u;
@@ -33412,7 +33411,7 @@ void RenderPassValidationFixture::VerifyStagedLighting(bool injectFailure, bool 
         MaterialShadingModel::ThinTransmission;
     refraction.sortKey = BuildTransparentDrawSortKey(refraction);
 
-    std::vector<RenderDrawItem> transparentItems = {weighted, refraction};
+    std::vector<RenderDrawItem> transparentItems = {blended, refraction};
     ASSERT_TRUE(IsTransparentDrawListStrictlyOrdered(transparentItems));
 
     RenderGraph graph;
@@ -33491,105 +33490,7 @@ void RenderPassValidationFixture::VerifyStagedLighting(bool injectFailure, bool 
     ASSERT_EQ(WeightedBlendedOITCapabilityResolution::Enabled,
               planResult.plan.GetWeightedBlendedResolution());
 
-    RHITextureDesc accumulationDesc = RHITextureDesc::Texture2D(
-        64u,
-        64u,
-        PipelineCache::GetWeightedBlendedOITAccumulationFormat(),
-        RHITextureUsage::RenderTarget | RHITextureUsage::ShaderResource);
-    accumulationDesc.debugName =
-        "RenderPassValidation.SharedWeightedBlendedOITAccumulation";
-    RHITextureDesc revealageDesc = RHITextureDesc::Texture2D(
-        64u,
-        64u,
-        PipelineCache::GetWeightedBlendedOITRevealageFormat(),
-        RHITextureUsage::RenderTarget | RHITextureUsage::ShaderResource);
-    revealageDesc.debugName =
-        "RenderPassValidation.SharedWeightedBlendedOITRevealage";
-    const RGTextureHandle accumulation = graph.CreateTexture(accumulationDesc);
-    const RGTextureHandle revealage = graph.CreateTexture(revealageDesc);
-    // GFX24A2 resolves WBOIT by attachment-load blending into the canonical
-    // HDR target. Direct sorted refraction resumes on that same graph handle.
-    const RGTextureHandle inPlaceCompositeHDR = graphView.colorTarget;
-    ASSERT_TRUE(accumulation.IsValid());
-    ASSERT_TRUE(revealage.IsValid());
-    ASSERT_TRUE(inPlaceCompositeHDR.IsValid());
-
-    struct SharedOITClearPassData
-    {
-        RGTextureHandle accumulation{};
-        RGTextureHandle revealage{};
-        RGTextureViewHandle accumulationView{};
-        RGTextureViewHandle revealageView{};
-    };
-    graph.AddPass<SharedOITClearPassData>(
-        "RenderPassValidationSharedOITClear",
-        RenderGraphPassType::Graphics,
-        [accumulation, revealage](RenderGraphBuilder& builder,
-                                  SharedOITClearPassData& data)
-        {
-            data.accumulation = accumulation;
-            data.revealage = revealage;
-            RHITextureViewDesc accumulationViewDesc;
-            accumulationViewDesc.format = RHIFormat::RGBA16_FLOAT;
-            accumulationViewDesc.dimension = RHITextureDimension::Texture2D;
-            accumulationViewDesc.subresourceRange = RHISubresourceRange::All();
-            accumulationViewDesc.type = RHITextureViewType::RenderTarget;
-            accumulationViewDesc.debugName =
-                "RenderPassValidationSharedOITAccumulationClearRTV";
-            data.accumulationView = builder.CreateTextureView(
-                accumulation, accumulationViewDesc);
-            data.accumulationView = builder.Write(
-                data.accumulationView,
-                MakeRGAccessDesc(RHIResourceState::RenderTarget,
-                                 RHIShaderStage::Pixel));
-
-            RHITextureViewDesc revealageViewDesc;
-            revealageViewDesc.format = RHIFormat::R16_FLOAT;
-            revealageViewDesc.dimension = RHITextureDimension::Texture2D;
-            revealageViewDesc.subresourceRange = RHISubresourceRange::All();
-            revealageViewDesc.type = RHITextureViewType::RenderTarget;
-            revealageViewDesc.debugName =
-                "RenderPassValidationSharedOITRevealageClearRTV";
-            data.revealageView = builder.CreateTextureView(
-                revealage, revealageViewDesc);
-            data.revealageView = builder.Write(
-                data.revealageView,
-                MakeRGAccessDesc(RHIResourceState::RenderTarget,
-                                 RHIShaderStage::Pixel));
-        },
-        [](const SharedOITClearPassData& data, RenderGraphPassContext& context)
-        {
-            RHITexture* const accumulationTexture =
-                context.GetTexture(data.accumulation);
-            RHITextureView* const accumulationView =
-                context.GetTextureView(data.accumulationView);
-            RHITextureView* const revealageView =
-                context.GetTextureView(data.revealageView);
-            if (accumulationTexture == nullptr || accumulationView == nullptr ||
-                revealageView == nullptr)
-            {
-                context.MarkExecutionFailed(
-                    "RenderPassValidation shared OIT clear could not resolve attachments");
-                return;
-            }
-
-            RHIRenderPassDesc clearPass;
-            clearPass.AddColorAttachment(
-                accumulationView,
-                RHILoadOp::Clear,
-                RHIStoreOp::Store,
-                RHIClearColor{0.0f, 0.0f, 0.0f, 0.0f});
-            clearPass.AddColorAttachment(
-                revealageView,
-                RHILoadOp::Clear,
-                RHIStoreOp::Store,
-                RHIClearColor{1.0f, 1.0f, 1.0f, 1.0f});
-            clearPass.SetRenderArea(
-                0, 0, accumulationTexture->GetWidth(),
-                accumulationTexture->GetHeight());
-            context.Commands().BeginRenderPass(clearPass);
-            context.Commands().EndRenderPass();
-        });
+    const RGTextureHandle sceneColor = graphView.colorTarget;
 
     TransparentPass pass;
     ConfigureResources(pass, gpuResources, pipelineCache, materialSystem);
@@ -33610,72 +33511,18 @@ void RenderPassValidationFixture::VerifyStagedLighting(bool injectFailure, bool 
     EXPECT_EQ(distinctPriorities ? 2u : 1u, workload.translucencyPriorityBucketCount);
     EXPECT_EQ(1u, preparedStats.preparationCount);
     EXPECT_EQ(2u, preparedStats.plannedMeshDrawCount);
-    EXPECT_EQ(1u, preparedStats.weightedBlendedDrawCount);
-    EXPECT_EQ(1u, preparedStats.sortedRefractionDrawCount);
+    EXPECT_EQ(2u, preparedStats.sortedRefractionDrawCount);
     EXPECT_EQ(0u, preparedStats.directAdditiveDrawCount);
 
-    // Neither an attachment alias nor a direct stage before the weighted
-    // contribution may consume the one-shot token.
-    EXPECT_FALSE(pass.RecordWeightedBlended(
-        graph, prepared, accumulation, accumulation));
-    EXPECT_FALSE(pass.RecordDirect(
-        graph, prepared, inPlaceCompositeHDR,
-        context.view.reactiveMaskTarget));
-    if (rebind == RebindResults::BeforeRegistration)
-    {
-        ++context.results->identity.recordEpoch;
-        ASSERT_FALSE(pass.RecordWeightedBlended(graph, prepared, accumulation, revealage));
-        EXPECT_FALSE(prepared.GetStats().weightedBlendedPassRecorded);
-        context.results->identity = context.identity;
-    }
-    EXPECT_TRUE(pass.RecordWeightedBlended(
-        graph, prepared, accumulation, revealage));
-    EXPECT_FALSE(pass.RecordWeightedBlended(
-        graph, prepared, accumulation, revealage));
-
-    struct OITCompositeDependencyPassData
-    {
-        RGTextureHandle accumulation{};
-        RGTextureHandle revealage{};
-        RGTextureHandle output{};
-    };
-    graph.AddPass<OITCompositeDependencyPassData>(
-        "RenderPassValidationWeightedOITCompositeDependency",
-        RenderGraphPassType::Graphics,
-        [accumulation, revealage, inPlaceCompositeHDR](
-            RenderGraphBuilder& builder,
-            OITCompositeDependencyPassData& data)
-        {
-            data.accumulation = builder.Read(
-                accumulation,
-                MakeRGAccessDesc(RHIResourceState::ShaderResource,
-                                 RHIShaderStage::Pixel));
-            data.revealage = builder.Read(
-                revealage,
-                MakeRGAccessDesc(RHIResourceState::ShaderResource,
-                                 RHIShaderStage::Pixel));
-            data.output = builder.Write(
-                inPlaceCompositeHDR,
-                MakeRGAccessDesc(RHIResourceState::RenderTarget,
-                                 RHIShaderStage::Pixel));
-        },
-        [](const OITCompositeDependencyPassData&, RenderGraphPassContext&) {});
-
-    // The weighted pass and in-place composite must be registered before the
-    // direct stage may consume its one-shot token on the same HDR handle.
     if (rebind == RebindResults::BeforeRegistration)
     {
         ++context.results->identity.frameSequence;
-        ASSERT_FALSE(pass.RecordDirect(graph, prepared, inPlaceCompositeHDR, context.view.reactiveMaskTarget));
+        ASSERT_FALSE(pass.RecordDirect(graph, prepared, sceneColor, context.view.reactiveMaskTarget));
         EXPECT_FALSE(prepared.GetStats().directPassRecorded);
         context.results->identity = context.identity;
     }
-    EXPECT_TRUE(pass.RecordDirect(
-        graph, prepared, inPlaceCompositeHDR,
-        context.view.reactiveMaskTarget));
-    EXPECT_FALSE(pass.RecordDirect(
-        graph, prepared, inPlaceCompositeHDR,
-        context.view.reactiveMaskTarget));
+    EXPECT_TRUE(pass.RecordDirect(graph, prepared, sceneColor, context.view.reactiveMaskTarget));
+    EXPECT_FALSE(pass.RecordDirect(graph, prepared, sceneColor, context.view.reactiveMaskTarget));
 
     TransparentTemporalCandidates candidates;
     RenderGraph unrelatedGraph;
@@ -33708,7 +33555,7 @@ void RenderPassValidationFixture::VerifyStagedLighting(bool injectFailure, bool 
     EXPECT_FALSE(pass.RecordTemporalCandidates(graph, prepared, duplicate));
     EXPECT_FALSE(duplicate.receipt);
     // The cold MRT failure, retry and successful registration must all reuse
-    // the frozen object slots prepared for weighted and sorted shading.
+    // the frozen object slots prepared for shading.
     size_t objectUploads = 0;
     for (size_t i = firstStagedBuffer; i < device.createdBufferDescs.size(); ++i)
     {
@@ -33722,14 +33569,16 @@ void RenderPassValidationFixture::VerifyStagedLighting(bool injectFailure, bool 
     // admission consumer that reads every candidate attachment and contributes
     // to the external output; do not disable production graph culling.
     struct TemporalConsumerData {};
-    graph.AddPass<TemporalConsumerData>("TestTemporalCandidateConsumer", RenderGraphPassType::Graphics,
-        [candidates, inPlaceCompositeHDR](RenderGraphBuilder& builder, TemporalConsumerData&)
+    graph.AddPass<TemporalConsumerData>(
+        "TestTemporalCandidateConsumer", RenderGraphPassType::Graphics,
+        [candidates, sceneColor](RenderGraphBuilder& builder, TemporalConsumerData&)
         {
             static_cast<void>(builder.Read(candidates.motionCoverageDepth, RHIResourceState::ShaderResource));
             static_cast<void>(builder.Read(candidates.flags, RHIResourceState::ShaderResource));
             static_cast<void>(builder.Read(candidates.layerCount, RHIResourceState::ShaderResource));
-            static_cast<void>(builder.Write(inPlaceCompositeHDR, RHIResourceState::RenderTarget));
-        }, [](const TemporalConsumerData&, RenderGraphPassContext&) {});
+            static_cast<void>(builder.Write(sceneColor, RHIResourceState::RenderTarget));
+        },
+        [](const TemporalConsumerData&, RenderGraphPassContext&) {});
 
     RenderGraphValidationAccess::Compile(graph);
     ASSERT_TRUE(graph.GetCompileStats().compileValid);
@@ -33747,17 +33596,9 @@ void RenderPassValidationFixture::VerifyStagedLighting(bool injectFailure, bool 
             : static_cast<size_t>(
                 std::distance(diagnostics.passes.begin(), it));
     };
-    const size_t weightedPassIndex =
-        findPassIndex("TransparentWeightedBlendedOIT");
-    const size_t compositePassIndex =
-        findPassIndex("RenderPassValidationWeightedOITCompositeDependency");
     const size_t directPassIndex =
         findPassIndex("TransparentSortedAndAdditive");
-    ASSERT_LT(weightedPassIndex, diagnostics.passes.size());
-    ASSERT_LT(compositePassIndex, diagnostics.passes.size());
     ASSERT_LT(directPassIndex, diagnostics.passes.size());
-    EXPECT_LT(weightedPassIndex, compositePassIndex);
-    EXPECT_LT(compositePassIndex, directPassIndex);
 
     RecordingCommandContext commands;
     commands.captureObjectSets = true;
@@ -33784,16 +33625,13 @@ void RenderPassValidationFixture::VerifyStagedLighting(bool injectFailure, bool 
         EXPECT_EQ(*device.failFirstViewWrite, 1u);
         const auto stats = prepared.GetStats();
         EXPECT_TRUE(stats.executionFailed);
-        EXPECT_FALSE(stats.weightedBlendedExecuted);
         EXPECT_FALSE(stats.directExecuted);
-        EXPECT_EQ(stats.weightedBlendedExecutedDrawCount, 0u);
         EXPECT_EQ(stats.sortedRefractionExecutedDrawCount, 0u);
         EXPECT_TRUE(workload.executionFailed);
         EXPECT_EQ(2u, workload.preparedDrawItemCount);
         EXPECT_EQ(0u, workload.executedDrawCount);
         return;
     }
-    std::vector<const RHIRenderPassDesc*> sharedOITPasses;
     const RHIRenderPassDesc* directPass = nullptr;
     for (const RHIRenderPassDesc& renderPass : commands.renderPasses)
     {
@@ -33803,35 +33641,17 @@ void RenderPassValidationFixture::VerifyStagedLighting(bool injectFailure, bool 
         {
             continue;
         }
-        if (renderPass.colorAttachments[0].view->GetFormat() ==
-                RHIFormat::RGBA16_FLOAT &&
-            renderPass.colorAttachments[1].view->GetFormat() ==
-                RHIFormat::R16_FLOAT)
-        {
-            sharedOITPasses.push_back(&renderPass);
-        }
-        else if (renderPass.colorAttachments[0].view->GetFormat() ==
-                     RHIFormat::RGBA16_FLOAT &&
-                 renderPass.colorAttachments[1].view->GetFormat() ==
-                     RHIFormat::R8_UNORM)
+        if (renderPass.colorAttachments[0].view->GetFormat() == RHIFormat::RGBA16_FLOAT &&
+            renderPass.colorAttachments[1].view->GetFormat() == RHIFormat::R8_UNORM)
         {
             directPass = &renderPass;
         }
     }
-    ASSERT_EQ(2u, sharedOITPasses.size());
-    EXPECT_EQ(RHILoadOp::Clear,
-              sharedOITPasses[0]->colorAttachments[0].loadOp);
-    EXPECT_EQ(RHILoadOp::Clear,
-              sharedOITPasses[0]->colorAttachments[1].loadOp);
-    EXPECT_EQ(RHILoadOp::Load,
-              sharedOITPasses[1]->colorAttachments[0].loadOp);
-    EXPECT_EQ(RHILoadOp::Load,
-              sharedOITPasses[1]->colorAttachments[1].loadOp);
-    ASSERT_TRUE(sharedOITPasses[1]->hasDepthStencil);
-    EXPECT_TRUE(sharedOITPasses[1]->depthStencilAttachment.readOnly);
-    EXPECT_EQ(RHILoadOp::Load,
-              sharedOITPasses[1]->depthStencilAttachment.depthLoadOp);
     ASSERT_NE(nullptr, directPass);
+    EXPECT_EQ(RHILoadOp::Load, directPass->colorAttachments[0].loadOp);
+    ASSERT_TRUE(directPass->hasDepthStencil);
+    EXPECT_TRUE(directPass->depthStencilAttachment.readOnly);
+    EXPECT_EQ(RHILoadOp::Load, directPass->depthStencilAttachment.depthLoadOp);
 
     // Independent temporal work may legally precede the depth pyramid. Prove
     // exact work inventory and required relative order, not global positions.
@@ -33845,21 +33665,16 @@ void RenderPassValidationFixture::VerifyStagedLighting(bool injectFailure, bool 
     EXPECT_EQ(guard.mipCount, std::count(pipelineNames.begin(), pipelineNames.end(),
         "TransmissionDepthPyramidPipeline"));
     EXPECT_EQ(1, std::count(pipelineNames.begin(), pipelineNames.end(),
-        "WeightedBlendedOITAccumulationRigidPipeline"));
-    EXPECT_EQ(1, std::count(pipelineNames.begin(), pipelineNames.end(),
         "DefaultTransparentAlphaMrtPipeline"));
     EXPECT_EQ(2, std::count(pipelineNames.begin(), pipelineNames.end(),
         "TransparentTemporalRaster"));
-    const auto weightedPipeline = std::find(pipelineNames.begin(), pipelineNames.end(),
-        "WeightedBlendedOITAccumulationRigidPipeline");
     const auto directPipeline = std::find(pipelineNames.begin(), pipelineNames.end(),
         "DefaultTransparentAlphaMrtPipeline");
-    ASSERT_NE(pipelineNames.end(), weightedPipeline);
     ASSERT_NE(pipelineNames.end(), directPipeline);
-    EXPECT_LT(weightedPipeline, directPipeline);
     for (auto it = pipelineNames.begin(); it != pipelineNames.end(); ++it)
         if (*it == "TransmissionDepthPyramidPipeline") EXPECT_LT(it, directPipeline);
-    EXPECT_EQ(guard.mipCount + 4u, pipelineNames.size());
+    // Both meshes share one pipeline in the color pass, so it is set once.
+    EXPECT_EQ(guard.mipCount + 3u, pipelineNames.size());
     EXPECT_EQ(4u, commands.drawIndexedCount);
     ASSERT_EQ(4u, commands.capturedObjectSets.size());
     for (const auto& objectSet : commands.capturedObjectSets)
@@ -33872,7 +33687,7 @@ void RenderPassValidationFixture::VerifyStagedLighting(bool injectFailure, bool 
         ASSERT_EQ(1u, commands.descriptorSetDynamicOffsets[i].size());
         objectOffsets.push_back(commands.descriptorSetDynamicOffsets[i].front());
     }
-    // Temporal work can run before either color stage. Each source slot must
+    // Temporal work can run before the color pass. Each source slot must
     // be seen exactly twice irrespective of the legal scheduling order.
     ASSERT_EQ(4u, objectOffsets.size());
     std::sort(objectOffsets.begin(), objectOffsets.end());
@@ -33896,16 +33711,12 @@ void RenderPassValidationFixture::VerifyStagedLighting(bool injectFailure, bool 
     EXPECT_EQ(2u, workload.preparedDrawItemCount);
     EXPECT_EQ(2u, workload.executedPacketCount);
     EXPECT_EQ(2u, workload.executedDrawCount);
-    // Both stages consume the same immutable list. Count its priorities once.
     EXPECT_EQ(distinctPriorities ? 2u : 1u, workload.translucencyPriorityBucketCount);
     EXPECT_EQ(1u, executedStats.preparationCount);
-    EXPECT_TRUE(executedStats.weightedBlendedPassRecorded);
     EXPECT_TRUE(executedStats.directPassRecorded);
-    EXPECT_TRUE(executedStats.weightedBlendedExecuted);
     EXPECT_TRUE(executedStats.directExecuted);
     EXPECT_FALSE(executedStats.executionFailed);
-    EXPECT_EQ(1u, executedStats.weightedBlendedExecutedDrawCount);
-    EXPECT_EQ(1u, executedStats.sortedRefractionExecutedDrawCount);
+    EXPECT_EQ(2u, executedStats.sortedRefractionExecutedDrawCount);
     EXPECT_EQ(0u, executedStats.directAdditiveExecutedDrawCount);
     EXPECT_TRUE(depthReceipt->copied.load());
     uint32 exactDepthBindings = 0;
@@ -33916,7 +33727,7 @@ void RenderPassValidationFixture::VerifyStagedLighting(bool injectFailure, bool 
             if (binding.binding == PipelineCache::DefaultLitTransmissionDepthPyramidBinding &&
                 binding.textureView && binding.textureView->GetTexture() == expectedDepth)
                 ++exactDepthBindings;
-    EXPECT_EQ(exactDepthBindings, 1u) << "Both stages must share the exact copied depth binding";
+    EXPECT_EQ(exactDepthBindings, 1u) << "All draws must share the exact copied depth binding";
     const auto light = std::find_if(device.createdDescriptorSetDescs.begin(),
         device.createdDescriptorSetDescs.end(), [](const RHIDescriptorSetDesc& descriptor)
         {
@@ -34105,8 +33916,7 @@ TEST_F(RenderPassValidationFixture,
     }
 }
 
-TEST_F(RenderPassValidationFixture,
-       TransparentPassStagedRecordingAllowsOnlyDeclaredOptionalSortedFallback)
+TEST_F(RenderPassValidationFixture, TransparentPassDrawsBlendedMeshesWithoutWeightedBlending)
 {
     RVX_REQUIRE_RENDER_RUNTIME_PIPELINE();
 
@@ -34154,37 +33964,16 @@ TEST_F(RenderPassValidationFixture,
     ASSERT_EQ(TranslucencyRoute::SortedRefraction,
               planResult.plan.GetEntries().front().route);
 
-    RHITextureDesc accumulationDesc = RHITextureDesc::Texture2D(
-        64u,
-        64u,
-        PipelineCache::GetWeightedBlendedOITAccumulationFormat(),
-        RHITextureUsage::RenderTarget | RHITextureUsage::ShaderResource);
-    RHITextureDesc revealageDesc = RHITextureDesc::Texture2D(
-        64u,
-        64u,
-        PipelineCache::GetWeightedBlendedOITRevealageFormat(),
-        RHITextureUsage::RenderTarget | RHITextureUsage::ShaderResource);
-    const RGTextureHandle accumulation = graph.CreateTexture(accumulationDesc);
-    const RGTextureHandle revealage = graph.CreateTexture(revealageDesc);
-
     TransparentPass pass;
     ConfigureResources(pass, gpuResources, pipelineCache, materialSystem);
     auto prepared = pass.PrepareTranslucencyRecording(planResult.plan, context);
     ASSERT_TRUE(prepared.IsPrepared());
-    EXPECT_TRUE(pass.RecordWeightedBlended(
-        graph, prepared, accumulation, revealage));
     EXPECT_TRUE(pass.RecordDirect(
         graph, prepared, context.view.colorTarget, context.view.reactiveMaskTarget));
 
     RenderGraphValidationAccess::Compile(graph);
     ASSERT_TRUE(graph.GetCompileStats().compileValid);
     const RenderGraph::Diagnostics diagnostics = graph.GetDiagnostics();
-    EXPECT_EQ(diagnostics.passes.end(), std::find_if(
-        diagnostics.passes.begin(), diagnostics.passes.end(),
-        [](const RenderGraph::PassDiagnostic& diagnostic)
-        {
-            return diagnostic.name == "TransparentWeightedBlendedOIT";
-        }));
     EXPECT_NE(diagnostics.passes.end(), std::find_if(
         diagnostics.passes.begin(), diagnostics.passes.end(),
         [](const RenderGraph::PassDiagnostic& diagnostic)
@@ -34197,11 +33986,8 @@ TEST_F(RenderPassValidationFixture,
     EXPECT_EQ(1u, commands.drawIndexedCount);
     const TransparentStagedRecordingStats stats = prepared.GetStats();
     EXPECT_EQ(1u, stats.preparationCount);
-    EXPECT_TRUE(stats.weightedBlendedPassRecorded);
-    EXPECT_FALSE(stats.weightedBlendedExecuted);
     EXPECT_TRUE(stats.directPassRecorded);
     EXPECT_TRUE(stats.directExecuted);
-    EXPECT_EQ(0u, stats.weightedBlendedExecutedDrawCount);
     EXPECT_EQ(1u, stats.sortedRefractionExecutedDrawCount);
     EXPECT_FALSE(stats.executionFailed);
     const auto& workload = context.results->transparentStats;

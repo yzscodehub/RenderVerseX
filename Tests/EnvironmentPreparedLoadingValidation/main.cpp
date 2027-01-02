@@ -212,6 +212,15 @@ TEST(EnvironmentPreparedLoadingValidation, CapturedAdmissionStateIsDeterministic
     EXPECT_EQ(first.hdrOptions.cubemapResolution, second.hdrOptions.cubemapResolution);
     EXPECT_EQ(first.hdrOptions.convolutionSamples, second.hdrOptions.convolutionSamples);
 
+    EnvironmentLoadOptions limited = options;
+    limited.maxRadiance = 50.0f;
+    const EnvironmentPreparationState other = EnvironmentLoader(limited).CapturePreparationState();
+    ASSERT_TRUE(other.IsValid());
+    EXPECT_EQ(other.hdrOptions.maxRadiance, 50.0f);
+    EXPECT_NE(other.importOptionsHash, first.importOptionsHash);
+    limited.maxRadiance = -1.0f;
+    EXPECT_FALSE(EnvironmentLoader(limited).CapturePreparationState().IsValid());
+
     ResourceLoadPreparationStateRef admitted;
     uint64 canonicalHash = 0;
     ResourceLoadError admissionError;

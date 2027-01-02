@@ -8,9 +8,9 @@ Preserve unrelated work. Ask before destructive actions or publishing. State wha
 
 Set `VCPKG_ROOT` first.
 
-- Configure: `cmake --preset win_x64_release`
-- Build: `cmake --build --preset win_x64_release --target RVXValidationAll`
-- Unit tests: `ctest --preset win_x64_release_unit --output-on-failure`
+- Full check before every commit: `python Tools/rvx.py check`
+- Parts of it: `python Tools/rvx.py build`, `test`, `capture [id]`, `lint [--fix] [--tidy]`
+- One test: `ctest --preset win_x64_release_unit -R <name> --output-on-failure`
 - Checks without a build: `python Scripts/check_engine_capability_contract.py`
 
 ## Boundaries

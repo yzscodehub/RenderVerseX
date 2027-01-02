@@ -41,6 +41,7 @@ namespace RVX
             false,
             SampleWorkloadScale::PullRequest,
             {"casual-female-walk-root-motion"},
+            {},
             {"casual-female", "casual-female-walk-root-motion"}};
 
         const AssessmentAction BindCharacterAction{

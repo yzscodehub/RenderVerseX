@@ -29,6 +29,7 @@ vcpkg_installed/
 
 # Shader cache
 ShaderCache/
+SceneCache/
 *.cso
 *.dxil
 *.spv
@@ -65,3 +66,4 @@ Thumbs.db
 .superpowers/
 .claude/settings.local.json
 .claude/worktrees/
+CMakeUserPresets.json

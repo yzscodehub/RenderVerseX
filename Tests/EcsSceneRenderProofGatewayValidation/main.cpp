@@ -822,6 +822,35 @@ TEST(EcsSceneRenderProofGatewayValidation,
     EXPECT_FALSE(gateway.BuildMinimumResidentPresentationReceipt(runtime, mesh, Versions(mesh, 77)));
 }
 
+TEST(EcsSceneRenderProofGatewayValidation, EnvironmentAddedAfterLongHistoryStillAcquiresPresentationProof)
+{
+    Resolver resolver{{{101, {1, 1}}, {201, {2, 1}}}};
+    const ECS::SceneRuntimeId runtime{431};
+    const auto sky = ECS::EntityHandle::Create(31, 3);
+    EcsFrameExtractor extractor;
+    EcsSceneRenderProofGateway gateway(extractor);
+    // More frames than the gateway retains, so its oldest entries are gone.
+    constexpr uint64 HistoryFrames = 200;
+    for (uint64 sequence = 1; sequence <= HistoryFrames; ++sequence)
+    {
+        static_cast<void>(ExtractAndResolve(extractor, gateway, resolver, MakeOutput(runtime, sequence, 7), sequence,
+                                            EcsFramePublicationDisposition::Accepted,
+                                            {.appliedRenderSceneRevision = extractor.GetAcceptedSceneRevision() + 1,
+                                             .presentedFrameSequence = sequence - 1}));
+    }
+    constexpr uint64 SkyFrame = HistoryFrames + 1;
+    static_cast<void>(ExtractAndResolve(extractor, gateway, resolver,
+                                        MakeOutput(runtime, SkyFrame, 7, true, 11, 0, 51, 4, true, 71), SkyFrame,
+                                        EcsFramePublicationDisposition::Accepted,
+                                        {.appliedRenderSceneRevision = 2, .presentedFrameSequence = HistoryFrames}));
+    EXPECT_FALSE(gateway.BuildEnvironmentPresentationReceipt(runtime, sky, 71));
+    ASSERT_TRUE(gateway.ObservePublicationProgress(
+        {.appliedRenderSceneRevision = extractor.GetAcceptedSceneRevision(), .presentedFrameSequence = SkyFrame}));
+    const auto receipt = gateway.BuildEnvironmentPresentationReceipt(runtime, sky, 71);
+    ASSERT_TRUE(receipt);
+    EXPECT_EQ(SkyFrame, receipt->carryingPresentedFrameSequence);
+}
+
 TEST(EcsSceneRenderProofGatewayValidation,
      ReappearingIdentityRequiresFreshPresentationAfterSecondSceneOnlyRemoval)
 {
@@ -954,6 +983,28 @@ TEST(EcsSceneRenderProofGatewayValidation,
     EXPECT_TRUE(gateway.HasOutstandingProofs());
 }
 
+TEST(EcsSceneRenderProofGatewayValidation, ModelWithManyPartsIsConfirmed)
+{
+    Resolver resolver{{{101, {1, 1}}, {201, {2, 1}}}};
+    const ECS::SceneRuntimeId runtime{438};
+    constexpr uint32 partCount = 10000;
+    constexpr uint32 firstPart = 100;
+    EcsFrameExtractor extractor;
+    EcsSceneRenderProofGateway gateway(extractor);
+    static_cast<void>(ExtractAndResolve(
+        extractor, gateway, resolver, MakeOutput(runtime, 1, 77, true, firstPart, 0, 51, 4, false, 0, 31, 3, partCount),
+        1, EcsFramePublicationDisposition::Accepted, {.appliedRenderSceneRevision = 1, .presentedFrameSequence = 1}));
+
+    std::vector<EcsSceneAssetRenderableVisibilityVersion> versions;
+    for (uint32 part = 0; part < partCount; ++part)
+    {
+        versions.push_back(
+            {.entity = ECS::EntityHandle::Create(firstPart + part, 3), .entityVisibilityWriteVersion = 77});
+    }
+    EXPECT_TRUE(
+        gateway.BuildMinimumResidentPresentationReceipt(runtime, versions.front().entity, versions).has_value());
+}
+
 TEST(EcsSceneRenderProofGatewayValidation,
      LostBoundedHistoryRejectsAbsentRetirementInsteadOfCallingItNeverPublished)
 {
@@ -964,7 +1015,7 @@ TEST(EcsSceneRenderProofGatewayValidation,
     const uint32 missingHistoryEntityIndex =
         firstEntityIndex + historyCapacity;
     EcsFrameExtractor extractor;
-    EcsSceneRenderProofGateway gateway(extractor);
+    EcsSceneRenderProofGateway gateway(extractor, historyCapacity);
 
     for (uint64 sequence = 1;
          sequence <= historyCapacity + 1U;
@@ -1499,7 +1550,7 @@ TEST(EcsSceneRenderProofGatewayValidation,
 }
 
 TEST(EcsSceneRenderProofGatewayValidation,
-     EnvironmentReceiptFailsClosedForDuplicateOrLostSkyboxHistoryAndDeviceLoss)
+     EnvironmentReceiptSurvivesTrimmedHistoryAndFailsClosedForDuplicatesAndDeviceLoss)
 {
     Resolver resolver{{{101, {1, 1}}, {201, {2, 1}}}};
     const ECS::SceneRuntimeId runtime{471};
@@ -1527,11 +1578,10 @@ TEST(EcsSceneRenderProofGatewayValidation,
             {.appliedRenderSceneRevision = sequence,
              .presentedFrameSequence = sequence}));
     }
-    EXPECT_FALSE(gateway.BuildEnvironmentPresentationReceipt(
-                     runtime,
-                     skyboxEntity,
-                     presentationHistoryCapacity + 1U)
-                     .has_value());
+    // The presented frame that carries the current version is still retained.
+    EXPECT_TRUE(gateway.BuildEnvironmentPresentationReceipt(runtime, skyboxEntity, presentationHistoryCapacity + 1U)
+                    .has_value());
+    EXPECT_FALSE(gateway.BuildEnvironmentPresentationReceipt(runtime, skyboxEntity, 1U).has_value());
     ASSERT_TRUE(gateway.ObservePublicationProgress(
         {.appliedRenderSceneRevision = presentationHistoryCapacity + 1U,
          .presentedFrameSequence = presentationHistoryCapacity + 1U,

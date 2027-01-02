@@ -270,15 +270,19 @@ void FrameBindingResources::RetireReplacedOwners(
         m_pendingOwnerRetirements, completion, retirement);
 }
 
-bool FrameBindingResources::CreateViewConstantBuffer()
+RHIBufferRef FrameBindingResources::AllocateViewConstantBuffer() const
 {
     RHIBufferDesc cbDesc;
     cbDesc.size = AlignConstantBufferSize(sizeof(ViewConstants));
     cbDesc.usage = RHIBufferUsage::Constant;
     cbDesc.memoryType = RHIMemoryType::Upload;
     cbDesc.debugName = "ViewConstantBuffer";
+    return m_device->CreateBuffer(cbDesc);
+}
 
-    m_viewConstantBuffer = m_device->CreateBuffer(cbDesc);
+bool FrameBindingResources::CreateViewConstantBuffer()
+{
+    m_viewConstantBuffer = AllocateViewConstantBuffer();
     if (!m_viewConstantBuffer)
     {
         RVX_CORE_ERROR("PipelineCache: Failed to create view constant buffer");
@@ -1327,18 +1331,29 @@ bool FrameBindingResources::UpdateFrameExposureStateBuffer(RHIBuffer* exposureSt
 
 void FrameBindingResources::UpdateViewConstants(const ViewData& view)
 {
-    if (!m_viewConstantBuffer)
+    if (!m_viewConstantBuffer || !m_device)
         return;
 
-    const RHIBackendType backend = m_device ? m_device->GetBackendType() : RHIBackendType::None;
-    const ViewConstants constants = BuildViewConstantsSnapshot(
-        view, backend, m_reverseZ);
+    const ViewConstants constants = BuildViewConstantsSnapshot(view, m_device->GetBackendType(), m_reverseZ);
 
-    void* mapped = m_viewConstantBuffer->Map();
-    if (mapped)
+    // The GPU may still read the buffer of an earlier frame. Writing into it
+    // would draw that frame with this camera, so every update gets its own. The
+    // replaced descriptor set keeps the old buffer alive until it is retired.
+    RHIBufferRef replacement = AllocateViewConstantBuffer();
+    void* mapped = replacement ? replacement->Map() : nullptr;
+    if (!mapped)
     {
-        std::memcpy(mapped, &constants, sizeof(ViewConstants));
-        m_viewConstantBuffer->Unmap();
+        RVX_CORE_ERROR("PipelineCache: Failed to update view constants");
+        return;
+    }
+    std::memcpy(mapped, &constants, sizeof(ViewConstants));
+    replacement->Unmap();
+
+    std::swap(m_viewConstantBuffer, replacement);
+    if (!UpdateDefaultFrameDescriptorSet())
+    {
+        RVX_CORE_ERROR("PipelineCache: Failed to bind updated view constants");
+        std::swap(m_viewConstantBuffer, replacement);
     }
 }
 

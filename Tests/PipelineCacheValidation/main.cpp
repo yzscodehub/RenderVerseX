@@ -2142,6 +2142,20 @@ namespace
         return nullptr;
     }
 
+    /** Every update of the view constants writes into a new buffer. */
+    const FakeBuffer* FindLatestViewConstantBuffer(const FakeDevice& device)
+    {
+        for (size_t i = device.capturedBufferDescs.size(); i-- > 0;)
+        {
+            const char* capturedName = device.capturedBufferDescs[i].debugName;
+            if (capturedName && std::strcmp(capturedName, "ViewConstantBuffer") == 0)
+            {
+                return device.capturedBuffers[i];
+            }
+        }
+        return nullptr;
+    }
+
     struct LightingBindingTestResources
     {
         RVX::RHIBufferRef lightConstants;
@@ -6941,6 +6955,36 @@ TEST_F(PipelineCacheValidationFixture,
     EXPECT_NE(velocity.find("PreviousWorldViewProjection, previousLocalPosition"), std::string::npos);
 }
 
+TEST_F(PipelineCacheValidationFixture, UpdateViewConstantsKeepsTheCameraOfFramesInFlight)
+{
+    if (!HasShaderFixtures())
+    {
+        GTEST_SKIP() << "Source/Runtime/Render/Shaders directory not found";
+    }
+
+    FakeDevice device;
+    PipelineCacheForValidation cache;
+    ASSERT_TRUE(cache.Initialize(&device, FindShaderDirectory().string())) << cache.GetLastError();
+
+    RVX::ViewData view;
+    view.cameraPosition = RVX::Vec3(1.0f, 2.0f, 3.0f);
+    cache.UpdateViewConstants(view);
+    const FakeBuffer* const firstBuffer = FindLatestViewConstantBuffer(device);
+    const RVX::RHIDescriptorSetRef firstSet = cache.GetFrameDescriptorSetSnapshot();
+    ASSERT_NE(firstBuffer, nullptr);
+    ASSERT_TRUE(firstSet);
+    const std::vector<RVX::uint8> firstContent(firstBuffer->GetStorage().begin(), firstBuffer->GetStorage().end());
+
+    // The GPU may not have read the first frame yet.
+    view.cameraPosition = RVX::Vec3(7.0f, 8.0f, 9.0f);
+    cache.UpdateViewConstants(view);
+    const FakeBuffer* const secondBuffer = FindLatestViewConstantBuffer(device);
+    EXPECT_NE(secondBuffer, firstBuffer);
+    EXPECT_NE(cache.GetFrameDescriptorSetSnapshot().Get(), firstSet.Get());
+    EXPECT_TRUE(std::equal(firstContent.begin(), firstContent.end(), firstBuffer->GetStorage().begin()));
+    EXPECT_FALSE(std::equal(firstContent.begin(), firstContent.end(), secondBuffer->GetStorage().begin()));
+}
+
 TEST_F(PipelineCacheValidationFixture, UpdateViewConstantsUploadsDefaultIBLAmbientValues)
 {
     if (!HasShaderFixtures())
@@ -6957,7 +7001,7 @@ TEST_F(PipelineCacheValidationFixture, UpdateViewConstantsUploadsDefaultIBLAmbie
     view.time = 4.0f;
     cache.UpdateViewConstants(view);
 
-    const FakeBuffer* viewBuffer = FindCapturedBuffer(device, "ViewConstantBuffer");
+    const FakeBuffer* viewBuffer = FindLatestViewConstantBuffer(device);
     ASSERT_NE(viewBuffer, nullptr);
     ASSERT_GE(viewBuffer->GetStorage().size(), sizeof(RVX::ViewConstants));
 
@@ -7022,7 +7066,7 @@ TEST_F(PipelineCacheValidationFixture, UpdateViewConstantsUploadsCustomAndDisabl
     view.ambientFloorIntensity = 0.03f;
     cache.UpdateViewConstants(view);
 
-    const FakeBuffer* viewBuffer = FindCapturedBuffer(device, "ViewConstantBuffer");
+    const FakeBuffer* viewBuffer = FindLatestViewConstantBuffer(device);
     ASSERT_NE(viewBuffer, nullptr);
     ASSERT_GE(viewBuffer->GetStorage().size(), sizeof(RVX::ViewConstants));
 
@@ -7051,6 +7095,8 @@ TEST_F(PipelineCacheValidationFixture, UpdateViewConstantsUploadsCustomAndDisabl
 
     cache.SetReverseZ(true);
     cache.UpdateViewConstants(view);
+    viewBuffer = FindLatestViewConstantBuffer(device);
+    ASSERT_NE(viewBuffer, nullptr);
     std::memcpy(&uploaded, viewBuffer->GetStorage().data(), sizeof(uploaded));
     EXPECT_FLOAT_EQ(uploaded.reverseZ, 1.0f);
     cache.SetReverseZ(false);
@@ -7058,6 +7104,8 @@ TEST_F(PipelineCacheValidationFixture, UpdateViewConstantsUploadsCustomAndDisabl
     view.iblAmbientEnabled = 0;
     view.textureIBLEnabled = 0;
     cache.UpdateViewConstants(view);
+    viewBuffer = FindLatestViewConstantBuffer(device);
+    ASSERT_NE(viewBuffer, nullptr);
     std::memcpy(&uploaded, viewBuffer->GetStorage().data(), sizeof(uploaded));
     EXPECT_FLOAT_EQ(uploaded.iblDiffuseAmbient.x, 0.25f);
     EXPECT_FLOAT_EQ(uploaded.iblDiffuseAmbient.y, 0.5f);
@@ -7091,7 +7139,7 @@ TEST_F(PipelineCacheValidationFixture, UpdateViewConstantsUploadsZeroAmbientFloo
     view.ambientFloorIntensity = 0.0f;
     cache.UpdateViewConstants(view);
 
-    const FakeBuffer* viewBuffer = FindCapturedBuffer(device, "ViewConstantBuffer");
+    const FakeBuffer* viewBuffer = FindLatestViewConstantBuffer(device);
     ASSERT_NE(viewBuffer, nullptr);
 
     RVX::ViewConstants uploaded{};
@@ -7116,7 +7164,7 @@ TEST_F(PipelineCacheValidationFixture, UpdateViewConstantsSanitizesTextureIBLInt
     view.textureIBLIntensity = std::numeric_limits<float>::quiet_NaN();
     cache.UpdateViewConstants(view);
 
-    const FakeBuffer* viewBuffer = FindCapturedBuffer(device, "ViewConstantBuffer");
+    const FakeBuffer* viewBuffer = FindLatestViewConstantBuffer(device);
     ASSERT_NE(viewBuffer, nullptr);
 
     RVX::ViewConstants uploaded{};
@@ -7125,6 +7173,8 @@ TEST_F(PipelineCacheValidationFixture, UpdateViewConstantsSanitizesTextureIBLInt
 
     view.textureIBLIntensity = -4.0f;
     cache.UpdateViewConstants(view);
+    viewBuffer = FindLatestViewConstantBuffer(device);
+    ASSERT_NE(viewBuffer, nullptr);
     std::memcpy(&uploaded, viewBuffer->GetStorage().data(), sizeof(uploaded));
     EXPECT_FLOAT_EQ(uploaded.iblTextureParams.z, 0.0f);
 }
@@ -7174,7 +7224,7 @@ TEST_F(PipelineCacheValidationFixture, UpdateViewConstantsUploadsDirectionalShad
     ASSERT_TRUE(dxCache.Initialize(&dxDevice, FindShaderDirectory().string())) << dxCache.GetLastError();
     dxCache.UpdateViewConstants(view);
 
-    const FakeBuffer* dxViewBuffer = FindCapturedBuffer(dxDevice, "ViewConstantBuffer");
+    const FakeBuffer* dxViewBuffer = FindLatestViewConstantBuffer(dxDevice);
     ASSERT_NE(dxViewBuffer, nullptr);
 
     RVX::ViewConstants uploaded{};
@@ -7217,6 +7267,8 @@ TEST_F(PipelineCacheValidationFixture, UpdateViewConstantsUploadsDirectionalShad
     cinematic.specularAntialiasing = true;
     dxCache.UpdateViewConstants(cinematic);
     RVX::ViewConstants uploadedCinematic{};
+    dxViewBuffer = FindLatestViewConstantBuffer(dxDevice);
+    ASSERT_NE(dxViewBuffer, nullptr);
     std::memcpy(&uploadedCinematic, dxViewBuffer->GetStorage().data(), sizeof(uploadedCinematic));
     EXPECT_FLOAT_EQ(uploadedCinematic.directionalShadowReceiverParams.x, 0.03125f);
     EXPECT_FLOAT_EQ(uploadedCinematic.directionalShadowReceiverParams.y, 0.009f);
@@ -7228,7 +7280,7 @@ TEST_F(PipelineCacheValidationFixture, UpdateViewConstantsUploadsDirectionalShad
     ASSERT_TRUE(vkCache.Initialize(&vkDevice, FindShaderDirectory().string())) << vkCache.GetLastError();
     vkCache.UpdateViewConstants(view);
 
-    const FakeBuffer* vkViewBuffer = FindCapturedBuffer(vkDevice, "ViewConstantBuffer");
+    const FakeBuffer* vkViewBuffer = FindLatestViewConstantBuffer(vkDevice);
     ASSERT_NE(vkViewBuffer, nullptr);
     std::memcpy(&uploaded, vkViewBuffer->GetStorage().data(), sizeof(uploaded));
     EXPECT_FLOAT_EQ(uploaded.viewProjection[0][1], -0.25f);
@@ -7257,7 +7309,7 @@ TEST_F(PipelineCacheValidationFixture, UpdateViewConstantsUploadsDirectionalShad
         << reverseZCache.GetLastError();
     reverseZCache.UpdateViewConstants(view);
 
-    const FakeBuffer* reverseZViewBuffer = FindCapturedBuffer(reverseZDevice, "ViewConstantBuffer");
+    const FakeBuffer* reverseZViewBuffer = FindLatestViewConstantBuffer(reverseZDevice);
     ASSERT_NE(reverseZViewBuffer, nullptr);
     std::memcpy(&uploaded, reverseZViewBuffer->GetStorage().data(), sizeof(uploaded));
     EXPECT_FLOAT_EQ(uploaded.directionalShadowParams.x, 0.0f);
@@ -8523,7 +8575,7 @@ TEST_F(PipelineCacheValidationFixture, UpdateViewConstantsSanitizesInvalidLighti
     view.ambientFloorIntensity = -1.0f;
     cache.UpdateViewConstants(view);
 
-    const FakeBuffer* viewBuffer = FindCapturedBuffer(device, "ViewConstantBuffer");
+    const FakeBuffer* viewBuffer = FindLatestViewConstantBuffer(device);
     ASSERT_NE(viewBuffer, nullptr);
 
     RVX::ViewConstants uploaded{};
@@ -8551,6 +8603,8 @@ TEST_F(PipelineCacheValidationFixture, UpdateViewConstantsSanitizesInvalidLighti
     view.rayTracedShadowMode = RVX::RayTracedShadowMode::ReplaceRaster;
     view.directionalShadowCascadeFadeDistances = RVX::Vec4(-1.0f, -2.0f, -3.0f, -4.0f);
     cache.UpdateViewConstants(view);
+    viewBuffer = FindLatestViewConstantBuffer(device);
+    ASSERT_NE(viewBuffer, nullptr);
     std::memcpy(&uploaded, viewBuffer->GetStorage().data(), sizeof(uploaded));
     EXPECT_FLOAT_EQ(uploaded.directionalShadowParams.x, 1.0f);
     EXPECT_FLOAT_EQ(uploaded.directionalShadowParams.y, 0.0f);
@@ -8581,6 +8635,8 @@ TEST_F(PipelineCacheValidationFixture, UpdateViewConstantsSanitizesInvalidLighti
         -1.0f,
         3.0f);
     cache.UpdateViewConstants(view);
+    viewBuffer = FindLatestViewConstantBuffer(device);
+    ASSERT_NE(viewBuffer, nullptr);
     std::memcpy(&uploaded, viewBuffer->GetStorage().data(), sizeof(uploaded));
     EXPECT_NEAR(uploaded.lightDirection.x, 0.505076f, 0.00001f);
     EXPECT_NEAR(uploaded.lightDirection.y, -0.808122f, 0.00001f);

@@ -1,0 +1,26 @@
+{
+  "title": "Cornell box",
+  "shows": "Light bounces. With global illumination the white surfaces next to the colored walls turn red and green, and the shadows are not black.",
+  "camera": {"position": [0, 1, 3.75], "target": [0, 1, 0], "fov": 38},
+  "environment": {"color": [0, 0, 0]},
+  "settings": {"ev100": 0, "ambientOcclusion": false, "antialiasing": "fxaa"},
+  "lights": [
+    {"type": "point", "position": [0, 1.8, 0], "lumens": 40, "range": 6, "color": "#ffe2b8"}
+  ],
+  "materials": {
+    "white": {"color": [0.725, 0.71, 0.68], "roughness": 1},
+    "red": {"color": [0.63, 0.065, 0.05], "roughness": 1},
+    "green": {"color": [0.14, 0.45, 0.091], "roughness": 1},
+    "lamp": {"color": [0, 0, 0], "emissive": "#ffe2b8", "emissiveStrength": 8}
+  },
+  "objects": [
+    {"shape": "box", "material": "white", "position": [0, -0.05, 0], "scale": [2.2, 0.1, 2.2]},
+    {"shape": "box", "material": "white", "position": [0, 2.05, 0], "scale": [2.2, 0.1, 2.2]},
+    {"shape": "box", "material": "white", "position": [0, 1, -1.05], "scale": [2.2, 2.2, 0.1]},
+    {"shape": "box", "material": "red", "position": [-1.05, 1, 0], "scale": [0.1, 2.2, 2.2]},
+    {"shape": "box", "material": "green", "position": [1.05, 1, 0], "scale": [0.1, 2.2, 2.2]},
+    {"shape": "box", "material": "lamp", "position": [0, 1.995, 0], "scale": [0.5, 0.01, 0.4]},
+    {"shape": "box", "material": "white", "position": [-0.35, 0.6, -0.3], "rotation": [0, 17, 0], "scale": [0.6, 1.2, 0.6]},
+    {"shape": "box", "material": "white", "position": [0.35, 0.3, 0.35], "rotation": [0, -17, 0], "scale": [0.6, 0.6, 0.6]}
+  ]
+}

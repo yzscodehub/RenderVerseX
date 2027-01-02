@@ -1242,7 +1242,7 @@ namespace RVX
                 }
                 return fail(TangentGenerationFailure::ConflictingCornerBasis);
             }
-            if (data.invalidOutput)
+            if (data.invalidOutput && !recordMikkRejectedFaces())
             {
                 return fail(TangentGenerationFailure::MikkInvalidOutput);
             }
@@ -1271,7 +1271,9 @@ namespace RVX
             for (size_t corner = 0; corner < cornerIndices.size(); ++corner)
             {
                 const uint32 index = cornerIndices[corner];
-                if (mikkRejectedFace[face] && assigned[index])
+                // These faces have no direction of their own. Keep the tangent a
+                // neighbour already gave the shared vertex, which avoids a seam.
+                if (assigned[index])
                 {
                     continue;
                 }

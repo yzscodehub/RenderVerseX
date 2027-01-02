@@ -68,10 +68,9 @@ TEST(WeightedBlendedOITContractValidation,
     EXPECT_EQ(1u, result.plan.GetSummary().meshCandidateCount);
     EXPECT_EQ(1u, result.plan.GetSummary().particleBatchCandidateCount);
     EXPECT_EQ(2u, result.plan.GetSummary().particleItemCount);
-    EXPECT_EQ(2u, result.plan.GetSummary().GetEntryCount(
-                      RVX::TranslucencyRoute::WeightedBlended));
-    EXPECT_EQ(3u, result.plan.GetSummary().GetItemCount(
-                      RVX::TranslucencyRoute::WeightedBlended));
+    EXPECT_EQ(1u, result.plan.GetSummary().GetEntryCount(RVX::TranslucencyRoute::WeightedBlended));
+    EXPECT_EQ(2u, result.plan.GetSummary().GetItemCount(RVX::TranslucencyRoute::WeightedBlended));
+    EXPECT_EQ(1u, result.plan.GetSummary().GetItemCount(RVX::TranslucencyRoute::SortedRefraction));
     EXPECT_TRUE(result.plan.GetSummary().IsExactlyOnce());
 }
 
@@ -88,10 +87,8 @@ TEST(WeightedBlendedOITContractValidation,
     EXPECT_TRUE(result.plan.HasRequiredCapabilityFailure());
     EXPECT_EQ(RVX::TranslucencyFramePlanCode::RequiredCapabilityUnavailable,
               result.code);
-    EXPECT_EQ(0u, result.plan.GetSummary().GetItemCount(
-                      RVX::TranslucencyRoute::SortedRefraction));
-    EXPECT_EQ(3u, result.plan.GetSummary().GetItemCount(
-                      RVX::TranslucencyRoute::Unsupported));
+    EXPECT_EQ(1u, result.plan.GetSummary().GetItemCount(RVX::TranslucencyRoute::SortedRefraction));
+    EXPECT_EQ(2u, result.plan.GetSummary().GetItemCount(RVX::TranslucencyRoute::Unsupported));
 }
 
 TEST(WeightedBlendedOITContractValidation,

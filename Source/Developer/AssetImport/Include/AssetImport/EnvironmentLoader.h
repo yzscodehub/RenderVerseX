@@ -21,6 +21,9 @@ namespace RVX::Resource
         HDRIBLQualityProfile quality = HDRIBLQualityProfile::Default;
         float32 exposure = 1.0f;
         bool applyGamma = false;
+        /// Limits the brightness of a single texel, so that a sun in the image does not
+        /// light the scene a second time. Zero keeps the image as it is.
+        float32 maxRadiance = 0.0f;
     };
 
     /**

@@ -368,6 +368,27 @@ void RemoveLight(EcsFrozenSceneBridgeOutput& output)
 }
 } // namespace
 
+TEST(EcsFrameExtractionValidation, SkyWithoutLightingTexturesIsRenderedWithoutAnEnvironment)
+{
+    TestAssetResolver resolver = MakeResolver();
+    EcsFrameExtractor extractor;
+    auto source = MakeBridgeOutput(ECS::SceneRuntimeId{82}, 1, false, true);
+    source.skyboxes.front().contributesToLighting = true;
+    const auto plain = extractor.Extract(MakeInput(resolver, 1), source);
+    ASSERT_TRUE(plain.IsComplete());
+    ASSERT_NE(plain.sceneUpdate, nullptr);
+    EXPECT_FALSE(plain.sceneUpdate->environment.has_value());
+    ASSERT_TRUE(extractor.ResolveLastPublication(EcsFramePublicationDisposition::Accepted));
+
+    // One texture alone means that the others are missing or still loading.
+    source = MakeBridgeOutput(ECS::SceneRuntimeId{82}, 2, false, true);
+    source.skyboxes.front().contributesToLighting = true;
+    source.skyboxes.front().irradianceAssetId = {301};
+    resolver.handles[301] = {11, 1};
+    EXPECT_EQ(extractor.Extract(MakeInput(resolver, 2), source).code,
+              EcsFrameExtractionResultCode::RequiredAssetUnresolved);
+}
+
 TEST(EcsFrameExtractionValidation, LocalIrradianceRequiresResolutionAndTracksGenerationIndependentlyOfQuality)
 {
     TestAssetResolver resolver = MakeResolver();

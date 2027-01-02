@@ -371,8 +371,9 @@ std::optional<EcsRenderFramePipelineResult> EcsRenderRuntimeComposition::Tick(
         if (m_stats.publicationRejected == 1 || m_stats.publicationRejected % 100 == 0)
             if (Log::GetCoreLogger())
             {
-                RVX_CORE_DEBUG("ECS source publication rejected: sequence={}, pipelineCode={}, extractionCode={}",
-                               input.sequence, static_cast<uint32>(result.code), static_cast<uint32>(result.extractionCode));
+                RVX_CORE_WARN("Frame {} was not rendered, {} in total: pipelineCode={}, extractionCode={}",
+                              input.sequence, m_stats.publicationRejected, static_cast<uint32>(result.code),
+                              static_cast<uint32>(result.extractionCode));
             }
     }
     return result;
