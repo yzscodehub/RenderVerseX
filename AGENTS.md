@@ -25,5 +25,5 @@ Set `VCPKG_ROOT` first.
 - Style, size limits, tests and commits: CONTRIBUTING.md.
 - Design and status: Docs/README.md. Decisions: Docs/decisions/. Current work: Docs/roadmap.md.
 - Docs are in Chinese. Code, comments and commit messages are in English.
-- Experiments live in `lab/<topic>` branches, not on master.
+- Work on `develop`, one feature per commit. Each commit builds. Experiments live in `lab/<topic>`.
 - Removed modules and old documents are in the tag `archive/full-engine-2027-01`.

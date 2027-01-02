@@ -36,7 +36,9 @@
 
 ## 提交
 
-- 从 `master` 新建分支，一个 PR 只做一个主题，一个提交只做一件事。
+- 日常开发都在 `develop` 分支，一个提交只做一个功能点。实验除外，见“测试”一节。
+- 每个提交都要能编译，并且不新增失败的测试。
+- 路线图上每完成一步，就用一个 PR 合进 `master`，然后继续在 `develop` 上开发。
 - 提交信息写成 `type(scope): subject`，例如 `fix(render): keep depth state after clears`。
 
 ## 文档
