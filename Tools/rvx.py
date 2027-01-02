@@ -32,6 +32,8 @@ BASELINE = OUT / "baseline"
 # Lanes in the first group need no GPU and run side by side. Native tests compile shaders on all
 # cores, so they get the machine for themselves. Those that open a window take turns on a CTest lock.
 LANE_GROUPS = ((("unit", 8), ("integration", 6), ("architecture", 3)), (("native", 4),))
+# Compilers that run at once over all projects. Most projects are tests with a single file.
+COMPILERS = max(2, (os.cpu_count() or 4) - 2)
 FIXED_DELTA = "0.0166666666666667"
 
 
@@ -56,11 +58,12 @@ def build(config: str, targets: list[str]) -> bool:
     with log.open("wb") as stream:
         code = subprocess.run(
             ["cmake", "--build", "--preset", preset(config), "--target", *targets, "--",
-             "-m:2", "-p:CL_MPCount=6", "-nologo", "-v:m"],
+             "-m:12", "-p:UseMultiToolTask=true", "-p:EnforceProcessCountAcrossBuilds=true",
+             f"-p:CL_MPCount={COMPILERS}", "-nologo", "-v:m"],
             cwd=ROOT, stdout=stream, stderr=subprocess.STDOUT).returncode
     print(f"build: {'ok' if code == 0 else 'FAILED'} in {time.monotonic() - start:.0f} s")
     if code:
-        errors = [line for line in log.read_text(encoding="utf-8", errors="replace").splitlines()
+        errors = [line for line in log.read_text(errors="replace").splitlines()
                   if "error " in line or "error:" in line]
         print("\n".join(f"  {line.strip()[:240]}" for line in dict.fromkeys(errors[:20])))
     return code == 0
@@ -299,7 +302,7 @@ def main() -> int:
     parser.add_argument("--fix", action="store_true", help="let 'lint' format the changed lines")
     parser.add_argument("--tidy", action="store_true", help="let 'lint' also run clang-tidy, takes a minute or two")
     options = parser.parse_args()
-    targets = ["RVXValidationAll", "RenderVerseSamplesCooked", "RVXCook"]
+    targets = ["RVXValidationAll", "RenderVerseViewer", "RenderVerseSamplesCooked", "RVXCook"]
     if options.command == "baseline":
         return accept_baseline(options.known_failures)
     if options.command == "lint":
