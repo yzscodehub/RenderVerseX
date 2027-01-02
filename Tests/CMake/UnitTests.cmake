@@ -281,15 +281,6 @@ rvx_add_gtest(
 )
 
 rvx_add_gtest(
-    NAME EcsPhysicsValidation
-    LANE unit
-    SOURCES EcsPhysicsValidation/main.cpp
-    LIBS RVX::PhysicsSceneAdapters
-    TAGS subsystem.scene subsystem.ecs subsystem.physics
-    TIMEOUT 30
-)
-
-rvx_add_gtest(
     NAME EcsAnimationValidation
     LANE unit
     SOURCES EcsAnimationValidation/main.cpp
@@ -314,7 +305,6 @@ rvx_add_gtest(
     LIBS
         RVX::AnimationSceneAdapters
         RVX::Engine
-        RVX::PhysicsSceneAdapters
         RVX::ResourceSceneAdapters
     INCLUDES
         ${CMAKE_SOURCE_DIR}/Source/Runtime/Engine/Private/ECS
@@ -1540,7 +1530,6 @@ if(TARGET RVX_Gfx24SampleScenarios)
         RVX_ECS
         RVX_Geometry
         Particle
-        RVX_Physics
         RVX_RenderContracts
         RVX_ResourceRuntime
         RVX_ResourceSceneAdapters

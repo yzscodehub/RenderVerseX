@@ -10,7 +10,6 @@
 | 场景与 ECS | Scene、ECS、World | 可用 |
 | 骨骼动画 | Animation | 可用 |
 | 资源与着色器烘焙 | ResourceRuntime、ShaderRuntime | 可用 |
-| 物理 | Physics | 内置实现可用，计划移出 |
 | 粒子 | Particle | 部分可用：和玻璃的先后顺序不对 |
 | 水 | Water | 部分可用 |
 | 植被、河流 | Nature | 部分可用 |

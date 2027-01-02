@@ -39,15 +39,6 @@ namespace
                diagnostics.retiringCount == 0 && diagnostics.recyclableCount == 0;
     }
 
-    [[nodiscard]] bool IsPhysicsDrained(
-        const PhysicsSceneAdapters::PhysicsEcsBridgeDiagnosticsSnapshot& bridge,
-        const Physics::PhysicsRuntimeDiagnosticsSnapshot& physics)
-    {
-        return bridge.activeBodyCount == 0 && bridge.pendingCleanupCount == 0 &&
-               physics.staticBodyCount == 0 && physics.dynamicBodyCount == 0 &&
-               physics.kinematicBodyCount == 0 && physics.colliderCount == 0;
-    }
-
     [[nodiscard]] bool IsAnimationDrained(
         const AnimationSceneAdapters::AnimationEcsBridgeDiagnosticsSnapshot& diagnostics)
     {
@@ -125,18 +116,6 @@ bool WorldEcsRuntimeComposition::Initialize()
 
     try
     {
-        if (m_options.enablePhysics)
-        {
-            Physics::PhysicsWorldConfig config = m_options.physicsConfig;
-            config.backend = Physics::PhysicsBackendType::BuiltIn;
-            if (!m_physicsWorld.Initialize(config))
-            {
-                RollBackInitialization("Built-in PhysicsWorld initialization failed.");
-                return false;
-            }
-            m_physicsBridge = std::make_unique<PhysicsSceneAdapters::PhysicsEcsBridge>(
-                m_runtime, m_physicsWorld);
-        }
         if (m_options.enableAnimation)
         {
             AnimationSceneAdapters::AnimationEcsPoseEvaluator animationEvaluator =
@@ -162,18 +141,6 @@ bool WorldEcsRuntimeComposition::Initialize()
             m_animationBridge = std::make_unique<AnimationSceneAdapters::AnimationEcsBridge>(
                 m_runtime,
                 std::move(animationEvaluator),
-                [this](ECS::SceneRuntimeId sceneRuntimeId,
-                       ECS::EntityHandle entity,
-                       uint64 packedPhysicsBody) noexcept
-                {
-                    if (m_physicsBridge == nullptr)
-                    {
-                        return false;
-                    }
-                    const Physics::BodyHandle body =
-                        m_physicsBridge->FindBody(sceneRuntimeId, entity);
-                    return body.IsValid() && body.GetPackedValue() == packedPhysicsBody;
-                },
                 std::move(animationCleanup));
         }
         if (m_options.particleGateway != nullptr)
@@ -252,16 +219,9 @@ WorldEcsRuntimeCompositionTickResult WorldEcsRuntimeComposition::Tick(
         SetDiagnostic("Shared animation asset service did not update the exact ECS Scene before tick.");
         return result;
     }
-    const uint64 physicsBefore = m_physicsWorld.GetFixedStepSequence();
     result.scene = m_runtime.Tick(request.sceneTick);
-    // A later processor in the same phase can fail after PhysicsWorld already
-    // advanced. Use the actual world counter, not just the phase's return code.
-    // With physics disabled, crossing the logical simulation phase commits time.
-    const uint64 advanced = m_physicsBridge
-        ? m_physicsWorld.GetFixedStepSequence() - physicsBefore
-        : result.scene.fixedSimulationPhasesCompleted;
-    result.fixedStepsConsumed = static_cast<uint32>(
-        std::min<uint64>(advanced, result.scene.fixedStepsExecuted));
+    // Time has passed once the simulation phase is over, even if a later processor fails.
+    result.fixedStepsConsumed = result.scene.fixedSimulationPhasesCompleted;
     if (!result.scene.succeeded && result.fixedStepsConsumed < result.scene.fixedStepsExecuted)
     {
         // Do not re-evaluate a pose or discard an exact intent that was
@@ -269,10 +229,6 @@ WorldEcsRuntimeCompositionTickResult WorldEcsRuntimeComposition::Tick(
         if (m_animationBridge)
         {
             m_animationBridge->RetainUnadvancedFixedStep(result.scene.lastFixedStepSequence);
-        }
-        if (m_physicsBridge)
-        {
-            m_physicsBridge->RetainUnadvancedFixedStep(result.scene.lastFixedStepSequence);
         }
     }
     m_lastRequestedFixedStepCount = request.sceneTick.fixedStepCount;
@@ -554,85 +510,6 @@ WorldEcsRuntimeComposition::PrepareCompatibleAnimationBinding(
     return result;
 }
 
-WorldEcsAnimationPhysicsBindingResult
-WorldEcsRuntimeComposition::BindAnimationRootMotionPhysics(
-    SceneECS::SceneEntityRef targetEntity)
-{
-    WorldEcsAnimationPhysicsBindingResult result;
-    if (!m_initialized || m_shutdownBegun || m_physicsBridge == nullptr ||
-        m_animationBridge == nullptr)
-    {
-        result.code = WorldEcsAnimationPhysicsBindingCode::ServiceUnavailable;
-        result.diagnostic =
-            "Animation-to-Physics binding requires an active ECS World composition.";
-        return result;
-    }
-
-    const ECS::SceneRuntimeId sceneRuntimeId = m_runtime.GetSceneRuntimeId();
-    if (!targetEntity.IsValid() || targetEntity.sceneRuntimeId != sceneRuntimeId)
-    {
-        result.code = WorldEcsAnimationPhysicsBindingCode::ForeignScene;
-        result.diagnostic =
-            "Animation-to-Physics binding rejected a foreign Scene identity.";
-        return result;
-    }
-
-    const SceneECS::EntityLifecycleState* const lifecycle =
-        m_runtime.GetRegistry().TryGet<SceneECS::EntityLifecycleState>(targetEntity.entity);
-    if (m_runtime.GetEntityRef(targetEntity.entity) != targetEntity || lifecycle == nullptr ||
-        lifecycle->phase != SceneECS::EntityLifecyclePhase::Alive)
-    {
-        result.code = WorldEcsAnimationPhysicsBindingCode::InvalidEntity;
-        result.diagnostic =
-            "Animation-to-Physics binding rejected a stale or non-Alive entity.";
-        return result;
-    }
-
-    const Physics::BodyHandle body =
-        m_physicsBridge->FindBody(sceneRuntimeId, targetEntity.entity);
-    if (!body.IsValid())
-    {
-        result.code = WorldEcsAnimationPhysicsBindingCode::PhysicsBodyUnavailable;
-        result.diagnostic =
-            "Animation-to-Physics binding is waiting for an active ECS Physics body.";
-        return result;
-    }
-
-    const AnimationSceneAdapters::AnimationRootMotionPhysicsBindingResult bridgeResult =
-        m_animationBridge->BindRootMotionPhysicsBody(
-            sceneRuntimeId, targetEntity.entity, body.GetPackedValue());
-    switch (bridgeResult)
-    {
-    case AnimationSceneAdapters::AnimationRootMotionPhysicsBindingResult::Applied:
-        result.code = WorldEcsAnimationPhysicsBindingCode::Applied;
-        result.diagnostic = "Animation root motion is bound to the entity's exact Physics body.";
-        return result;
-    case AnimationSceneAdapters::AnimationRootMotionPhysicsBindingResult::ForeignScene:
-        result.code = WorldEcsAnimationPhysicsBindingCode::ForeignScene;
-        result.diagnostic = "Animation bridge rejected the Scene identity.";
-        return result;
-    case AnimationSceneAdapters::AnimationRootMotionPhysicsBindingResult::InvalidEntity:
-        result.code = WorldEcsAnimationPhysicsBindingCode::InvalidEntity;
-        result.diagnostic = "Animation bridge rejected the entity generation.";
-        return result;
-    case AnimationSceneAdapters::AnimationRootMotionPhysicsBindingResult::InvalidPhysicsHandle:
-        result.code = WorldEcsAnimationPhysicsBindingCode::PhysicsBodyUnavailable;
-        result.diagnostic = "Physics body generation changed before the binding was applied.";
-        return result;
-    case AnimationSceneAdapters::AnimationRootMotionPhysicsBindingResult::AnimationEntityNotBound:
-        result.code = WorldEcsAnimationPhysicsBindingCode::AnimationBindingUnavailable;
-        result.diagnostic =
-            "Animation bridge has not reconciled an active binding for the entity.";
-        return result;
-    case AnimationSceneAdapters::AnimationRootMotionPhysicsBindingResult::PhysicsValidationUnavailable:
-    case AnimationSceneAdapters::AnimationRootMotionPhysicsBindingResult::BindingMismatch:
-    default:
-        result.code = WorldEcsAnimationPhysicsBindingCode::Rejected;
-        result.diagnostic = "Animation bridge rejected the exact Physics binding proof.";
-        return result;
-    }
-}
-
 WorldEcsRuntimeServicesDiagnostics
 WorldEcsRuntimeComposition::GetRuntimeDiagnostics() const
 {
@@ -646,38 +523,10 @@ WorldEcsRuntimeComposition::GetRuntimeDiagnostics() const
     diagnostics.sceneRuntimeId = m_runtime.GetSceneRuntimeId().GetValue();
     diagnostics.sceneFrameSequence = composition.scene.frameSequence;
     diagnostics.sceneFixedStepSequence = composition.scene.fixedStepSequence;
-    diagnostics.physicsFixedStepSequence = composition.physics.fixedStepSequence;
     diagnostics.requestedFixedStepCount = m_requestedFixedStepCount;
     diagnostics.executedFixedStepCount = m_executedFixedStepCount;
     diagnostics.lastRequestedFixedStepCount = m_lastRequestedFixedStepCount;
     diagnostics.lastExecutedFixedStepCount = m_lastExecutedFixedStepCount;
-    diagnostics.physicsInitialized = composition.physicsInitialized;
-    diagnostics.requestedPhysicsBackend = m_physicsWorld.GetRequestedBackendType();
-    diagnostics.activePhysicsBackend = m_physicsWorld.GetActiveBackendType();
-    diagnostics.physicsBackendFallbackActive = m_physicsWorld.IsBackendFallbackActive();
-    diagnostics.physicsBridgeBindingSideTableEntryCount =
-        static_cast<uint32>(composition.physicsBridge.bindings.size());
-    diagnostics.activePhysicsBodyCount = composition.physicsBridge.activeBodyCount;
-    diagnostics.pendingPhysicsBridgeCleanupCount = composition.physicsBridge.pendingCleanupCount;
-    diagnostics.staticPhysicsBodyCount = static_cast<uint32>(composition.physics.staticBodyCount);
-    diagnostics.dynamicPhysicsBodyCount = static_cast<uint32>(composition.physics.dynamicBodyCount);
-    diagnostics.kinematicPhysicsBodyCount =
-        static_cast<uint32>(composition.physics.kinematicBodyCount);
-    diagnostics.physicsColliderCount = static_cast<uint32>(composition.physics.colliderCount);
-    diagnostics.physicsBridgeStructuralContinuityLossCount =
-        composition.physicsBridge.structuralContinuityLossCount;
-    diagnostics.physicsBridgeCleanupContinuityLossCount =
-        composition.physicsBridge.cleanupContinuityLossCount;
-    diagnostics.physicsBridgeAuthoritativeReconcileCount =
-        composition.physicsBridge.authoritativeReconcileCount;
-    diagnostics.physicsRootMotionAppliedCount =
-        composition.physicsBridge.rootMotionAppliedCount;
-    diagnostics.physicsRootMotionRejectedCount =
-        composition.physicsBridge.rootMotionRejectedCount;
-    diagnostics.physicsRootMotionReplayCount =
-        composition.physicsBridge.rootMotionReplayCount;
-    diagnostics.physicsRootMotionGapCount =
-        composition.physicsBridge.rootMotionGapCount;
     diagnostics.animationBridgeAvailable = m_animationBridge != nullptr;
     diagnostics.animationBindingSideTableEntryCount =
         static_cast<uint32>(composition.animationBridge.bindings.size());
@@ -688,12 +537,6 @@ WorldEcsRuntimeComposition::GetRuntimeDiagnostics() const
         composition.animationBridge.fixedEvaluationCount;
     diagnostics.animationRejectedEvaluationCount =
         composition.animationBridge.rejectedEvaluationCount;
-    diagnostics.animationRootMotionPublicationCount =
-        composition.animationBridge.rootMotionPublicationCount;
-    diagnostics.animationRootMotionReplayCount =
-        composition.animationBridge.rootMotionReplayCount;
-    diagnostics.animationRootMotionGapCount =
-        composition.animationBridge.rootMotionGapCount;
     diagnostics.resourceAnimationEvaluatorAvailable =
         composition.resourceAnimationEvaluator.has_value();
     diagnostics.resourceAnimationPlaybackSideTableEntryCount =
@@ -894,15 +737,9 @@ WorldEcsRuntimeCompositionDiagnostics WorldEcsRuntimeComposition::GetDiagnostics
     diagnostics.shutdownBegun = m_shutdownBegun;
     diagnostics.shutdownComplete = m_shutdownComplete;
     diagnostics.processorsCleared = m_processorsCleared;
-    diagnostics.physicsInitialized = m_physicsWorld.IsInitialized();
     diagnostics.trackedModelRequestCount = static_cast<uint32>(m_modelHandles.size());
     diagnostics.trackedEnvironmentRequestCount = static_cast<uint32>(m_environmentHandles.size());
     diagnostics.scene = m_runtime.GetDiagnosticsSnapshot();
-    diagnostics.physics = m_physicsWorld.GetRuntimeDiagnosticsSnapshot();
-    if (m_physicsBridge != nullptr)
-    {
-        diagnostics.physicsBridge = m_physicsBridge->GetDiagnosticsSnapshot();
-    }
     if (m_animationBridge != nullptr)
     {
         diagnostics.animationBridge = m_animationBridge->GetDiagnosticsSnapshot();
@@ -953,8 +790,7 @@ bool WorldEcsRuntimeComposition::RegisterProcessors(SceneECS::CleanupDomainMask&
         consumers |= ToCleanupDomainMask(domain);
         return true;
     };
-    return registerBridge(m_physicsBridge, CleanupDomain::Physics) &&
-        registerBridge(m_animationBridge, CleanupDomain::Animation) &&
+    return registerBridge(m_animationBridge, CleanupDomain::Animation) &&
         registerBridge(m_particleBridge, CleanupDomain::ParticleFeature) &&
         registerBridge(m_waterBridge, CleanupDomain::WaterFeature);
 }
@@ -968,8 +804,6 @@ void WorldEcsRuntimeComposition::RollBackInitialization(std::string diagnostic) 
     m_waterBridge.reset();
     m_particleBridge.reset();
     m_animationBridge.reset();
-    m_physicsBridge.reset();
-    m_physicsWorld.Shutdown();
     m_initialized = false;
     m_processorsCleared = processorsRemoved;
     if (!processorsRemoved)
@@ -1155,9 +989,6 @@ bool WorldEcsRuntimeComposition::IsShutdownDrained() noexcept
     const SceneECS::SceneEcsDiagnosticsSnapshot scene = m_runtime.GetDiagnosticsSnapshot();
     const bool genericDrained =
         m_genericRetirement != nullptr && m_genericRetirement->PrepareForShutdown();
-    const bool physicsDrained = m_physicsBridge == nullptr ||
-                                IsPhysicsDrained(m_physicsBridge->GetDiagnosticsSnapshot(),
-                                                 m_physicsWorld.GetRuntimeDiagnosticsSnapshot());
     const bool animationDrained = m_animationBridge == nullptr ||
                                   IsAnimationDrained(m_animationBridge->GetDiagnosticsSnapshot());
     const bool particleDrained = m_particleBridge == nullptr ||
@@ -1187,11 +1018,6 @@ bool WorldEcsRuntimeComposition::IsShutdownDrained() noexcept
     if (!genericDrained)
     {
         SetDiagnostic("Generic Render retirement has not completed an empty owner-thread cleanup run.");
-        return false;
-    }
-    if (!physicsDrained)
-    {
-        SetDiagnostic("Physics ECS bridge or BuiltIn PhysicsWorld remains active during shutdown drain.");
         return false;
     }
     if (!animationDrained)
@@ -1250,8 +1076,6 @@ bool WorldEcsRuntimeComposition::ReleaseRuntimeStateAfterDrain() noexcept
             m_runtime.GetSceneRuntimeId()));
     }
     m_animationBridge.reset();
-    m_physicsBridge.reset();
-    m_physicsWorld.Shutdown();
     m_modelHandles.clear();
     m_environmentHandles.clear();
     m_animationAssetRequests.clear();

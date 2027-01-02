@@ -36,11 +36,8 @@ namespace RVX::SceneECS
 {
     class SceneEcsRuntime;
     class SceneSpawnTransaction;
-    struct Collider;
     struct Light;
     struct Mesh;
-    struct PhysicsBodyState;
-    struct RigidBody;
     struct Skybox;
 }
 
@@ -181,10 +178,7 @@ namespace RVX::SceneECS
         constexpr void VisitCleanupFragments(Visitor&& visit)
         {
             constexpr auto RVX_RENDER_DOMAIN = ToCleanupDomainMask(CleanupDomain::Render);
-            visit.template operator()<RigidBody, Collider, PhysicsBodyState>(
-                ToCleanupDomainMask(CleanupDomain::Physics));
-            visit.template operator()<AnimationSkeletonBinding, SkinnedMeshBinding,
-                                      Animator, AnimationPoseState, RootMotionIntent>(
+            visit.template operator()<AnimationSkeletonBinding, SkinnedMeshBinding, Animator, AnimationPoseState>(
                 ToCleanupDomainMask(CleanupDomain::Animation));
             visit.template operator()<ParticleRuntimeTag>(
                 ToCleanupDomainMask(CleanupDomain::ParticleFeature) | RVX_RENDER_DOMAIN);
@@ -684,9 +678,9 @@ namespace RVX::SceneECS
         uint32 fixedStepsExecuted = 0;
         std::array<SceneCommandBarrierExecution, RVX_SCENE_COMMAND_BARRIER_COUNT> commandBarriers{};
         TransformResolveStats beginSimulationTransforms;
-        /** @brief Resolve after root motion and before SceneToPhysics. */
-        TransformResolveStats prePhysicsFixedTransforms;
-        /** @brief Resolve after PhysicsToScene and before FixedTransformResolve processors. */
+        /** @brief Resolve before FixedSimulation, so that it never sees the pose of the previous step. */
+        TransformResolveStats beforeSimulationTransforms;
+        /** @brief Resolve after FixedSimulation and before FixedTransformResolve processors. */
         TransformResolveStats fixedTransforms;
         TransformResolveStats presentationTransforms;
         uint32 synchronizedRenderTransformCount = 0;
@@ -1021,7 +1015,7 @@ namespace RVX::SceneECS
         [[nodiscard]] bool SetLocalTransform(ECS::EntityHandle entity,
                                              const LocalTransform& transform);
         /**
-         * @brief Write a physics-authoritative world pose through hierarchy-local state.
+         * @brief Write an authoritative world pose through hierarchy-local state.
          *
          * This intentionally exposes only a value operation; callers cannot
          * obtain a mutable Registry or TransformHierarchy from the runtime.

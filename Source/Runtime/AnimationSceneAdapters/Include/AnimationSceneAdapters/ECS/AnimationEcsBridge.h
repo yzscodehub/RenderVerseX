@@ -25,18 +25,6 @@ namespace RVX::AnimationSceneAdapters
         ProcessorRegistrationFailed,
     };
 
-    /** @brief Exact result of binding root motion to a physics-owned body value. */
-    enum class AnimationRootMotionPhysicsBindingResult : uint8
-    {
-        Applied = 0,
-        ForeignScene,
-        InvalidEntity,
-        InvalidPhysicsHandle,
-        PhysicsValidationUnavailable,
-        AnimationEntityNotBound,
-        BindingMismatch,
-    };
-
     /** @brief Clock and data supplied to one value-only pose evaluation. */
     struct AnimationEcsEvaluationRequest
     {
@@ -50,37 +38,15 @@ namespace RVX::AnimationSceneAdapters
         uint64 nextPoseSequence = 0;
     };
 
-    /**
-     * @brief Fully staged evaluator output.
-     *
-     * rootMotionSequence is an evaluator-owned source sequence.  The bridge
-     * rejects replay and gaps before publishing RootMotionIntent. Zero selects
-     * the bridge-owned contiguous root-motion publication stream; it is
-     * intentionally independent of pose/palette revisions.
-     */
+    /** @brief Fully staged evaluator output. */
     struct AnimationEcsEvaluatedPose
     {
         std::vector<Mat4> skinningPalette;
-        Vec3 rootMotionTranslation{0.0f};
-        Quat rootMotionRotation{1.0f, 0.0f, 0.0f, 0.0f};
-        uint64 rootMotionSequence = 0;
     };
 
     /** @brief Stateless value evaluator; it receives no Scene runtime object. */
     using AnimationEcsPoseEvaluator = std::function<std::optional<AnimationEcsEvaluatedPose>(
         const AnimationEcsEvaluationRequest&)>;
-
-    /**
-     * @brief Value-only proof that a packed physics handle still belongs to this entity.
-     *
-     * The ECS animation bridge deliberately does not own a PhysicsWorld.  The
-     * owner supplies this proof from the ECS Physics bridge/side table, both
-     * when binding and before each RootMotion publication.
-     */
-    using AnimationEcsPhysicsBindingValidator = std::function<bool(
-        ECS::SceneRuntimeId sceneRuntimeId,
-        ECS::EntityHandle entity,
-        uint64 physicsBodyHandlePacked)>;
 
     /**
      * @brief Releases evaluator-owned state for one exact Scene/entity binding.
@@ -110,9 +76,6 @@ namespace RVX::AnimationSceneAdapters
         ECS::EntityHandle entity = ECS::EntityHandle::Invalid();
         SceneECS::AnimationBindingStatus status = SceneECS::AnimationBindingStatus::Unbound;
         uint64 poseSequence = 0;
-        uint64 publishedRootMotionSequence = 0;
-        uint64 consumedRootMotionSequence = 0;
-        uint64 physicsBodyHandlePacked = 0;
         bool awaitingCleanupAcknowledgement = false;
     };
 
@@ -130,11 +93,6 @@ namespace RVX::AnimationSceneAdapters
         uint64 variableEvaluationCount = 0;
         uint64 fixedEvaluationCount = 0;
         uint64 rejectedEvaluationCount = 0;
-        uint64 rootMotionReplayCount = 0;
-        uint64 rootMotionGapCount = 0;
-        /** @brief Pending intents observed from a superseded exact physics-body epoch. */
-        uint64 rootMotionSupersededEpochCount = 0;
-        uint64 rootMotionPublicationCount = 0;
         std::vector<AnimationEcsBindingDiagnostic> bindings;
     };
 
@@ -150,7 +108,6 @@ namespace RVX::AnimationSceneAdapters
     public:
         explicit AnimationEcsBridge(SceneECS::SceneEcsRuntime& runtime,
                                     AnimationEcsPoseEvaluator evaluator = {},
-                                    AnimationEcsPhysicsBindingValidator physicsBindingValidator = {},
                                     AnimationEcsCleanupCallback cleanupCallback = {});
         ~AnimationEcsBridge();
 
@@ -162,24 +119,6 @@ namespace RVX::AnimationSceneAdapters
         [[nodiscard]] AnimationEcsBridgeRegistrationResult RegisterProcessors();
         [[nodiscard]] bool IsRegistered() const;
         [[nodiscard]] ECS::SceneRuntimeId GetSceneRuntimeId() const;
-
-        /**
-         * @brief Bind an already reconciled animation entity to an exact packed physics body handle.
-         *
-         * The caller obtains this packed value from the ECS Physics bridge.
-         * This operation requires the bridge to have received a validator at
-         * construction.  The downstream SceneToPhysics consumer repeats the
-         * same exact-handle proof before applying an intent.
-         */
-        [[nodiscard]] AnimationRootMotionPhysicsBindingResult BindRootMotionPhysicsBody(
-            ECS::SceneRuntimeId sceneRuntimeId,
-            ECS::EntityHandle entity,
-            uint64 physicsBodyHandlePacked);
-        /** @brief Clear only the exact generation-safe body relation previously bound. */
-        [[nodiscard]] AnimationRootMotionPhysicsBindingResult UnbindRootMotionPhysicsBody(
-            ECS::SceneRuntimeId sceneRuntimeId,
-            ECS::EntityHandle entity,
-            uint64 expectedPhysicsBodyHandlePacked);
 
         /** @brief Copy the latest atomically committed palette only for this Scene identity. */
         [[nodiscard]] std::optional<AnimationEcsPoseSnapshot> GetPoseSnapshot(

@@ -2,7 +2,6 @@
 
 #include "ECS/Query.h"
 #include "Scene/ECS/AnimationFragments.h"
-#include "Scene/ECS/PhysicsFragments.h"
 #include "Scene/ECS/RenderFragments.h"
 #include "Scene/ECS/RetirementFragments.h"
 
@@ -699,45 +698,22 @@ SceneEcsTickResult SceneEcsRuntime::Tick(const SceneEcsTickRequest& request)
                       ECS::ProcessorStepMode::Fixed,
                       request.fixedDeltaSeconds,
                       m_frameSequence,
-                      fixedStepSequence) ||
-            !runPhase(ECS::ProcessorPhase::RootMotion,
-                      ECS::ProcessorStepMode::Fixed,
-                      request.fixedDeltaSeconds,
-                      m_frameSequence,
                       fixedStepSequence))
         {
             return result;
         }
 
-        // Root motion and kinematic intent are expressed in Scene fragments.
-        // Resolve them before handing transforms to physics so fixed consumers
-        // never see the previous substep's world pose.
-        result.prePhysicsFixedTransforms =
-            m_transformHierarchy.ResolveSimulationTransformsForTick(true);
-        if (!runPhase(ECS::ProcessorPhase::SceneToPhysics,
-                      ECS::ProcessorStepMode::Fixed,
-                      request.fixedDeltaSeconds,
-                      m_frameSequence,
-                      fixedStepSequence) ||
-            !runPhase(ECS::ProcessorPhase::PhysicsSimulation,
-                      ECS::ProcessorStepMode::Fixed,
-                      request.fixedDeltaSeconds,
-                      m_frameSequence,
-                      fixedStepSequence))
+        // Resolve transforms first, so the simulation never sees the world pose
+        // of the previous step.
+        result.beforeSimulationTransforms = m_transformHierarchy.ResolveSimulationTransformsForTick(true);
+        if (!runPhase(ECS::ProcessorPhase::FixedSimulation, ECS::ProcessorStepMode::Fixed, request.fixedDeltaSeconds,
+                      m_frameSequence, fixedStepSequence))
         {
             return result;
         }
         ++result.fixedSimulationPhasesCompleted;
-        if (!runPhase(ECS::ProcessorPhase::PhysicsToScene,
-                      ECS::ProcessorStepMode::Fixed,
-                      request.fixedDeltaSeconds,
-                      m_frameSequence,
-                      fixedStepSequence))
-        {
-            return result;
-        }
 
-        // Transform resolve belongs to this fixed phase, after physics writes and
+        // Transform resolve belongs to this fixed phase, after the simulation has written and
         // before processors that consume the resolved fixed simulation state.
         result.fixedTransforms =
             m_transformHierarchy.ResolveSimulationTransformsForTick(true);

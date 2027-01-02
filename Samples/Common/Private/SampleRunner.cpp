@@ -909,21 +909,6 @@ namespace
             return HasRequiredGPUCullingQualificationMatch(diagnostics);
         }
 
-        [[nodiscard]] const char* GetPhysicsBackendName(
-            Physics::PhysicsBackendType backend)
-        {
-            switch (backend)
-            {
-                case Physics::PhysicsBackendType::Auto:
-                    return "auto";
-                case Physics::PhysicsBackendType::BuiltIn:
-                    return "built-in";
-                case Physics::PhysicsBackendType::Jolt:
-                    return "jolt";
-            }
-            return "unavailable";
-        }
-
         [[nodiscard]] SampleEcsRuntimeDiagnostics MakeEcsRuntimeDiagnostics(
             const SceneECS::SceneEcsDiagnosticsSnapshot& scene,
             const WorldEcsRuntimeServicesDiagnostics& services)
@@ -952,8 +937,6 @@ namespace
             result.localTransformWriteVersion = scene.localTransformWriteVersion;
             result.renderWorldTransformWriteVersion =
                 scene.renderWorldTransformWriteVersion;
-            result.physicsBodySideTableEntryCount =
-                services.physicsBridgeBindingSideTableEntryCount;
             result.animationBindingSideTableEntryCount =
                 services.animationBindingSideTableEntryCount;
             result.resourceAnimationPlaybackSideTableEntryCount =
@@ -1588,7 +1571,6 @@ namespace
 
         bool RecordRuntimeAssessmentSnapshot(
             FrameworkAssessmentSession& session,
-            bool physicsRequested,
             const AssessmentCheckpoint& checkpoint,
             const SceneECS::SceneEcsRuntime* scene,
             const Resource::IResourceDiagnosticsView* resourceDiagnostics,
@@ -1697,66 +1679,6 @@ namespace
                 AppendUnavailableResourceDiagnosticsMetrics(
                     snapshot,
                     "Resource subsystem diagnostics view is unavailable.");
-            }
-
-            if (!physicsRequested)
-            {
-                // Omitted physics must be observed in a live World. A
-                // missing diagnostics service cannot satisfy the contract.
-                const auto observed = runtimeServices != nullptr
-                    ? runtimeServices->GetRuntimeDiagnostics()
-                    : WorldEcsRuntimeServicesDiagnostics{};
-                constexpr const char* Description =
-                    "The initialized World has no physics runtime or bodies.";
-                if (observed.available && observed.initialized && !observed.physicsInitialized &&
-                    observed.activePhysicsBodyCount == 0 && observed.physicsFixedStepSequence == 0)
-                {
-                    snapshot.metrics.push_back(MakeAssessmentMetric(
-                        "WORLD.PHYSICS_DISABLED", "boolean", Description, true));
-                }
-                else
-                {
-                    snapshot.metrics.push_back(MakeUnavailableAssessmentMetric(
-                        "WORLD.PHYSICS_DISABLED", "boolean", Description,
-                        "No live World diagnostic confirms the requested physics-free configuration."));
-                }
-            }
-            else if (runtimeServices != nullptr)
-            {
-                const WorldEcsRuntimeServicesDiagnostics diagnostics =
-                    runtimeServices->GetRuntimeDiagnostics();
-                if (diagnostics.available && diagnostics.physicsInitialized)
-                {
-                    snapshot.metrics.push_back(MakeAssessmentMetric(
-                        "PHYSICS.BODY_COUNT", "count", "Physics body count.",
-                        static_cast<uint64>(diagnostics.activePhysicsBodyCount)));
-                    snapshot.metrics.push_back(MakeAssessmentMetric(
-                        "PHYSICS.FIXED_STEPS", "count",
-                        "Completed fixed physics steps.",
-                        diagnostics.executedFixedStepCount));
-                }
-                else
-                {
-                    constexpr const char* Reason =
-                        "The ECS Physics runtime is unavailable.";
-                    snapshot.metrics.push_back(MakeUnavailableAssessmentMetric(
-                        "PHYSICS.BODY_COUNT", "count", "Physics body count.",
-                        Reason));
-                    snapshot.metrics.push_back(MakeUnavailableAssessmentMetric(
-                        "PHYSICS.FIXED_STEPS", "count",
-                        "Completed fixed physics steps.", Reason));
-                }
-            }
-            else
-            {
-                constexpr const char* Reason =
-                    "The ECS World runtime service is unavailable.";
-                snapshot.metrics.push_back(MakeUnavailableAssessmentMetric(
-                    "PHYSICS.BODY_COUNT", "count", "Physics body count.",
-                    Reason));
-                snapshot.metrics.push_back(MakeUnavailableAssessmentMetric(
-                    "PHYSICS.FIXED_STEPS", "count",
-                    "Completed fixed physics steps.", Reason));
             }
 
             if (renderDiagnostics != nullptr)
@@ -8316,16 +8238,9 @@ namespace
 
             static_cast<void>(assessmentSession.RecordCheckpoint(
                 AssessmentCheckpoints::EngineBaseline));
-            static_cast<void>(RecordRuntimeAssessmentSnapshot(
-                assessmentSession, worldRequirements.world.features.physics,
-                AssessmentCheckpoints::EngineBaseline,
-                scene,
-                &resourceDiagnosticsView,
-                runtimeServices,
-                &diagnostics,
-                &engine,
-                1,
-                requireGpuTiming));
+            static_cast<void>(RecordRuntimeAssessmentSnapshot(assessmentSession, AssessmentCheckpoints::EngineBaseline,
+                                                              scene, &resourceDiagnosticsView, runtimeServices,
+                                                              &diagnostics, &engine, 1, requireGpuTiming));
 
             Diagnostics::TraceSpan setupSpan = Diagnostics::BeginTraceSpan(
                 startupTraceContext,
@@ -8397,16 +8312,9 @@ namespace
             diagnostics = render->GetDiagnosticsSnapshot();
             static_cast<void>(assessmentSession.RecordCheckpoint(
                 AssessmentCheckpoints::ScenarioSetup));
-            static_cast<void>(RecordRuntimeAssessmentSnapshot(
-                assessmentSession, worldRequirements.world.features.physics,
-                AssessmentCheckpoints::ScenarioSetup,
-                scene,
-                &resourceDiagnosticsView,
-                runtimeServices,
-                &diagnostics,
-                &engine,
-                1,
-                requireGpuTiming));
+            static_cast<void>(RecordRuntimeAssessmentSnapshot(assessmentSession, AssessmentCheckpoints::ScenarioSetup,
+                                                              scene, &resourceDiagnosticsView, runtimeServices,
+                                                              &diagnostics, &engine, 1, requireGpuTiming));
 
             RuntimeFrameDriver frameDriver(engine, *render);
 
@@ -9433,15 +9341,8 @@ namespace
                             static_cast<void>(assessmentSession.RecordCheckpoint(
                                 AssessmentCheckpoints::ScenarioStable));
                             static_cast<void>(RecordRuntimeAssessmentSnapshot(
-                                assessmentSession, worldRequirements.world.features.physics,
-                                AssessmentCheckpoints::ScenarioStable,
-                                scene,
-                                &resourceDiagnosticsView,
-                                runtimeServices,
-                                &diagnostics,
-                                &engine,
-                                1,
-                                requireGpuTiming));
+                                assessmentSession, AssessmentCheckpoints::ScenarioStable, scene,
+                                &resourceDiagnosticsView, runtimeServices, &diagnostics, &engine, 1, requireGpuTiming));
                             assessmentStableRecorded = true;
                         }
 
@@ -11086,15 +10987,8 @@ namespace
                         static_cast<void>(assessmentSession.RecordCheckpoint(
                             AssessmentCheckpoints::ScenarioStable));
                         static_cast<void>(RecordRuntimeAssessmentSnapshot(
-                            assessmentSession, worldRequirements.world.features.physics,
-                            AssessmentCheckpoints::ScenarioStable,
-                            scene,
-                            &resourceDiagnosticsView,
-                            runtimeServices,
-                            &diagnostics,
-                            &engine,
-                            1,
-                            requireGpuTiming));
+                            assessmentSession, AssessmentCheckpoints::ScenarioStable, scene, &resourceDiagnosticsView,
+                            runtimeServices, &diagnostics, &engine, 1, requireGpuTiming));
                         assessmentStableRecorded = true;
                     }
 
@@ -12460,18 +12354,6 @@ namespace
             }
             report.ecsDiagnostics = MakeEcsRuntimeDiagnostics(
                 reportSceneDiagnostics, reportServiceDiagnostics);
-            report.physicsDiagnosticsAvailable =
-                reportServiceDiagnostics.available &&
-                reportServiceDiagnostics.physicsInitialized;
-            if (report.physicsDiagnosticsAvailable)
-            {
-                report.requestedPhysicsBackend = GetPhysicsBackendName(
-                    reportServiceDiagnostics.requestedPhysicsBackend);
-                report.actualPhysicsBackend = GetPhysicsBackendName(
-                    reportServiceDiagnostics.activePhysicsBackend);
-                report.physicsBackendFallbackActive =
-                    reportServiceDiagnostics.physicsBackendFallbackActive;
-            }
             report.diagnostics = options.common.diagnostics;
             report.screenshotPath = options.common.screenshotPath;
             if (primaryAsset != nullptr)
@@ -12583,16 +12465,9 @@ namespace
 
             static_cast<void>(assessmentSession.RecordCheckpoint(
                 AssessmentCheckpoints::TeardownBefore));
-            static_cast<void>(RecordRuntimeAssessmentSnapshot(
-                assessmentSession, worldRequirements.world.features.physics,
-                AssessmentCheckpoints::TeardownBefore,
-                scene,
-                &resourceDiagnosticsView,
-                runtimeServices,
-                &diagnostics,
-                &engine,
-                1,
-                requireGpuTiming));
+            static_cast<void>(RecordRuntimeAssessmentSnapshot(assessmentSession, AssessmentCheckpoints::TeardownBefore,
+                                                              scene, &resourceDiagnosticsView, runtimeServices,
+                                                              &diagnostics, &engine, 1, requireGpuTiming));
 
             // Samples release their exact request refs before the Engine starts
             // the World-owned shutdown protocol.  The presentation camera stays
@@ -12733,15 +12608,8 @@ namespace
             static_cast<void>(assessmentSession.RecordCheckpoint(
                 AssessmentCheckpoints::TeardownSceneComplete));
             static_cast<void>(RecordRuntimeAssessmentSnapshot(
-                assessmentSession, worldRequirements.world.features.physics,
-                AssessmentCheckpoints::TeardownSceneComplete,
-                scene,
-                &resourceDiagnosticsView,
-                runtimeServices,
-                &diagnostics,
-                &engine,
-                1,
-                requireGpuTiming));
+                assessmentSession, AssessmentCheckpoints::TeardownSceneComplete, scene, &resourceDiagnosticsView,
+                runtimeServices, &diagnostics, &engine, 1, requireGpuTiming));
             if (!scopeDrained || !requestsDrained)
             {
                 succeeded = false;
@@ -12846,15 +12714,8 @@ namespace
             static_cast<void>(assessmentSession.RecordCheckpoint(
                 AssessmentCheckpoints::TeardownRenderDrained));
             static_cast<void>(RecordRuntimeAssessmentSnapshot(
-                assessmentSession, worldRequirements.world.features.physics,
-                AssessmentCheckpoints::TeardownRenderDrained,
-                nullptr,
-                &resourceDiagnosticsView,
-                nullptr,
-                &diagnostics,
-                &engine,
-                worldDestroyed ? 0 : 1,
-                requireGpuTiming));
+                assessmentSession, AssessmentCheckpoints::TeardownRenderDrained, nullptr, &resourceDiagnosticsView,
+                nullptr, &diagnostics, &engine, worldDestroyed ? 0 : 1, requireGpuTiming));
             if (diagnostics.lastPresentedFrameSequence == 0)
             {
                 static_cast<void>(assessmentSession.RecordFinding(

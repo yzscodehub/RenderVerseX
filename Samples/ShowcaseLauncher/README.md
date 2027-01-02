@@ -69,10 +69,8 @@ the gallery checks `requestedRenderPath` and `actualRenderPath` in
   incomplete timing, mixed route or tier fallback invalidates the run.
   **Open results** includes `sample.json`, `assessment.json` and
   `benchmark-frames.json` for a successful run.
-- **Validation** keeps Render Quality Lab, Scene Lifecycle, Physics Sandbox
-  and Character Animation. Build the development `RenderVerseSamples` host
-  for the last three fixtures. The original sample IDs remain available to
-  automation outside the gallery.
+- **Validation** keeps Render Quality Lab and Scene Lifecycle. Build the
+  development `RenderVerseSamples` host for Scene Lifecycle.
 
 Lab and benchmark entries reuse the source showcase's local preview and
 cooked package. The preview identifies the scene. The selected bookmark

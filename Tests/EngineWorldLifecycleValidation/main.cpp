@@ -58,6 +58,8 @@ protected:
     void SetUp() override
     {
         EngineConfig config;
+        // A step that is exactly representable, so that no rounding hides an error.
+        config.fixedStepSeconds = 1.0f / 64.0f;
         config.windowWidth = 160;
         config.windowHeight = 96;
         config.jobWorkerCount = 1;
@@ -168,26 +170,21 @@ TEST_F(EngineWorldLifecycleValidation, RepairStepRetainsOnlyUnadvancedTime)
     {
         const char* name;
         ECS::ProcessorPhase fault;
-        bool physics;
         uint32 requested;
         uint32 failAt;
         uint32 consumed;
     };
     constexpr Case cases[] = {
-        {"Before", ECS::ProcessorPhase::BeforeFixedStep, true, 1, 1, 0},
-        {"Second", ECS::ProcessorPhase::BeforeFixedStep, true, 3, 2, 1},
-        {"Writeback", ECS::ProcessorPhase::PhysicsToScene, true, 1, 1, 1},
-        {"Late", ECS::ProcessorPhase::EndFixedStep, true, 3, 2, 2},
-        {"OffBefore", ECS::ProcessorPhase::BeforeFixedStep, false, 1, 1, 0},
-        {"OffAfter", ECS::ProcessorPhase::PhysicsToScene, false, 1, 1, 1},
+        {"Before", ECS::ProcessorPhase::BeforeFixedStep, 1, 1, 0},
+        {"Second", ECS::ProcessorPhase::BeforeFixedStep, 3, 2, 1},
+        {"AfterSimulation", ECS::ProcessorPhase::FixedTransformResolve, 1, 1, 1},
+        {"Late", ECS::ProcessorPhase::EndFixedStep, 3, 2, 2},
     };
     for (const auto& sample : cases)
     {
         SCOPED_TRACE(sample.name);
         WorldConfig config;
         config.name = sample.name;
-        config.physics.fixedTimeStep = dt;
-        config.features.physics = sample.physics;
         config.features.animation = false;
         World* const world = m_engine.CreateWorld(config);
         ASSERT_NE(world, nullptr);
@@ -220,7 +217,6 @@ TEST_F(EngineWorldLifecycleValidation, RepairStepRetainsOnlyUnadvancedTime)
         EXPECT_EQ(failed.lastRequestedFixedStepCount, sample.requested);
         EXPECT_EQ(failed.lastExecutedFixedStepCount, sample.consumed);
         EXPECT_EQ(failed.sceneFixedStepSequence, sample.failAt);
-        EXPECT_EQ(failed.physicsFixedStepSequence, sample.physics ? sample.consumed : 0u);
 
         m_engine.TickWithoutRender(0.0f);
         const auto retry = services->GetRuntimeDiagnostics();
@@ -229,7 +225,6 @@ TEST_F(EngineWorldLifecycleValidation, RepairStepRetainsOnlyUnadvancedTime)
         EXPECT_EQ(retry.lastRequestedFixedStepCount, remaining);
         EXPECT_EQ(retry.lastExecutedFixedStepCount, remaining);
         EXPECT_EQ(retry.sceneFixedStepSequence, sample.failAt + remaining);
-        EXPECT_EQ(retry.physicsFixedStepSequence, sample.physics ? sample.requested : 0u);
 
         m_engine.TickWithoutRender(0.0f);
         EXPECT_EQ(services->GetRuntimeDiagnostics().lastRequestedFixedStepCount, 0u);

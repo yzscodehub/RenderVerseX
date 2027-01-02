@@ -33,7 +33,6 @@ namespace RVX
         General = 0,
         Render,
         Scene,
-        Physics,
         Audio,
         Resource,
         Scripting,
@@ -369,7 +368,6 @@ namespace RVX
         // Thread safety
         mutable std::mutex m_mutex;
     };
-
 } // namespace RVX
 
 // =============================================================================

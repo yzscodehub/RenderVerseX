@@ -10,7 +10,7 @@
  * `Source/Runtime` or `Source/Developer` domain.
  *
  * Engine is the top-level Runtime composition. It owns the ECS World runtime,
- * render extraction/publication, Built-in Physics bridge, cooked Resource
+ * render extraction/publication, cooked Resource
  * manager, and explicitly linked Runtime features. Developer and Shipping
  * compositions construct the move-only Engine dependency bundle outside the
  * Engine module; Engine does not discover source importers or shader compilers

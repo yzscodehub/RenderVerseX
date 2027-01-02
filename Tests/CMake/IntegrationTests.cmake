@@ -128,7 +128,6 @@ rvx_add_gtest(
         RVX::AssetImport
         RVX::Engine
         RVX::AnimationSceneAdapters
-        RVX::PhysicsSceneAdapters
         RVX::ResourceSceneAdapters
     INCLUDES
         ${CMAKE_SOURCE_DIR}/Source/Runtime/Engine/Private/ECS
@@ -416,29 +415,6 @@ rvx_add_gtest(
     INCLUDES
         ${CMAKE_SOURCE_DIR}/Samples/RenderVerseSamples
     TAGS product.samples subsystem.scene
-    TIMEOUT 30
-)
-endif()
-
-if(TARGET RVX_SampleCommon)
-rvx_add_gtest(
-    NAME PhysicsSandboxSampleValidation
-    LANE integration
-    SOURCES
-        PhysicsSandboxSampleValidation/main.cpp
-        ${CMAKE_SOURCE_DIR}/Samples/RenderVerseSamples/Scenes/PhysicsSandboxSample.cpp
-    LIBS
-        RVX::Core
-        RVX::Physics
-        RVX::RenderContracts
-        RVX::ResourceRuntime
-        RVX::ResourceSceneAdapters
-        RVX::SampleCommon
-        RVX::Scene
-        RVX::World
-    INCLUDES
-        ${CMAKE_SOURCE_DIR}/Samples/RenderVerseSamples
-    TAGS product.samples subsystem.physics
     TIMEOUT 30
 )
 endif()

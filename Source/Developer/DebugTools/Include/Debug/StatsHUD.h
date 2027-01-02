@@ -78,20 +78,20 @@ namespace RVX
 
     /**
      * @brief Runtime statistics HUD
-     * 
+     *
      * Usage:
      * @code
      * // Initialize
      * StatsHUD::Get().Initialize();
-     * 
+     *
      * // Register custom stats
-     * PhysicsWorld& physicsWorld = GetInjectedPhysicsWorld();
-     * StatsHUD::Get().RegisterStat("Physics", "RigidBodies", "count",
-     *     [&physicsWorld]() { return physicsWorld.GetBodyCount(); });
-     * 
+     * Resource::ResourceSubsystem& resources = GetResources();
+     * StatsHUD::Get().RegisterStat("Resources", "Pending", "count",
+     *     [&resources]() { return resources.GetPendingCount(); });
+     *
      * // Each frame
      * StatsHUD::Get().Update(deltaTime);
-     * 
+     *
      * // Get display lines
      * auto lines = StatsHUD::Get().GetDisplayLines();
      * @endcode

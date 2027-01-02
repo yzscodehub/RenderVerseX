@@ -6231,15 +6231,10 @@ namespace
         report.renderPath = "gpu-driven";
         report.requestedRenderPath = "gpu-driven";
         report.actualRenderPath = "gpu-driven";
-        report.requestedPhysicsBackend = "auto";
-        report.actualPhysicsBackend = "built-in";
-        report.physicsBackendFallbackActive = false;
-        report.physicsDiagnosticsAvailable = true;
         report.ecsDiagnostics.available = true;
         report.ecsDiagnostics.sceneRuntimeId = 71;
         report.ecsDiagnostics.sceneSnapshotRevision = 19;
         report.ecsDiagnostics.entityCount = 4;
-        report.ecsDiagnostics.physicsBodySideTableEntryCount = 2;
         report.ecsDiagnostics.legacyFallbackCount = 0;
         report.enabledFeatures = {"RHI", "RenderGraph"};
         report.unsupportedFeatures = {"ScreenshotCapture"};
@@ -6461,21 +6456,11 @@ namespace
                   std::string::npos);
         EXPECT_NE(json.find("\"capturedTier\": \"IndirectGrouped\""),
                   std::string::npos);
-        EXPECT_NE(json.find("\"requestedPhysicsBackend\": \"auto\""),
-                  std::string::npos);
-        EXPECT_NE(json.find("\"actualPhysicsBackend\": \"built-in\""),
-                  std::string::npos);
-        EXPECT_NE(json.find("\"physicsBackendFallbackActive\": false"),
-                  std::string::npos);
-        EXPECT_NE(json.find("\"physicsDiagnosticsAvailable\": true"),
-                  std::string::npos);
         EXPECT_NE(json.find("\"ecsDiagnostics\": {"), std::string::npos);
         EXPECT_NE(json.find("\"sceneRuntimeId\": 71"), std::string::npos);
         EXPECT_NE(json.find("\"sceneSnapshotRevision\": 19"),
                   std::string::npos);
         EXPECT_NE(json.find("\"entityCount\": 4"), std::string::npos);
-        EXPECT_NE(json.find("\"physicsBodySideTableEntryCount\": 2"),
-                  std::string::npos);
         EXPECT_NE(json.find("\"legacyFallbackCount\": 0"),
                   std::string::npos);
         EXPECT_NE(json.find("\"enabledFeatures\": [\"RHI\", \"RenderGraph\"]"),
@@ -6663,10 +6648,6 @@ namespace
         EXPECT_EQ(report.renderPath, "auto");
         EXPECT_EQ(report.requestedRenderPath, "auto");
         EXPECT_EQ(report.actualRenderPath, "unavailable");
-        EXPECT_EQ(report.requestedPhysicsBackend, "unavailable");
-        EXPECT_EQ(report.actualPhysicsBackend, "unavailable");
-        EXPECT_FALSE(report.physicsDiagnosticsAvailable);
-        EXPECT_FALSE(report.physicsBackendFallbackActive);
         EXPECT_EQ(report.scenario.contractRevision, 0u);
         EXPECT_EQ(report.scenario.phase, "not-applicable");
         EXPECT_TRUE(report.pass);

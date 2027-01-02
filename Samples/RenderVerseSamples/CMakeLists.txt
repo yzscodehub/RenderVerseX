@@ -9,7 +9,6 @@ add_executable(RenderVerseSamples
     Scenes/AssetGalleryShowcaseSample.cpp
     Scenes/AssetStreamingSample.cpp
     Scenes/ModelRenderingSample.cpp
-    Scenes/PhysicsSandboxSample.cpp
     Scenes/PhysicalExposureSample.cpp
     Scenes/RenderPipelineShowcaseSample.cpp
     Scenes/RenderingStressSample.cpp
@@ -26,7 +25,6 @@ target_link_libraries(RenderVerseSamples PRIVATE
     RVX::Core
     RVX::Engine
     RVX::HAL
-    RVX::Physics
     RVX::Render
     RVX::ResourceRuntime
     RVX::ResourceSceneAdapters
@@ -83,7 +81,6 @@ rvx_apply_scenario_contract_include_roots(
     RVX_ECS
     RVX_Geometry
     Particle
-    RVX_Physics
     RVX_RenderContracts
     RVX_ResourceRuntime
     RVX_ResourceSceneAdapters
@@ -119,7 +116,6 @@ rvx_apply_scenario_contract_include_roots(
     RVX_Core
     RVX_ECS
     RVX_Geometry
-    RVX_Physics
     RVX_RenderContracts
     RVX_ResourceRuntime
     RVX_ResourceSceneAdapters
@@ -160,7 +156,6 @@ rvx_apply_scenario_contract_include_roots(
     RVX_Geometry
     RVX_HAL
     Particle
-    RVX_Physics
     RVX_RenderContracts
     RVX_ResourceRuntime
     RVX_ResourceSceneAdapters
@@ -271,7 +266,6 @@ rvx_apply_scenario_contract_include_roots(
     RVX_Engine
     RVX_Geometry
     RVX_HAL
-    RVX_Physics
     RVX_RenderContracts
     RVX_ResourceRuntime
     RVX_ResourceSceneAdapters

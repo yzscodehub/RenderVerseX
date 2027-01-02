@@ -1,6 +1,5 @@
 #include "Scene/ECS/SceneEcsRuntime.h"
 #include "Scene/ECS/AnimationFragments.h"
-#include "Scene/ECS/PhysicsFragments.h"
 #include "Scene/ECS/RenderFragments.h"
 
 #include <gtest/gtest.h>
@@ -124,7 +123,6 @@ TEST(EcsCleanupValidation, DestroyBatchInfersEveryBoundSubsystemDomainForTheWhol
     ASSERT_TRUE(particleMember.IsValid());
 
     ASSERT_TRUE(runtime.AddFragment<SceneECS::Mesh>(root, {}));
-    ASSERT_TRUE(runtime.AddFragment<SceneECS::RigidBody>(simulatedMember, {}));
     ASSERT_TRUE(runtime.AddFragment<SceneECS::Animator>(simulatedMember, {}));
     ASSERT_TRUE(runtime.AddFragment<SceneECS::ParticleRuntimeTag>(particleMember, {}));
 
@@ -135,8 +133,7 @@ TEST(EcsCleanupValidation, DestroyBatchInfersEveryBoundSubsystemDomainForTheWhol
               SceneECS::DestroyRequestResult::Accepted);
     ASSERT_EQ(runtime.PublishPendingDestroyCleanup(), members.size());
 
-    const SceneECS::CleanupDomainMask expected = SceneECS::ToCleanupDomainMask(SceneECS::CleanupDomain::Physics) |
-        SceneECS::ToCleanupDomainMask(SceneECS::CleanupDomain::Animation) |
+    const SceneECS::CleanupDomainMask expected = SceneECS::ToCleanupDomainMask(SceneECS::CleanupDomain::Animation) |
         SceneECS::ToCleanupDomainMask(SceneECS::CleanupDomain::ParticleFeature) |
         SceneECS::ToCleanupDomainMask(SceneECS::CleanupDomain::Render) |
         SceneECS::ToCleanupDomainMask(SceneECS::CleanupDomain::Resources);
@@ -158,8 +155,7 @@ TEST(EcsCleanupValidation, DestroyBatchInfersEveryBoundSubsystemDomainForTheWhol
     {
         EXPECT_TRUE(
             runtime.AcknowledgeCleanup(entity,
-                                       SceneECS::ToCleanupDomainMask(SceneECS::CleanupDomain::Physics) |
-                                           SceneECS::ToCleanupDomainMask(SceneECS::CleanupDomain::Animation) |
+                                       SceneECS::ToCleanupDomainMask(SceneECS::CleanupDomain::Animation) |
                                            SceneECS::ToCleanupDomainMask(SceneECS::CleanupDomain::ParticleFeature)));
     }
     EXPECT_EQ(runtime.AdvanceRetirements(), members.size());

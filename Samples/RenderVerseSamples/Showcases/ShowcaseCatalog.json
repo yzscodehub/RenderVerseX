@@ -138,13 +138,6 @@
       "group": "validation",
       "pipeline": "forward-plus",
       "views": ["hero"]
-    },
-    {
-      "id": "physics-sandbox",
-      "title": "Physics Sandbox",
-      "description": "Observe rigid bodies, a moving platform and collision probes in the built-in physics world.",
-      "group": "validation",
-      "views": ["hero"]
     }
   ]
 }

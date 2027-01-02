@@ -35,7 +35,6 @@ namespace RVX
             "General",
             "Render",
             "Scene",
-            "Physics",
             "Audio",
             "Resource",
             "Scripting",
@@ -498,5 +497,4 @@ namespace RVX
         std::lock_guard<std::mutex> lock(m_mutex);
         m_snapshots.erase(snapshotId);
     }
-
 } // namespace RVX

@@ -23,7 +23,6 @@ namespace RVX
         Animation,
         VFX,
         Environment,
-        Physics,
         Systems,
         Qualification
     };
@@ -99,7 +98,6 @@ namespace RVX
             case SampleDomain::Animation: return "animation";
             case SampleDomain::VFX: return "vfx";
             case SampleDomain::Environment: return "environment";
-            case SampleDomain::Physics: return "physics";
             case SampleDomain::Systems: return "systems";
             case SampleDomain::Qualification: return "qualification";
             default: return "invalid";

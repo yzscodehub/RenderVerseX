@@ -40,13 +40,11 @@ namespace
                code == RenderShutdownCode::AlreadyStopped;
     }
 
-    [[nodiscard]] uint32 ComputeRequestedFixedSteps(
-        float64 accumulator,
-        float64 fixedDeltaSeconds,
-        uint32 maxSubSteps) noexcept
+    [[nodiscard]] uint32 ComputeRequestedFixedSteps(float64 accumulator, float64 fixedDeltaSeconds,
+                                                    uint32 maxSteps) noexcept
     {
-        if (!std::isfinite(accumulator) || !std::isfinite(fixedDeltaSeconds) ||
-            fixedDeltaSeconds <= 0.0 || maxSubSteps == 0)
+        if (!std::isfinite(accumulator) || !std::isfinite(fixedDeltaSeconds) || fixedDeltaSeconds <= 0.0 ||
+            maxSteps == 0)
         {
             return 0;
         }
@@ -59,8 +57,7 @@ namespace
 
         const float64 bounded = std::min(
             available,
-            std::min(static_cast<float64>(maxSubSteps),
-                     static_cast<float64>(std::numeric_limits<uint32>::max())));
+            std::min(static_cast<float64>(maxSteps), static_cast<float64>(std::numeric_limits<uint32>::max())));
         return static_cast<uint32>(bounded);
     }
 
@@ -543,8 +540,6 @@ World* Engine::CreateWorld(const WorldConfig& config)
         entry.world = std::make_unique<World>(config);
 
         WorldEcsRuntimeCompositionOptions options;
-        options.physicsConfig = config.physics;
-        options.enablePhysics = config.features.physics;
         options.enableAnimation = config.features.animation;
         if (options.enableAnimation)
         {
@@ -669,27 +664,25 @@ void Engine::TickWorlds(float deltaTime)
             m_effectSimulationTick == std::numeric_limits<uint64>::max() ?
                 std::numeric_limits<uint64>::max() :
                 m_effectSimulationTick + 1;
-        const Physics::PhysicsWorldConfig& physics = entry.world->GetConfig().physics;
-        request.sceneTick.fixedDeltaSeconds = physics.fixedTimeStep;
+        request.sceneTick.fixedDeltaSeconds = m_config.fixedStepSeconds;
 
-        if (std::isfinite(deltaTime) && deltaTime >= 0.0f &&
-            std::isfinite(physics.fixedTimeStep) && physics.fixedTimeStep > 0.0f)
+        if (std::isfinite(deltaTime) && deltaTime >= 0.0f && std::isfinite(m_config.fixedStepSeconds) &&
+            m_config.fixedStepSeconds > 0.0f)
         {
             entry.fixedTimeAccumulatorSeconds += static_cast<float64>(deltaTime);
-            const uint32 requested = ComputeRequestedFixedSteps(
-                entry.fixedTimeAccumulatorSeconds,
-                static_cast<float64>(physics.fixedTimeStep),
-                physics.maxSubSteps);
+            const uint32 requested = ComputeRequestedFixedSteps(entry.fixedTimeAccumulatorSeconds,
+                                                                static_cast<float64>(m_config.fixedStepSeconds),
+                                                                m_config.maxFixedStepsPerFrame);
             request.sceneTick.fixedStepCount = requested;
         }
 
         const WorldEcsRuntimeCompositionTickResult result = entry.ecsRuntime->Tick(request);
         // Keep unadvanced time for a new step sequence. A post-simulation
-        // failure must not cause physics or its input commands to run twice.
-        if (result.fixedStepsConsumed != 0 && physics.fixedTimeStep > 0.0f)
+        // failure must not cause the simulation or its input commands to run twice.
+        if (result.fixedStepsConsumed != 0 && m_config.fixedStepSeconds > 0.0f)
         {
-            const float64 executedSeconds = static_cast<float64>(result.fixedStepsConsumed) *
-                                            static_cast<float64>(physics.fixedTimeStep);
+            const float64 executedSeconds =
+                static_cast<float64>(result.fixedStepsConsumed) * static_cast<float64>(m_config.fixedStepSeconds);
             entry.fixedTimeAccumulatorSeconds = std::max(
                 0.0,
                 entry.fixedTimeAccumulatorSeconds - executedSeconds);
@@ -733,8 +726,7 @@ void Engine::FinalizeDestroyRequestedWorlds(float deltaTime)
     }
 
     WorldEcsRuntimeCompositionTickRequest request;
-    const Physics::PhysicsWorldConfig& physics = active->world->GetConfig().physics;
-    request.sceneTick.fixedDeltaSeconds = physics.fixedTimeStep;
+    request.sceneTick.fixedDeltaSeconds = m_config.fixedStepSeconds;
     if (!active->ecsRuntime->PrepareForShutdown(request))
     {
         RVX_CORE_DEBUG("ECS World shutdown drain pending: {}",

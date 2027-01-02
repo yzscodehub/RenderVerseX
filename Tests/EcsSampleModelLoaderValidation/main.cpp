@@ -152,12 +152,6 @@ namespace
             return {};
         }
 
-        [[nodiscard]] WorldEcsAnimationPhysicsBindingResult
-        BindAnimationRootMotionPhysics(SceneECS::SceneEntityRef) override
-        {
-            return {};
-        }
-
         [[nodiscard]] WorldEcsRuntimeServicesDiagnostics GetRuntimeDiagnostics() const override
         {
             return {};

@@ -320,7 +320,6 @@ namespace RVX
             else if (value == "animation") output = SampleDomain::Animation;
             else if (value == "vfx") output = SampleDomain::VFX;
             else if (value == "environment") output = SampleDomain::Environment;
-            else if (value == "physics") output = SampleDomain::Physics;
             else if (value == "systems") output = SampleDomain::Systems;
             else if (value == "qualification") output = SampleDomain::Qualification;
             else return false;

@@ -276,42 +276,6 @@
       "deterministicQualification": true
     },
     {
-      "id": "physics-sandbox",
-      "domain": "physics",
-      "intent": "regression",
-      "defaultRecipe": "forward-plus",
-      "defaultQualityProfile": "low",
-      "requiredCapabilities": ["PHYSICS.CAPABILITY.BUILTIN"],
-      "optionalCapabilities": [],
-      "allowedFallbacks": [],
-      "cookedAssetIds": [
-        "interior-rendering-p0a"
-      ],
-      "fixedTime": {
-        "numerator": 1,
-        "denominator": 60,
-        "deterministicSeed": 1010
-      },
-      "cameraBookmarks": [
-        {
-          "id": "hero",
-          "position": [9.0, 7.0, 12.0],
-          "target": [0.0, 1.0, 0.0],
-          "verticalFieldOfViewDegrees": 47.0,
-          "nearPlane": 0.05,
-          "farPlane": 80.0,
-          "exposure": 1.0
-        }
-      ],
-      "captureTicks": [120],
-      "visualContractVersion": 1,
-      "roiMetricPolicy": {
-        "regionsOfInterest": [],
-        "metrics": []
-      },
-      "deterministicQualification": false
-    },
-    {
       "id": "render-pipeline",
       "domain": "rendering",
       "intent": "demonstration",

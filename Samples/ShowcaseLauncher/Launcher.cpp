@@ -1543,7 +1543,7 @@ namespace
         const std::set<std::wstring> expected{
             L"bistro-showcase", L"authored-living-room", L"roadside-station", L"rainfall-gorge"
         };
-        const std::set<std::wstring> expectedValidation{L"render-quality-lab", L"scene-lifecycle", L"physics-sandbox"};
+        const std::set<std::wstring> expectedValidation{L"render-quality-lab", L"scene-lifecycle"};
         std::set<std::wstring> actual;
         std::set<std::wstring> validation;
         std::set<std::wstring> benchmarks;

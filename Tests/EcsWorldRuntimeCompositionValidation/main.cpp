@@ -524,9 +524,8 @@ TEST(EcsWorldRuntimeCompositionValidation, InitializationRollsBackEveryRegistere
     AdvancingTransport transport;
     EcsRenderFramePipeline pipeline(transport);
     uint32 callerProcessorRuns = 0;
-    const std::string duplicate = "PhysicsEcsBridge." +
-                                  std::to_string(runtime.GetSceneRuntimeId().GetValue()) +
-                                  ".BeginSimulationReconcile";
+    const std::string duplicate =
+        "AnimationEcsBridge." + std::to_string(runtime.GetSceneRuntimeId().GetValue()) + ".BeginSimulationReconcile";
     ASSERT_TRUE(runtime.RegisterProcessor({
         .name = duplicate,
         .phase = ECS::ProcessorPhase::BeginSimulation,
@@ -536,7 +535,6 @@ TEST(EcsWorldRuntimeCompositionValidation, InitializationRollsBackEveryRegistere
 
     WorldEcsRuntimeComposition composition(runtime, pipeline);
     EXPECT_FALSE(composition.Initialize());
-    EXPECT_FALSE(composition.GetPhysicsWorld().IsInitialized());
     EXPECT_TRUE(runtime.Tick().succeeded);
     EXPECT_EQ(callerProcessorRuns, 1u);
     EXPECT_TRUE(composition.GetDiagnostics().processorsCleared);
@@ -566,7 +564,7 @@ TEST(EcsWorldRuntimeCompositionValidation, ShutdownUnregistersOnlyCompositionPro
     ExpectStandaloneCleanupDefault(runtime);
 }
 
-TEST(EcsWorldRuntimeCompositionValidation, RepairStepFailureAfterPhysicsRetainsItsClockAdvance)
+TEST(EcsWorldRuntimeCompositionValidation, FailureAfterTheSimulationPhaseKeepsTheTimeThatHasPassed)
 {
     SceneECS::SceneEcsRuntime runtime;
     AdvancingTransport transport;
@@ -576,23 +574,18 @@ TEST(EcsWorldRuntimeCompositionValidation, RepairStepFailureAfterPhysicsRetainsI
     auto scope = runtime.BeginProcessorRegistrationScope();
     ASSERT_TRUE(scope.has_value());
     ASSERT_TRUE(runtime.RegisterProcessor({
-        .name = "reject-after-simulation-in-same-phase",
-        .phase = ECS::ProcessorPhase::PhysicsSimulation,
-        .groupOrder = 100,
+        .name = "reject-after-simulation",
+        .phase = ECS::ProcessorPhase::FixedTransformResolve,
         .stepMode = ECS::ProcessorStepMode::Fixed,
-        .runWithContext = [](ECS::ProcessorExecutionContext& ctx)
-        {
-            ctx.ReportFailure("after the bridge ran");
-        },
+        .runWithContext = [](ECS::ProcessorExecutionContext& ctx) { ctx.ReportFailure("after the simulation"); },
     }));
     ASSERT_TRUE(runtime.CompileProcessors());
     ASSERT_TRUE(runtime.CloseProcessorRegistrationScope(*scope));
     const auto failed = composition.Tick(TickRequest());
     EXPECT_FALSE(failed.succeeded);
     EXPECT_EQ(failed.scene.fixedStepsCompleted, 0u);
-    EXPECT_EQ(failed.scene.fixedSimulationPhasesCompleted, 0u);
+    EXPECT_EQ(failed.scene.fixedSimulationPhasesCompleted, 1u);
     EXPECT_EQ(failed.fixedStepsConsumed, 1u);
-    EXPECT_EQ(composition.GetRuntimeDiagnostics().physicsFixedStepSequence, 1u);
     EXPECT_EQ(composition.GetRuntimeDiagnostics().lastExecutedFixedStepCount, 1u);
     ASSERT_TRUE(runtime.RemoveProcessorRegistrationScope(*scope));
     ASSERT_TRUE(composition.PrepareForShutdown(TickRequest()));
@@ -607,14 +600,11 @@ TEST(EcsWorldRuntimeCompositionValidation, DisabledFeaturesKeepFixedStepsAndRend
     auto evaluator = std::make_shared<AnimationSceneAdapters::ResourceAnimationEcsEvaluator>(
         [](uint64) { return std::shared_ptr<const Resource::AnimationResource>{}; });
     WorldEcsRuntimeCompositionOptions options;
-    options.enablePhysics = false;
     options.enableAnimation = false;
     options.resourceAnimationEvaluator = evaluator;
     WorldEcsRuntimeComposition composition(runtime, pipeline, nullptr, std::move(options));
     ASSERT_TRUE(composition.Initialize());
-    EXPECT_EQ(composition.GetPhysicsBridge(), nullptr);
     EXPECT_EQ(composition.GetAnimationBridge(), nullptr);
-    EXPECT_FALSE(composition.GetRuntimeDiagnostics().physicsInitialized);
     EXPECT_FALSE(composition.GetRuntimeDiagnostics().resourceAnimationEvaluatorAvailable);
 
     ASSERT_TRUE(composition.Tick(TickRequest()).succeeded);
@@ -711,7 +701,6 @@ TEST(EcsWorldRuntimeCompositionValidation, R02BatchAndCommandResolveConsumersAtE
     AdvancingTransport transport;
     EcsRenderFramePipeline pipeline(transport);
     WorldEcsRuntimeCompositionOptions options;
-    options.enablePhysics = false;
     options.enableAnimation = false;
     WorldEcsRuntimeComposition composition(runtime, pipeline, nullptr, options);
     ASSERT_TRUE(composition.Initialize());
@@ -907,7 +896,7 @@ TEST(EcsWorldRuntimeCompositionValidation, R02RemovedTagStillRequiresItsLiveBrid
     EXPECT_TRUE(composition.PrepareForShutdown(TickRequest()));
 }
 
-TEST(EcsWorldRuntimeCompositionValidation, RegistersBuiltInPhysicsAndAnimationPhasesAsOneRuntime)
+TEST(EcsWorldRuntimeCompositionValidation, RegistersTheAnimationPhasesAndReportsThem)
 {
     SceneECS::SceneEcsRuntime runtime;
     AdvancingTransport transport;
@@ -915,11 +904,7 @@ TEST(EcsWorldRuntimeCompositionValidation, RegistersBuiltInPhysicsAndAnimationPh
     WorldEcsRuntimeComposition composition(runtime, pipeline);
 
     ASSERT_TRUE(composition.Initialize());
-    EXPECT_EQ(composition.GetPhysicsWorld().GetActiveBackendType(),
-              Physics::PhysicsBackendType::BuiltIn);
-    ASSERT_NE(composition.GetPhysicsBridge(), nullptr);
     ASSERT_NE(composition.GetAnimationBridge(), nullptr);
-    EXPECT_TRUE(composition.GetPhysicsBridge()->IsRegistered());
     EXPECT_TRUE(composition.GetAnimationBridge()->IsRegistered());
     EXPECT_TRUE(composition.Tick(TickRequest()).succeeded);
 
@@ -929,36 +914,14 @@ TEST(EcsWorldRuntimeCompositionValidation, RegistersBuiltInPhysicsAndAnimationPh
     EXPECT_EQ(diagnostics.sceneRuntimeId, runtime.GetSceneRuntimeId().GetValue());
     EXPECT_EQ(diagnostics.sceneFrameSequence, 1u);
     EXPECT_EQ(diagnostics.sceneFixedStepSequence, 1u);
-    EXPECT_EQ(diagnostics.physicsFixedStepSequence, 1u);
     EXPECT_EQ(diagnostics.requestedFixedStepCount, 1u);
     EXPECT_EQ(diagnostics.executedFixedStepCount, 1u);
-    EXPECT_TRUE(diagnostics.physicsInitialized);
-    EXPECT_EQ(diagnostics.requestedPhysicsBackend, Physics::PhysicsBackendType::BuiltIn);
-    EXPECT_EQ(diagnostics.activePhysicsBackend, Physics::PhysicsBackendType::BuiltIn);
-    EXPECT_FALSE(diagnostics.physicsBackendFallbackActive);
-    EXPECT_EQ(diagnostics.physicsBridgeBindingSideTableEntryCount, 0u);
-    EXPECT_EQ(diagnostics.activePhysicsBodyCount, 0u);
-    EXPECT_EQ(diagnostics.pendingPhysicsBridgeCleanupCount, 0u);
-    EXPECT_EQ(diagnostics.staticPhysicsBodyCount, 0u);
-    EXPECT_EQ(diagnostics.dynamicPhysicsBodyCount, 0u);
-    EXPECT_EQ(diagnostics.kinematicPhysicsBodyCount, 0u);
-    EXPECT_EQ(diagnostics.physicsColliderCount, 0u);
-    EXPECT_EQ(diagnostics.physicsBridgeStructuralContinuityLossCount, 0u);
-    EXPECT_EQ(diagnostics.physicsBridgeCleanupContinuityLossCount, 0u);
-    EXPECT_EQ(diagnostics.physicsBridgeAuthoritativeReconcileCount, 1u);
-    EXPECT_EQ(diagnostics.physicsRootMotionAppliedCount, 0u);
-    EXPECT_EQ(diagnostics.physicsRootMotionRejectedCount, 0u);
-    EXPECT_EQ(diagnostics.physicsRootMotionReplayCount, 0u);
-    EXPECT_EQ(diagnostics.physicsRootMotionGapCount, 0u);
     EXPECT_TRUE(diagnostics.animationBridgeAvailable);
     EXPECT_EQ(diagnostics.animationBindingSideTableEntryCount, 0u);
     EXPECT_EQ(diagnostics.activeAnimationBindingCount, 0u);
     EXPECT_EQ(diagnostics.pendingAnimationBridgeCleanupCount, 0u);
     EXPECT_EQ(diagnostics.animationFixedEvaluationCount, 0u);
     EXPECT_EQ(diagnostics.animationRejectedEvaluationCount, 0u);
-    EXPECT_EQ(diagnostics.animationRootMotionPublicationCount, 0u);
-    EXPECT_EQ(diagnostics.animationRootMotionReplayCount, 0u);
-    EXPECT_EQ(diagnostics.animationRootMotionGapCount, 0u);
     EXPECT_FALSE(diagnostics.resourceAnimationEvaluatorAvailable);
     EXPECT_EQ(diagnostics.resourceAnimationPlaybackSideTableEntryCount, 0u);
     EXPECT_TRUE(diagnostics.featureSnapshotStoreAvailable);
@@ -1099,37 +1062,27 @@ TEST(EcsWorldRuntimeCompositionValidation,
 
 namespace
 {
-ECS::EntityHandle CreateFixedMotionBody(SceneECS::SceneEcsRuntime& runtime)
+ECS::EntityHandle CreateFixedAnimatedEntity(SceneECS::SceneEcsRuntime& runtime)
 {
-    const ECS::EntityHandle animatedBody = runtime.CreateEntity();
-    EXPECT_TRUE(animatedBody.IsValid());
-    SceneECS::RigidBody rigidBody;
-    rigidBody.motionType = SceneECS::RigidBodyMotionType::Kinematic;
-    rigidBody.allowSleep = false;
+    const ECS::EntityHandle entity = runtime.CreateEntity();
+    EXPECT_TRUE(entity.IsValid());
     SceneECS::AnimationSkeletonBinding skeleton;
     skeleton.animationAssetValue = 42;
     skeleton.sourceSkinIndex = 0;
     skeleton.boneCount = 2;
     SceneECS::Animator animator;
     animator.evaluationMode = SceneECS::AnimationEvaluationMode::Fixed;
-    animator.rootMotionEnabled = true;
-    EXPECT_TRUE(runtime.AddFragment<SceneECS::RigidBody>(animatedBody, rigidBody));
-    EXPECT_TRUE(runtime.AddFragment<SceneECS::Collider>(animatedBody));
-    EXPECT_TRUE(runtime.AddFragment<SceneECS::PhysicsBodyState>(animatedBody));
-    EXPECT_TRUE(runtime.AddFragment<SceneECS::AnimationSkeletonBinding>(animatedBody, skeleton));
-    EXPECT_TRUE(runtime.AddFragment<SceneECS::Animator>(animatedBody, animator));
-    EXPECT_TRUE(runtime.AddFragment<SceneECS::AnimationPoseState>(animatedBody));
-    EXPECT_TRUE(runtime.AddFragment<SceneECS::RootMotionIntent>(animatedBody));
+    EXPECT_TRUE(runtime.AddFragment<SceneECS::AnimationSkeletonBinding>(entity, skeleton));
+    EXPECT_TRUE(runtime.AddFragment<SceneECS::Animator>(entity, animator));
+    EXPECT_TRUE(runtime.AddFragment<SceneECS::AnimationPoseState>(entity));
 
-    return animatedBody;
+    return entity;
 }
 } // namespace
 
-TEST(EcsWorldRuntimeCompositionValidation, RepairStepReusesCommittedAnimationAcrossPhysicsRetry)
+TEST(EcsWorldRuntimeCompositionValidation, AnInterruptedStepKeepsItsPoseForTheNextAttempt)
 {
-    for (const auto phase : {ECS::ProcessorPhase::FixedAnimation,
-                             ECS::ProcessorPhase::RootMotion,
-                             ECS::ProcessorPhase::SceneToPhysics})
+    for (const auto phase : {ECS::ProcessorPhase::FixedAnimation, ECS::ProcessorPhase::FixedSimulation})
     {
         SCOPED_TRACE(static_cast<int>(phase));
         SceneECS::SceneEcsRuntime runtime;
@@ -1137,9 +1090,8 @@ TEST(EcsWorldRuntimeCompositionValidation, RepairStepReusesCommittedAnimationAcr
         EcsRenderFramePipeline pipeline(transport);
         WorldEcsRuntimeComposition composition(runtime, pipeline);
         ASSERT_TRUE(composition.Initialize());
-        const auto body = CreateFixedMotionBody(runtime);
+        const auto body = CreateFixedAnimatedEntity(runtime);
         ASSERT_TRUE(composition.Tick(TickRequest()).succeeded);
-        ASSERT_TRUE(composition.BindAnimationRootMotionPhysics(runtime.GetEntityRef(body)).IsApplied());
         auto scope = runtime.BeginProcessorRegistrationScope();
         ASSERT_TRUE(scope);
         ASSERT_TRUE(runtime.RegisterProcessor({
@@ -1148,9 +1100,7 @@ TEST(EcsWorldRuntimeCompositionValidation, RepairStepReusesCommittedAnimationAcr
             .groupOrder = 100,
             .stepMode = ECS::ProcessorStepMode::Fixed,
             .runWithContext = [](ECS::ProcessorExecutionContext& ctx)
-            {
-                ctx.ReportFailure("interrupt the fixed substep before physics");
-            },
+            { ctx.ReportFailure("interrupt the fixed step"); },
         }));
         ASSERT_TRUE(runtime.CompileProcessors());
         ASSERT_TRUE(runtime.CloseProcessorRegistrationScope(*scope));
@@ -1164,17 +1114,10 @@ TEST(EcsWorldRuntimeCompositionValidation, RepairStepReusesCommittedAnimationAcr
         }
         ASSERT_TRUE(runtime.RemoveProcessorRegistrationScope(*scope));
         ASSERT_TRUE(composition.Tick(TickRequest()).succeeded);
-        const auto recovered = composition.GetRuntimeDiagnostics();
-        EXPECT_EQ(recovered.physicsFixedStepSequence, 2u);
-        EXPECT_EQ(recovered.animationRootMotionPublicationCount, 1u);
-        EXPECT_EQ(recovered.physicsRootMotionAppliedCount, 1u);
-        EXPECT_EQ(recovered.physicsRootMotionRejectedCount, 0u);
-        EXPECT_EQ(recovered.physicsRootMotionReplayCount, 0u);
         EXPECT_EQ(composition.GetDiagnostics().animationBridge.fixedEvaluationCount, 2u);
 
         ASSERT_TRUE(composition.Tick(TickRequest()).succeeded);
         EXPECT_EQ(composition.GetDiagnostics().animationBridge.fixedEvaluationCount, 3u);
-        EXPECT_EQ(composition.GetRuntimeDiagnostics().physicsRootMotionAppliedCount, 2u);
         ASSERT_EQ(runtime.RequestDestroy(
                       body, SceneECS::ToCleanupDomainMask(SceneECS::CleanupDomain::None)),
                   SceneECS::DestroyRequestResult::Accepted);
@@ -1185,92 +1128,6 @@ TEST(EcsWorldRuntimeCompositionValidation, RepairStepReusesCommittedAnimationAcr
         }
         EXPECT_TRUE(drained) << composition.GetDiagnostics().lastDiagnostic;
     }
-}
-
-TEST(EcsWorldRuntimeCompositionValidation,
-     BindsRootMotionToTheExactEntityPhysicsBodyWithoutExposingItsHandle)
-{
-    SceneECS::SceneEcsRuntime runtime;
-    AdvancingTransport transport;
-    EcsRenderFramePipeline pipeline(transport);
-    WorldEcsRuntimeComposition composition(runtime, pipeline);
-    ASSERT_TRUE(composition.Initialize());
-
-    const ECS::EntityHandle animatedBody = runtime.CreateEntity();
-    ASSERT_TRUE(animatedBody.IsValid());
-    SceneECS::RigidBody rigidBody;
-    rigidBody.motionType = SceneECS::RigidBodyMotionType::Kinematic;
-    rigidBody.allowSleep = false;
-    SceneECS::AnimationSkeletonBinding skeleton;
-    skeleton.animationAssetValue = 42;
-    skeleton.sourceSkinIndex = 0;
-    skeleton.boneCount = 2;
-    SceneECS::Animator animator;
-    animator.evaluationMode = SceneECS::AnimationEvaluationMode::Fixed;
-    animator.rootMotionEnabled = true;
-    ASSERT_TRUE(runtime.AddFragment<SceneECS::RigidBody>(animatedBody, rigidBody));
-    ASSERT_TRUE(runtime.AddFragment<SceneECS::Collider>(animatedBody));
-    ASSERT_TRUE(runtime.AddFragment<SceneECS::PhysicsBodyState>(animatedBody));
-    ASSERT_TRUE(runtime.AddFragment<SceneECS::AnimationSkeletonBinding>(animatedBody, skeleton));
-    ASSERT_TRUE(runtime.AddFragment<SceneECS::Animator>(animatedBody, animator));
-    ASSERT_TRUE(runtime.AddFragment<SceneECS::AnimationPoseState>(animatedBody));
-    ASSERT_TRUE(runtime.AddFragment<SceneECS::RootMotionIntent>(animatedBody));
-
-    const ECS::EntityHandle animationOnly = runtime.CreateEntity();
-    ASSERT_TRUE(animationOnly.IsValid());
-    ASSERT_TRUE(runtime.AddFragment<SceneECS::AnimationSkeletonBinding>(animationOnly, skeleton));
-    SceneECS::Animator animationOnlyAnimator = animator;
-    animationOnlyAnimator.rootMotionEnabled = false;
-    ASSERT_TRUE(runtime.AddFragment<SceneECS::Animator>(animationOnly, animationOnlyAnimator));
-    ASSERT_TRUE(runtime.AddFragment<SceneECS::AnimationPoseState>(animationOnly));
-    ASSERT_TRUE(runtime.AddFragment<SceneECS::RootMotionIntent>(animationOnly));
-
-    ASSERT_TRUE(composition.Tick(TickRequest()).succeeded);
-
-    const WorldEcsAnimationPhysicsBindingResult applied =
-        composition.BindAnimationRootMotionPhysics(runtime.GetEntityRef(animatedBody));
-    EXPECT_TRUE(applied.IsApplied()) << applied.diagnostic;
-    EXPECT_EQ(applied.code, WorldEcsAnimationPhysicsBindingCode::Applied);
-
-    const WorldEcsAnimationPhysicsBindingResult noBody =
-        composition.BindAnimationRootMotionPhysics(runtime.GetEntityRef(animationOnly));
-    EXPECT_EQ(noBody.code, WorldEcsAnimationPhysicsBindingCode::PhysicsBodyUnavailable);
-
-    // The first tick evaluated a pose before the exact physics body binding
-    // existed, so the first post-bind evaluator-owned root-motion sequence is
-    // greater than one.  Both bridges must treat the generation-safe body as
-    // the new sequence epoch and consume that intent in the same fixed step.
-    ASSERT_TRUE(composition.Tick(TickRequest()).succeeded);
-    const WorldEcsRuntimeServicesDiagnostics rootMotionDiagnostics =
-        composition.GetRuntimeDiagnostics();
-    EXPECT_EQ(rootMotionDiagnostics.animationRootMotionPublicationCount, 1u);
-    EXPECT_EQ(rootMotionDiagnostics.animationRootMotionReplayCount, 0u);
-    EXPECT_EQ(rootMotionDiagnostics.animationRootMotionGapCount, 0u);
-    EXPECT_EQ(rootMotionDiagnostics.physicsRootMotionAppliedCount, 1u);
-    EXPECT_EQ(rootMotionDiagnostics.physicsRootMotionReplayCount, 0u);
-    EXPECT_EQ(rootMotionDiagnostics.physicsRootMotionGapCount, 0u);
-
-    SceneECS::SceneEcsRuntime foreignRuntime;
-    const ECS::EntityHandle foreignEntity = foreignRuntime.CreateEntity();
-    ASSERT_TRUE(foreignEntity.IsValid());
-    EXPECT_EQ(composition.BindAnimationRootMotionPhysics(
-                  foreignRuntime.GetEntityRef(foreignEntity)).code,
-              WorldEcsAnimationPhysicsBindingCode::ForeignScene);
-
-    ASSERT_EQ(runtime.RequestDestroy(
-                  animatedBody,
-                  SceneECS::ToCleanupDomainMask(SceneECS::CleanupDomain::None)),
-              SceneECS::DestroyRequestResult::Accepted);
-    EXPECT_EQ(composition.BindAnimationRootMotionPhysics(
-                  runtime.GetEntityRef(animatedBody)).code,
-              WorldEcsAnimationPhysicsBindingCode::InvalidEntity);
-
-    bool shutdownComplete = false;
-    for (uint32 attempt = 0; attempt < 8 && !shutdownComplete; ++attempt)
-    {
-        shutdownComplete = composition.PrepareForShutdown(TickRequest());
-    }
-    EXPECT_TRUE(shutdownComplete) << composition.GetDiagnostics().lastDiagnostic;
 }
 
 TEST(EcsWorldRuntimeCompositionValidation, LocalIrradiancePresentationWaitKeepsTickAliveAndConfirmsOnce)
@@ -1415,7 +1272,6 @@ TEST(EcsWorldRuntimeCompositionValidation, ResourceEnvironmentPresentationIsConf
                                           shutdownDiagnostics.genericRetirement
                                               ->outstandingRetirementCount :
                                           0U)
-                                  << " physics=" << shutdownDiagnostics.physicsBridge.activeBodyCount
                                   << " animation="
                                   << shutdownDiagnostics.animationBridge.activeBindingCount
                                   << " publication="

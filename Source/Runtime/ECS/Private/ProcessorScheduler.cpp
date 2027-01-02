@@ -20,10 +20,8 @@ namespace RVX::ECS
             case ProcessorPhase::Gameplay: return "Gameplay";
             case ProcessorPhase::BeforeFixedStep: return "BeforeFixedStep";
             case ProcessorPhase::FixedAnimation: return "FixedAnimation";
-            case ProcessorPhase::RootMotion: return "RootMotion";
-            case ProcessorPhase::SceneToPhysics: return "SceneToPhysics";
-            case ProcessorPhase::PhysicsSimulation: return "PhysicsSimulation";
-            case ProcessorPhase::PhysicsToScene: return "PhysicsToScene";
+            case ProcessorPhase::FixedSimulation:
+                return "FixedSimulation";
             case ProcessorPhase::FixedTransformResolve: return "FixedTransformResolve";
             case ProcessorPhase::EndFixedStep: return "EndFixedStep";
             case ProcessorPhase::PostSimulation: return "PostSimulation";

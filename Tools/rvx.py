@@ -172,10 +172,20 @@ def load_captures() -> list[dict]:
     return json.loads((ROOT / "Tools/captures.json").read_text(encoding="utf-8"))["captures"]
 
 
+def refresh_sample_lists(config: str, packages: set[str]) -> None:
+    """A package is staged by hand once and keeps the list of samples of that day."""
+    assets = ROOT / "build" / preset(config) / "Samples/RenderVerseSamples" / config.capitalize() / "Assets"
+    for package in packages:
+        if (assets / package).is_dir():
+            shutil.copyfile(ROOT / "Samples/RenderVerseSamples/Manifests/renderverse-samples.json",
+                            assets / package / "renderverse-samples.json")
+
+
 def capture(config: str, only: list[str]) -> dict:
     folder = LATEST / "images"
     folder.mkdir(parents=True, exist_ok=True)
     items = [item for item in load_captures() if not only or item["id"] in only]
+    refresh_sample_lists(config, {item["cooked"] for item in items if "cooked" in item})
     start = time.monotonic()
     with ThreadPoolExecutor(3) as pool:
         reasons = list(pool.map(lambda item: capture_one(config, item, folder), items))

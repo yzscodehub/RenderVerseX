@@ -53,6 +53,10 @@ namespace RVX
         RenderFrameSettings initialRenderFrameSettings{};
         /** @brief Non-zero deterministic base seed frozen into effect frames. */
         uint32 effectDeterministicSeed = 1;
+        /** @brief Length of one fixed step. All modules and all Worlds share it. */
+        float32 fixedStepSeconds = 1.0f / 60.0f;
+        /** @brief Fixed steps in one frame. The rest of the time waits for the next frame. */
+        uint32 maxFixedStepsPerFrame = 4;
         Resource::ResourceManagerConfig resourceManager{};
     };
 

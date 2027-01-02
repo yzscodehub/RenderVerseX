@@ -1852,7 +1852,6 @@ namespace RVX
         uint64 rejectedCommandBufferCount = 0;
         uint64 localTransformWriteVersion = 0;
         uint64 renderWorldTransformWriteVersion = 0;
-        uint32 physicsBodySideTableEntryCount = 0;
         uint32 animationBindingSideTableEntryCount = 0;
         uint32 resourceAnimationPlaybackSideTableEntryCount = 0;
         uint32 particleFeatureSnapshotCount = 0;
@@ -1888,11 +1887,6 @@ namespace RVX
         std::string requestedRenderPath = "auto";
         /** Completion-qualified path executed by the reported presented frame. */
         std::string actualRenderPath = "unavailable";
-        /** Live PhysicsWorld backend receipt, or unavailable without a subsystem. */
-        std::string requestedPhysicsBackend = "unavailable";
-        std::string actualPhysicsBackend = "unavailable";
-        bool physicsBackendFallbackActive = false;
-        bool physicsDiagnosticsAvailable = false;
         bool diagnostics = false;
         std::filesystem::path screenshotPath;
         std::string assetId;

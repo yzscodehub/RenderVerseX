@@ -21,7 +21,9 @@ namespace
         int32_t value = 0;
     };
 
-    struct PhysicsWorldResource {};
+    struct SimulationResource
+    {
+    };
 } // namespace
 
 TEST(EcsSchedulerValidation, SchedulerRunsSeriallyInPhaseOrderThenStableRegistrationOrder)
@@ -140,24 +142,25 @@ TEST(EcsSchedulerValidation, VariableAndFixedProcessorsReceiveTheirOwnClock)
         },
     }));
     EXPECT_TRUE(scheduler.Register({
-        .name = "physics",
-        .phase = RVX::ECS::ProcessorPhase::PhysicsSimulation,
+        .name = "simulation",
+        .phase = RVX::ECS::ProcessorPhase::FixedSimulation,
         .stepMode = RVX::ECS::ProcessorStepMode::Fixed,
-        .runWithContext = [&](RVX::ECS::ProcessorExecutionContext& context)
+        .runWithContext =
+            [&](RVX::ECS::ProcessorExecutionContext& context)
         {
             EXPECT_EQ(context.stepMode, RVX::ECS::ProcessorStepMode::Fixed);
             EXPECT_DOUBLE_EQ(context.deltaSeconds, 1.0 / 60.0);
             EXPECT_EQ(context.frameSequence, 0u);
             EXPECT_EQ(context.variableStepSequence, 0u);
             EXPECT_EQ(context.fixedStepSequence, 42u);
-            executions.emplace_back("physics");
+            executions.emplace_back("simulation");
         },
     }));
 
     EXPECT_TRUE(scheduler.RunVariable(registry, 1.0 / 30.0, 7, 71));
     EXPECT_EQ(executions, (std::vector<std::string>{"gameplay"}));
     EXPECT_TRUE(scheduler.RunFixed(registry, 1.0 / 60.0, 42));
-    EXPECT_EQ(executions, (std::vector<std::string>{"gameplay", "physics"}));
+    EXPECT_EQ(executions, (std::vector<std::string>{"gameplay", "simulation"}));
     EXPECT_FALSE(scheduler.RunFixed(registry, 0.0, 43));
     EXPECT_FALSE(scheduler.RunVariable(
         registry, std::numeric_limits<double>::quiet_NaN(), 8));
@@ -213,26 +216,24 @@ TEST(EcsSchedulerValidation, FixedProcessorFailureReportsItsFixedStepContext)
     RVX::ECS::ProcessorScheduler scheduler;
 
     ASSERT_TRUE(scheduler.Register({
-        .name = "failing-physics",
-        .phase = RVX::ECS::ProcessorPhase::PhysicsSimulation,
+        .name = "failing-simulation",
+        .phase = RVX::ECS::ProcessorPhase::FixedSimulation,
         .stepMode = RVX::ECS::ProcessorStepMode::Fixed,
         .runWithContext = [](RVX::ECS::ProcessorExecutionContext& context)
-        {
-            context.ReportFailure("physics advance failed");
-        },
+        { context.ReportFailure("the step failed"); },
     }));
 
     EXPECT_FALSE(scheduler.RunFixed(registry, 1.0 / 120.0, 91));
     const std::optional<RVX::ECS::ProcessorExecutionFailure>& failure = scheduler.GetLastExecutionFailure();
     ASSERT_TRUE(failure.has_value());
-    EXPECT_EQ(failure->processorName, "failing-physics");
-    EXPECT_EQ(failure->phase, RVX::ECS::ProcessorPhase::PhysicsSimulation);
+    EXPECT_EQ(failure->processorName, "failing-simulation");
+    EXPECT_EQ(failure->phase, RVX::ECS::ProcessorPhase::FixedSimulation);
     EXPECT_EQ(failure->stepMode, RVX::ECS::ProcessorStepMode::Fixed);
     EXPECT_DOUBLE_EQ(failure->deltaSeconds, 1.0 / 120.0);
     EXPECT_EQ(failure->frameSequence, 0u);
     EXPECT_EQ(failure->variableStepSequence, 0u);
     EXPECT_EQ(failure->fixedStepSequence, 91u);
-    EXPECT_EQ(failure->reason, "physics advance failed");
+    EXPECT_EQ(failure->reason, "the step failed");
 }
 
 TEST(EcsSchedulerValidation, SuccessfulStepClearsThePreviousExecutionFailure)
@@ -262,23 +263,25 @@ TEST(EcsSchedulerValidation, CompileReportsConservativeFragmentAndResourceConfli
     RVX::ECS::ProcessorScheduler scheduler;
     const std::type_index position = typeid(PositionFragment);
     const std::type_index velocity = typeid(VelocityFragment);
-    const std::type_index physicsWorld = typeid(PhysicsWorldResource);
+    const std::type_index simulation = typeid(SimulationResource);
 
     EXPECT_TRUE(scheduler.Register({
         .name = "writer",
-        .access = {
-            .reads = {velocity},
-            .writes = {position},
-            .resourceWrites = {physicsWorld},
-        },
+        .access =
+            {
+                .reads = {velocity},
+                .writes = {position},
+                .resourceWrites = {simulation},
+            },
         .run = [](RVX::ECS::Registry&) {},
     }));
     EXPECT_TRUE(scheduler.Register({
         .name = "reader",
-        .access = {
-            .reads = {position},
-            .resourceReads = {physicsWorld},
-        },
+        .access =
+            {
+                .reads = {position},
+                .resourceReads = {simulation},
+            },
         .run = [](RVX::ECS::Registry&) {},
     }));
     EXPECT_TRUE(scheduler.Register({

@@ -84,14 +84,13 @@ namespace RVX::SceneECS
     enum class CleanupDomain : uint32
     {
         None = 0,
-        Physics = 1u << 0u,
         Animation = 1u << 1u,
         ParticleFeature = 1u << 3u,
         WaterFeature = 1u << 4u,
         TerrainFeature = 1u << 5u,
         Render = 1u << 7u,
         Resources = 1u << 8u,
-        Simulation = Physics | Animation | ParticleFeature | WaterFeature | TerrainFeature,
+        Simulation = Animation | ParticleFeature | WaterFeature | TerrainFeature,
         All = Simulation | Render | Resources,
     };
 

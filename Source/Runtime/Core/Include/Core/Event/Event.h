@@ -38,7 +38,6 @@ namespace RVX
         Render = 4,         ///< Render events (device lost, swap chain)
         World = 5,          ///< World/scene events (load, unload)
         Entity = 6,         ///< Entity events (create, destroy, modify)
-        Physics = 7,        ///< Physics events (collision, trigger)
         Resource = 11,      ///< Resource events (load, unload, hot-reload)
         Debug = 12,         ///< Debug/profiling events
         

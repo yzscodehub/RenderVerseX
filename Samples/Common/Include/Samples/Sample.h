@@ -64,7 +64,7 @@ namespace RVX
     [[nodiscard]] inline SampleWorldRequirements MakeRenderShowcaseWorldRequirements()
     {
         SampleWorldRequirements requirements;
-        requirements.world.features = {.physics = false, .animation = false, .particles = false, .water = false};
+        requirements.world.features = {.animation = false, .particles = false, .water = false};
         return requirements;
     }
 
@@ -85,7 +85,7 @@ namespace RVX
         [[nodiscard]] virtual SampleAssessmentContract
             GetAssessmentContract() const
         {
-            return MakeDefaultSampleAssessmentContract(GetWorldRequirements().world.features.physics);
+            return MakeDefaultSampleAssessmentContract();
         }
         virtual bool Setup(SampleContext& context, std::string& outError) = 0;
         /** The scene owns the camera pose, including initialization and epoch reset. */

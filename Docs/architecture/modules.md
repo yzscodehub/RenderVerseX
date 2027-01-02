@@ -20,6 +20,7 @@
 ## 现状为什么做不到
 
 2027-01-02 统计，核心代码里有约 2200 行直接写着粒子、水、地形、植被或物理的名字，分布在 68 个文件。
+物理已在 4.7 移出，其余的还在：
 
 | 写死的位置 | 每加一个模块要改的地方 |
 | --- | --- |
@@ -27,8 +28,6 @@
 | `WorldEcsRuntimeComposition` | 创建、注册、诊断、两处收尾检查，同样的代码抄一遍 |
 | `SceneFeatureSnapshotStore`、提取器、`RenderSceneDatabase` | 为它的数据各加一套存储、比较、增删和校验 |
 | `RenderFeatureChannelId`、`PassPriority` | 加编号，决定画在哪一步 |
-| `ProcessorPhase` | 阶段名里直接写着 `SceneToPhysics`、`PhysicsSimulation` |
-| 固定步长 | 取自物理配置 |
 
 ## 接入方式
 
@@ -130,7 +129,7 @@ IWorldModule  ──Publish(实体, 值)──▶  通用通道  ──▶  Rend
 
 ## 实施顺序
 
-1. 固定步长和阶段改名，画面和行为不变。
+1. 固定步长和阶段改名，画面和行为不变。已随 4.7 移出物理时完成。
 2. 模块接口、片段归属、公共的运行时对象表，加上最小模块。
 3. 通用渲染通道，允许模块登记 `IRenderFeature`，加上最小模块的绘制。
 4. 水接入，改写成 `IRenderFeature`，验证自己的 Pass。

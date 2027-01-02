@@ -18,7 +18,6 @@ target_include_directories(RVX_World PUBLIC
 
 target_link_libraries(RVX_World PUBLIC
     RVX_Core
-    RVX::Physics
     RVX::ResourceSceneAdapters
     RVX_Scene
 )

@@ -40,8 +40,7 @@
     {
       "name": "d3d12-memory-allocator",
       "platform": "windows"
-    },
-    "joltphysics"
+    }
   ],
   "features": {
     "developer": {

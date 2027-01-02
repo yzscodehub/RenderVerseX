@@ -7,7 +7,6 @@
 #include "Scenes/AssetGalleryShowcaseSample.h"
 #include "Scenes/ModelRenderingSample.h"
 #include "Scenes/ModelViewerSample.h"
-#include "Scenes/PhysicsSandboxSample.h"
 #include "Scenes/PhysicalExposureSample.h"
 #include "Scenes/ParticleVfxSamples.h"
 #include "Scenes/RenderPipelineShowcaseSample.h"
@@ -86,8 +85,6 @@ namespace RVX
                RegisterBuiltInSample<SceneLifecycleSample>(
                    manifest, registry, outError) &&
                RegisterBuiltInSample<AssetStreamingSample>(
-                   manifest, registry, outError) &&
-               RegisterBuiltInSample<PhysicsSandboxSample>(
                    manifest, registry, outError) &&
                RegisterBuiltInSample<StylizedMaterialsSample>(
                    manifest, registry, outError) &&

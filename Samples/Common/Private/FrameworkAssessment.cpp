@@ -1271,11 +1271,6 @@ namespace RVX
 
     SampleAssessmentContract MakeDefaultSampleAssessmentContract()
     {
-        return MakeDefaultSampleAssessmentContract(true);
-    }
-
-    SampleAssessmentContract MakeDefaultSampleAssessmentContract(bool physicsRequested)
-    {
         SampleAssessmentContract contract;
         contract.code = AssessmentCode("SAMPLE.FRAMEWORK");
         contract.revision = "2";
@@ -1337,10 +1332,6 @@ namespace RVX
              "Resource retirements awaiting completion."},
             {AssessmentCode("RESOURCE.ACTIVE_LEASES"), "count",
              "Active asset residency leases."},
-            {AssessmentCode("PHYSICS.BODY_COUNT"), "count",
-             "Physics body count."},
-            {AssessmentCode("PHYSICS.FIXED_STEPS"), "count",
-             "Completed fixed physics steps."},
             {AssessmentCode("RENDER.SUBMITTED_SEQUENCE"), "sequence",
              "Latest submitted render frame sequence."},
             {AssessmentCode("RENDER.PRESENTED_SEQUENCE"), "sequence",
@@ -1354,17 +1345,6 @@ namespace RVX
             {AssessmentCode("RESOURCE.SHUTDOWN_CLEAN"), "boolean",
              "Whether Resource shutdown retired CPU and completion-owned work."},
         };
-        if (!physicsRequested)
-        {
-            contract.revision += "+physics-disabled";
-            std::erase_if(contract.metrics, [](const AssessmentMetric& metric)
-            {
-                return metric.code.GetValue() == "PHYSICS.BODY_COUNT" ||
-                       metric.code.GetValue() == "PHYSICS.FIXED_STEPS";
-            });
-            contract.metrics.push_back({AssessmentCode("WORLD.PHYSICS_DISABLED"), "boolean",
-                                        "The initialized World has no physics runtime or bodies."});
-        }
         return contract;
     }
 

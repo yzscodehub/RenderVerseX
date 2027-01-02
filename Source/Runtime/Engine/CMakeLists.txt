@@ -37,7 +37,6 @@ target_link_libraries(RVX_Engine PUBLIC
     RVX_RuntimeServices
 
     # World & Scene
-    RVX::Physics
     RVX_World
 
     # Rendering
@@ -55,7 +54,6 @@ target_link_libraries(RVX_Engine PUBLIC
 
 target_link_libraries(RVX_Engine PRIVATE
     RVX::Particle
-    RVX::PhysicsSceneAdapters
     RVX::Water
 )
 

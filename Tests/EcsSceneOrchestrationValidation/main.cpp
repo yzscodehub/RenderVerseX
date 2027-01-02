@@ -110,9 +110,10 @@ TEST(EcsSceneOrchestrationValidation, CommandBuffersBecomeVisibleOnlyAtTheirSele
     }));
     ASSERT_TRUE(runtime.RegisterProcessor({
         .name = "fixed-record-end",
-        .phase = RVX::ECS::ProcessorPhase::PhysicsSimulation,
+        .phase = RVX::ECS::ProcessorPhase::FixedSimulation,
         .stepMode = RVX::ECS::ProcessorStepMode::Fixed,
-        .run = [&runtime, &endFixedSubmission, entity](RVX::ECS::Registry&)
+        .run =
+            [&runtime, &endFixedSubmission, entity](RVX::ECS::Registry&)
         {
             RVX::SceneECS::SceneCommandBuffer commands = runtime.CreateCommandBuffer();
             EXPECT_TRUE(commands.Add<EndFixedBarrierProbe>(entity, {.value = 33}).IsQueued());
@@ -195,13 +196,8 @@ TEST(EcsSceneOrchestrationValidation, TickRunsVariableAndFixedPhasesInTheDocumen
         RVX::ECS::ProcessorPhase::EndFrameCleanup,
     };
     const std::array fixedPhases = {
-        RVX::ECS::ProcessorPhase::BeforeFixedStep,
-        RVX::ECS::ProcessorPhase::FixedAnimation,
-        RVX::ECS::ProcessorPhase::RootMotion,
-        RVX::ECS::ProcessorPhase::SceneToPhysics,
-        RVX::ECS::ProcessorPhase::PhysicsSimulation,
-        RVX::ECS::ProcessorPhase::PhysicsToScene,
-        RVX::ECS::ProcessorPhase::FixedTransformResolve,
+        RVX::ECS::ProcessorPhase::BeforeFixedStep, RVX::ECS::ProcessorPhase::FixedAnimation,
+        RVX::ECS::ProcessorPhase::FixedSimulation, RVX::ECS::ProcessorPhase::FixedTransformResolve,
         RVX::ECS::ProcessorPhase::EndFixedStep,
     };
 
@@ -248,10 +244,7 @@ TEST(EcsSceneOrchestrationValidation, TickRunsVariableAndFixedPhasesInTheDocumen
                   "Gameplay",
                   "BeforeFixedStep",
                   "FixedAnimation",
-                  "RootMotion",
-                  "SceneToPhysics",
-                  "PhysicsSimulation",
-                  "PhysicsToScene",
+                  "FixedSimulation",
                   "FixedTransformResolve",
                   "EndFixedStep",
                   "PostSimulation",
@@ -331,8 +324,8 @@ TEST(EcsSceneOrchestrationValidation, StaticPhaseReuseAtModelScalePreservesSingl
     moveOnNextTick = true;
     const auto changed = runtime.Tick(request);
     ASSERT_TRUE(changed.succeeded);
-    EXPECT_EQ(changed.prePhysicsFixedTransforms.resolvedCount, 1u);
-    EXPECT_EQ(changed.prePhysicsFixedTransforms.unchangedCount, entityCount - 1);
+    EXPECT_EQ(changed.beforeSimulationTransforms.resolvedCount, 1u);
+    EXPECT_EQ(changed.beforeSimulationTransforms.unchangedCount, entityCount - 1);
     EXPECT_EQ(changed.synchronizedRenderTransformCount, 1u);
     EXPECT_EQ(changed.spatial.updated, 1u);
     EXPECT_EQ(changed.spatial.unchanged, entityCount - 1);
@@ -1877,9 +1870,10 @@ TEST(EcsSceneOrchestrationValidation, ProcessorFailureAbortsFrameWithExactDiagno
         .name = "FailingGameplay",
         .phase = RVX::ECS::ProcessorPhase::Gameplay,
         .order = 1,
-        .runWithContext = [](RVX::ECS::ProcessorExecutionContext& context)
+        .runWithContext =
+            [](RVX::ECS::ProcessorExecutionContext& context)
         {
-            context.ReportFailure("physics-side-table rejected stale body");
+            context.ReportFailure("the side table rejected a stale entity");
             context.ReportFailure("must not overwrite the first reason");
         },
     }));
@@ -1901,22 +1895,23 @@ TEST(EcsSceneOrchestrationValidation, ProcessorFailureAbortsFrameWithExactDiagno
     EXPECT_EQ(tick.processorFailure->stepMode, RVX::ECS::ProcessorStepMode::Variable);
     EXPECT_EQ(tick.processorFailure->frameSequence, tick.frameSequence);
     EXPECT_EQ(tick.processorFailure->fixedStepSequence, 0u);
-    EXPECT_EQ(tick.processorFailure->reason, "physics-side-table rejected stale body");
+    EXPECT_EQ(tick.processorFailure->reason, "the side table rejected a stale entity");
 }
 
-TEST(EcsSceneOrchestrationValidation, FixedTransformsResolveBeforeSceneToPhysicsAndAfterPhysicsToScene)
+TEST(EcsSceneOrchestrationValidation, FixedTransformsResolveBeforeAndAfterTheSimulation)
 {
     RVX::SceneECS::SceneEcsRuntime runtime;
     const RVX::ECS::EntityHandle entity = runtime.CreateEntity();
     ASSERT_TRUE(entity.IsValid());
 
-    float sceneToPhysicsX = 0.0f;
+    float simulationX = 0.0f;
     float fixedResolveX = 0.0f;
     ASSERT_TRUE(runtime.RegisterProcessor({
-        .name = "root-motion-local-write",
-        .phase = RVX::ECS::ProcessorPhase::RootMotion,
+        .name = "animation-local-write",
+        .phase = RVX::ECS::ProcessorPhase::FixedAnimation,
         .stepMode = RVX::ECS::ProcessorStepMode::Fixed,
-        .run = [entity](RVX::ECS::Registry& registry)
+        .run =
+            [entity](RVX::ECS::Registry& registry)
         {
             EXPECT_TRUE(registry.Write<RVX::SceneECS::LocalTransform>(
                 entity,
@@ -1924,22 +1919,15 @@ TEST(EcsSceneOrchestrationValidation, FixedTransformsResolveBeforeSceneToPhysics
         },
     }));
     ASSERT_TRUE(runtime.RegisterProcessor({
-        .name = "scene-to-physics-observer",
-        .phase = RVX::ECS::ProcessorPhase::SceneToPhysics,
+        .name = "simulation",
+        .phase = RVX::ECS::ProcessorPhase::FixedSimulation,
         .stepMode = RVX::ECS::ProcessorStepMode::Fixed,
-        .run = [entity, &sceneToPhysicsX](RVX::ECS::Registry& registry)
+        .run =
+            [entity, &simulationX](RVX::ECS::Registry& registry)
         {
             const auto* transform = registry.TryGet<RVX::SceneECS::SimulationWorldTransform>(entity);
             ASSERT_NE(transform, nullptr);
-            sceneToPhysicsX = transform->matrix[3].x;
-        },
-    }));
-    ASSERT_TRUE(runtime.RegisterProcessor({
-        .name = "physics-to-scene-local-write",
-        .phase = RVX::ECS::ProcessorPhase::PhysicsToScene,
-        .stepMode = RVX::ECS::ProcessorStepMode::Fixed,
-        .run = [entity](RVX::ECS::Registry& registry)
-        {
+            simulationX = transform->matrix[3].x;
             EXPECT_TRUE(registry.Write<RVX::SceneECS::LocalTransform>(
                 entity,
                 [](RVX::SceneECS::LocalTransform& local) { local.translation.x = 7.0f; }));
@@ -1962,9 +1950,9 @@ TEST(EcsSceneOrchestrationValidation, FixedTransformsResolveBeforeSceneToPhysics
         .fixedStepCount = 1,
     });
     ASSERT_TRUE(tick.succeeded);
-    EXPECT_GE(tick.prePhysicsFixedTransforms.resolvedCount, 1u);
+    EXPECT_GE(tick.beforeSimulationTransforms.resolvedCount, 1u);
     EXPECT_GE(tick.fixedTransforms.resolvedCount, 1u);
-    EXPECT_FLOAT_EQ(sceneToPhysicsX, 5.0f);
+    EXPECT_FLOAT_EQ(simulationX, 5.0f);
     EXPECT_FLOAT_EQ(fixedResolveX, 7.0f);
 }
 

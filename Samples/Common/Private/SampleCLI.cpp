@@ -2528,14 +2528,6 @@ namespace RVX
                    << Diagnostics::JsonString(runtime.diagnostic) << "\n";
             stream << "  },\n";
         }
-        stream << "  \"requestedPhysicsBackend\": "
-               << Diagnostics::JsonString(report.requestedPhysicsBackend) << ",\n";
-        stream << "  \"actualPhysicsBackend\": "
-               << Diagnostics::JsonString(report.actualPhysicsBackend) << ",\n";
-        stream << "  \"physicsBackendFallbackActive\": "
-               << Diagnostics::JsonBool(report.physicsBackendFallbackActive) << ",\n";
-        stream << "  \"physicsDiagnosticsAvailable\": "
-               << Diagnostics::JsonBool(report.physicsDiagnosticsAvailable) << ",\n";
         stream << "  \"diagnostics\": " << Diagnostics::JsonBool(report.diagnostics) << ",\n";
         stream << "  \"screenshotPath\": " << Diagnostics::JsonString(report.screenshotPath.string()) << ",\n";
         stream << "  \"assetId\": " << Diagnostics::JsonString(report.assetId) << ",\n";
@@ -2922,8 +2914,6 @@ namespace RVX
                    << ecs.localTransformWriteVersion << ",\n";
             stream << "    \"renderWorldTransformWriteVersion\": "
                    << ecs.renderWorldTransformWriteVersion << ",\n";
-            stream << "    \"physicsBodySideTableEntryCount\": "
-                   << ecs.physicsBodySideTableEntryCount << ",\n";
             stream << "    \"animationBindingSideTableEntryCount\": "
                    << ecs.animationBindingSideTableEntryCount << ",\n";
             stream << "    \"resourceAnimationPlaybackSideTableEntryCount\": "

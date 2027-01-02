@@ -5,7 +5,6 @@
 #include "Scene/ECS/AnimationFragments.h"
 #include "Scene/ECS/Fragments.h"
 #include "Scene/ECS/FrozenSceneSnapshot.h"
-#include "Scene/ECS/PhysicsFragments.h"
 #include "Scene/ECS/RenderFragments.h"
 #include "Scene/ECS/RetirementFragments.h"
 #include "Scene/ECS/SceneEcsRuntime.h"
