@@ -203,6 +203,10 @@ TEST(AnimationCharacterSampleValidation, DeclaresPureEcsAssetsAndDirectQualifica
 {
     AnimationCharacterSample sample;
     const SampleInfo& info = sample.GetInfo();
+    // Positional initializers shift when SampleInfo gains a field.
+    EXPECT_TRUE(info.requiredEffectAssetIds.empty());
+    EXPECT_EQ(info.requiredCookedAssetIds,
+              (std::vector<std::string>{"casual-female", "casual-female-walk-root-motion"}));
     EXPECT_EQ(info.id, "animation-character");
     EXPECT_EQ(info.defaultAssetId, "casual-female");
     EXPECT_EQ(info.defaultRenderPath, SampleRenderPath::Direct);
