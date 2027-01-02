@@ -1,6 +1,9 @@
 #include "DX12SwapChain.h"
 #include "DX12Device.h"
 
+#include <chrono>
+#include <thread>
+
 namespace RVX
 {
     DX12SwapChain::DX12SwapChain(DX12Device* device, const RHISwapChainDesc& desc)
@@ -213,15 +216,10 @@ namespace RVX
 
     RHIPresentResult DX12SwapChain::ClassifyPresentResult(HRESULT result) noexcept
     {
-        if (result == S_OK)
-        {
-            return RHIPresentResult::Presented;
-        }
-        if (result == DXGI_STATUS_OCCLUDED)
-        {
-            return RHIPresentResult::NotPresented;
-        }
-        return RHIPresentResult::Failed;
+        // Occluded is a success code. DXGI took the frame, but the window is covered
+        // or the display is off. Nothing that waits for frames may stop for that.
+        return result == S_OK || result == DXGI_STATUS_OCCLUDED ? RHIPresentResult::Presented
+                                                                : RHIPresentResult::Failed;
     }
 
     void DX12SwapChain::LogPresentIssue(
@@ -233,13 +231,11 @@ namespace RVX
         WINDOWINFO info{};
         info.cbSize = sizeof(info);
         const bool known = window && GetWindowInfo(window, &info);
-        const bool occluded = result == DXGI_STATUS_OCCLUDED;
-        logger.log(occluded ? spdlog::level::warn : spdlog::level::err,
-                   "DX12 Present {} frame={} surfaceGeneration={} hr=0x{:08X} "
+        logger.log(spdlog::level::err,
+                   "DX12 Present failed frame={} surfaceGeneration={} hr=0x{:08X} "
                    "syncInterval={} flags=0x{:08X} buffers={}x{} "
                    "windowKnown={} styleVisible={} minimized={} client={}x{}",
-                   occluded ? "occluded" : "failed", frameSequence, surfaceGeneration,
-                   static_cast<uint32>(result), syncInterval, flags, width, height,
+                   frameSequence, surfaceGeneration, static_cast<uint32>(result), syncInterval, flags, width, height,
                    known, known ? ((info.dwStyle & WS_VISIBLE) ? 1 : 0) : -1,
                    known ? ((info.dwStyle & WS_MINIMIZE) ? 1 : 0) : -1,
                    known ? info.rcClient.right - info.rcClient.left : -1L,
@@ -268,7 +264,19 @@ namespace RVX
         if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET)
             m_device->HandleDeviceLost(hr, RHIDeviceFaultOperation::Present);
 
-        if (hr != S_OK)
+        const bool occluded = hr == DXGI_STATUS_OCCLUDED;
+        if (occluded != m_occluded)
+        {
+            m_occluded = occluded;
+            RVX_RHI_INFO("DX12: the window is {}", occluded ? "covered or the display is off" : "visible again");
+        }
+        if (occluded && m_vsync)
+        {
+            // Present returns at once in this state. Keep the pace that vsync would give.
+            std::this_thread::sleep_for(std::chrono::milliseconds(16));
+        }
+
+        if (FAILED(hr))
         {
             try
             {

@@ -2156,16 +2156,12 @@ TEST(DX12Validation, SwapChainTearingFlagsAreCreationAndPresentCoherent)
     EXPECT_NE(tearingPresent & DXGI_PRESENT_ALLOW_TEARING, 0U);
 }
 
-TEST(DX12Validation, PresentResultRejectsOcclusionDespiteSuccessfulHRESULT)
+TEST(DX12Validation, CoveredWindowStillCountsAsPresented)
 {
     EXPECT_EQ(DX12SwapChain::ClassifyPresentResult(S_OK),
               RHIPresentResult::Presented);
 
-    ASSERT_TRUE(SUCCEEDED(DXGI_STATUS_OCCLUDED));
-    const RHIPresentResult occluded =
-        DX12SwapChain::ClassifyPresentResult(DXGI_STATUS_OCCLUDED);
-    EXPECT_EQ(occluded, RHIPresentResult::NotPresented);
-    EXPECT_FALSE(IsRHIPresentAccepted(occluded));
+    EXPECT_TRUE(IsRHIPresentAccepted(DX12SwapChain::ClassifyPresentResult(DXGI_STATUS_OCCLUDED)));
 
     EXPECT_EQ(DX12SwapChain::ClassifyPresentResult(E_FAIL),
               RHIPresentResult::Failed);
@@ -2185,13 +2181,13 @@ TEST(DX12Validation, PresentIssueCorrelatesNativeStatusWithSubmittedFrame)
                                         0, 0, 96, 64, nullptr, nullptr,
                                         GetModuleHandleW(nullptr), nullptr);
     ASSERT_NE(window, nullptr);
-    DX12SwapChain::LogPresentIssue(logger, window, DXGI_STATUS_OCCLUDED,
-                                   0, DXGI_PRESENT_ALLOW_TEARING,
+    DX12SwapChain::LogPresentIssue(logger, window, DXGI_ERROR_INVALID_CALL, 0, DXGI_PRESENT_ALLOW_TEARING,
                                    0x100000273ULL, 0x100000002ULL, 2560, 1440);
     EXPECT_TRUE(DestroyWindow(window));
     const std::string first = output.str();
-    EXPECT_NE(first.find("warning DX12 Present occluded frame=4294967923 "
-                         "surfaceGeneration=4294967298 hr=0x087A0001"), std::string::npos);
+    EXPECT_NE(first.find("error DX12 Present failed frame=4294967923 "
+                         "surfaceGeneration=4294967298 hr=0x887A0001"),
+              std::string::npos);
     EXPECT_NE(first.find("syncInterval=0 flags=0x00000200 buffers=2560x1440"),
               std::string::npos);
     EXPECT_NE(first.find("windowKnown=true styleVisible=0 minimized=0 client=96x64"),
