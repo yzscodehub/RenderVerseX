@@ -1204,7 +1204,13 @@ EcsFrameExtractionResult EcsFrameExtractor::Extract(
         currentScene.sky = std::move(sky);
         currentScene.skySourceId = sourceSky.id;
 
-        if (sourceSky.contributesToLighting)
+        // A plain color or procedural sky has no lighting textures. That is a
+        // complete scene, unlike one whose textures are still loading.
+        const bool hasLightingTextures = sourceSky.irradianceAssetId.IsValid() ||
+                                         sourceSky.prefilteredEnvironmentAssetId.IsValid() ||
+                                         sourceSky.brdfLutAssetId.IsValid() ||
+                                         sourceSky.localIrradianceAssetId.IsValid();
+        if (sourceSky.contributesToLighting && hasLightingTextures)
         {
             RenderEnvironmentSnapshot environment;
             if (!ResolveRequiredAsset(input.assetResolver,
