@@ -100,6 +100,7 @@ namespace
             frame->scene = *scene;
             frame->depthSnapshot = *depthSnapshot;
             std::vector<Batch> batches;
+            batches.reserve(m_items.size());
             for (const ParticleRenderItem& item : m_items)
             {
                 batches.push_back(MakeBatch(item));

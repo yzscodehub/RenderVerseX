@@ -77,6 +77,7 @@ namespace
         void AddPasses(RenderFeatureGraphBuilder& builder, RenderGraphBlackboard& blackboard) override
         {
             std::vector<SurfaceRenderer::Item> items;
+            items.reserve(m_rivers.size());
             for (const Drawn& river : m_rivers)
             {
                 items.push_back({.vertices = river.vertices, .count = static_cast<uint32>(river.item.ribbon->size())});

@@ -45,6 +45,6 @@ namespace RVX
 
     /** @brief Draw the queue on its own, in a frame without transparent meshes. */
     [[nodiscard]] bool AddTransparentDrawPass(RenderFeatureGraphBuilder& builder,
-                                              std::shared_ptr<TransparentDrawQueue> queue, RGTextureHandle color,
+                                              const std::shared_ptr<TransparentDrawQueue>& queue, RGTextureHandle color,
                                               RGTextureHandle depth);
 } // namespace RVX

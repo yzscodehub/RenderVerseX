@@ -79,20 +79,19 @@ std::unique_ptr<const RenderFramePacketV5> RenderFramePacketV5::Create(
         return {};
 
     return std::unique_ptr<const RenderFramePacketV5>(new RenderFramePacketV5(
-        std::move(header), std::move(viewFamily), std::move(historyIdentity), std::move(settings),
-        std::move(captureRequest), std::move(diagnostics), std::move(channels)));
+        header, std::move(viewFamily), historyIdentity, settings, captureRequest, diagnostics, std::move(channels)));
 }
 
 RenderFramePacketV5::RenderFramePacketV5(RenderFrameHeaderV5 header, RenderViewFamilySnapshot viewFamily,
                                          RenderViewHistoryIdentity historyIdentity, RenderFrameSettings settings,
                                          RenderFrameCaptureRequest captureRequest,
                                          RenderExtractionDiagnostics diagnostics, RenderChannelSet channels)
-    : m_header(std::move(header)),
+    : m_header(header),
       m_viewFamily(std::move(viewFamily)),
-      m_historyIdentity(std::move(historyIdentity)),
-      m_settings(std::move(settings)),
-      m_captureRequest(std::move(captureRequest)),
-      m_diagnostics(std::move(diagnostics)),
+      m_historyIdentity(historyIdentity),
+      m_settings(settings),
+      m_captureRequest(captureRequest),
+      m_diagnostics(diagnostics),
       m_channels(std::move(channels))
 {
 }

@@ -97,7 +97,7 @@ void TransparentDrawQueue::Draw(size_t end, RenderGraphPassContext& context)
     commands.EndRenderPass();
 }
 
-bool AddTransparentDrawPass(RenderFeatureGraphBuilder& builder, std::shared_ptr<TransparentDrawQueue> queue,
+bool AddTransparentDrawPass(RenderFeatureGraphBuilder& builder, const std::shared_ptr<TransparentDrawQueue>& queue,
                             RGTextureHandle color, RGTextureHandle depth)
 {
     struct PassData

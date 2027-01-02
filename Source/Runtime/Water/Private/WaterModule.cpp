@@ -83,9 +83,11 @@ namespace
                 RVX_SCENE_ERROR("The river of entity {} is not drawn: {}", entity.GetIndex(), problem);
                 return {};
             }
-            return {.ribbon = std::make_shared<const std::vector<RiverVertex>>(BuildRiverRibbon(river, transform)),
-                    .speed = river.speed,
-                    .color = river.color};
+            RiverRenderItem item;
+            item.ribbon = std::make_shared<const std::vector<RiverVertex>>(BuildRiverRibbon(river, transform));
+            item.speed = river.speed;
+            item.color = river.color;
+            return item;
         }
 
         SceneECS::SceneEcsRuntime& m_scene;
