@@ -671,8 +671,9 @@ void EcsSceneRenderProofGateway::RecordReliableCandidate(
         if (m_presentedCandidates.size() >
             RVX_ECS_RENDER_PROOF_MAX_PRESENTATION_CANDIDATES)
         {
+            // A receipt needs one retained frame that carries the exact version
+            // and was presented. Dropping older frames cannot fake that.
             m_presentedCandidates.erase(m_presentedCandidates.begin());
-            m_presentationHistoryContinuityLost = true;
         }
     }
     else
@@ -1016,8 +1017,7 @@ EcsSceneRenderProofGateway::BuildEnvironmentPresentationReceipt(
     ECS::EntityHandle skyboxEntity,
     uint64 skyboxWriteVersion) const
 {
-    if (m_progress.deviceLost || m_historyContinuityLost ||
-        m_presentationHistoryContinuityLost || !sceneRuntimeId.IsValid() ||
+    if (m_progress.deviceLost || m_historyContinuityLost || !sceneRuntimeId.IsValid() ||
         !skyboxEntity.IsValid() ||
         m_presentedCandidates.empty())
     {

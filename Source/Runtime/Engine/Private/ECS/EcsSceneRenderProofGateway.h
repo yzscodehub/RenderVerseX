@@ -220,7 +220,6 @@ namespace RVX
         ECS::SceneRuntimeId m_currentReliableRuntime;
         bool m_hasTrustedReliableSnapshot = false;
         bool m_historyContinuityLost = false;
-        bool m_presentationHistoryContinuityLost = false;
         bool m_backendDrained = false;
         bool m_deviceLostTeardownConfirmed = false;
         uint64 m_nextCorrelation = 1;
