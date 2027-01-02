@@ -8,6 +8,7 @@
 #include "ECS/Registry.h"
 #include "RenderContracts/NatureRenderSnapshot.h"
 #include "RenderContracts/ParticleRenderSnapshot.h"
+#include "RenderContracts/RenderChannel.h"
 #include "RenderContracts/TerrainRenderSnapshot.h"
 #include "RenderContracts/WaterRenderSnapshot.h"
 #include "Scene/ECS/AnimationFragments.h"
@@ -279,6 +280,8 @@ namespace RVX::SceneECS
         std::vector<FrozenSceneLandscape> landscape;
         std::vector<FrozenSceneVegetation> vegetation;
         std::vector<FrozenSceneRiver> rivers;
+        /** What the modules published. */
+        RenderChannelSet channels;
         std::optional<FrozenSceneObjectId> selectedCamera;
     };
 

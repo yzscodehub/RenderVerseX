@@ -1,7 +1,9 @@
 #include "Common/GpuTestUtils.h"
+#include "Common/MarkerModule.h"
 #include "Core/Job/JobSystem.h"
 #include "Engine/Engine.h"
 #include "EngineDevelopmentComposition/EngineDevelopmentComposition.h"
+#include "MarkerRenderFeature.h"
 #include "Render/RenderSubsystem.h"
 #include "Resource/ResourceSubsystem.h"
 #include "Runtime/Window/WindowSubsystem.h"
@@ -74,6 +76,7 @@ protected:
         config.initialRenderFrameSettings.shadows.enabled = false;
         config.initialRenderFrameSettings.rayTracing.enabled = false;
         m_engine.SetConfig(config);
+        AddModules();
 
         auto* window = m_engine.AddSubsystem<WindowSubsystem>();
         ASSERT_NE(window, nullptr);
@@ -89,6 +92,8 @@ protected:
         ASSERT_NE(m_render, nullptr);
         ASSERT_TRUE(m_engine.Initialize());
     }
+
+    virtual void AddModules() {}
 
     template<typename Predicate>
     bool TickUntil(Predicate done)
@@ -160,6 +165,87 @@ protected:
         }
     }
 };
+
+class EngineModuleValidation : public EngineWorldLifecycleValidation
+{
+protected:
+    void AddModules() override
+    {
+        m_engine.AddModule(std::make_unique<RVX::Test::MarkerModule>(&RVX::Test::CreateMarkerRenderFeature));
+    }
+
+    /** One finished frame. */
+    RenderFrameCaptureResult TakePicture()
+    {
+        const EngineConfig& config = m_engine.GetConfig();
+        RenderFrameCaptureRequest request;
+        request.requestId = ++m_requestId;
+        request.kind = RenderFrameCaptureKind::Color;
+        request.width = config.windowWidth;
+        request.height = config.windowHeight;
+        EXPECT_TRUE(m_engine.RequestRenderFrameCapture(request));
+        RenderFrameCaptureResult picture;
+        EXPECT_TRUE(TickUntil(
+            [&]
+            {
+                picture = m_render->GetDiagnosticsSnapshot().lastCapture;
+                return picture.requestId == m_requestId && picture.IsComplete();
+            }))
+            << picture.message;
+        return picture;
+    }
+
+    /** How much more red than blue a pixel is. The position goes from 0 to 1. */
+    static int GetRedness(const RenderFrameCaptureResult& picture, float32 x, float32 y)
+    {
+        const auto column = static_cast<size_t>(x * static_cast<float32>(picture.width - 1));
+        const auto row = static_cast<size_t>(y * static_cast<float32>(picture.height - 1));
+        const uint8* pixel = picture.bytes.data() + row * picture.rowPitch + column * picture.bytesPerPixel;
+        const bool redFirst = picture.format == RHIFormat::RGBA8_UNORM || picture.format == RHIFormat::RGBA8_UNORM_SRGB;
+        return redFirst ? pixel[0] - pixel[2] : pixel[2] - pixel[0];
+    }
+
+private:
+    uint64 m_requestId = 0;
+};
+
+// The renderer, the scene and the engine know nothing about markers, not even their name.
+TEST_F(EngineModuleValidation, AModuleDrawsItsOwnObjects)
+{
+    ASSERT_NO_FATAL_FAILURE(CreateAndPresent("WithMarkers"));
+    SceneECS::SceneEcsRuntime& scene = m_engine.GetActiveWorld()->GetSceneEcsRuntime();
+    const RenderFrameCaptureResult empty = TakePicture();
+    ASSERT_TRUE(empty.IsComplete());
+    EXPECT_LT(GetRedness(empty, 0.5f, 0.5f), 40);
+
+    SceneECS::RuntimeEntityDesc box;
+    box.localTransform.translation = Vec3(0.0f, 0.0f, -4.0f);
+    const ECS::EntityHandle entity = scene.CreateEntity(box);
+    ASSERT_TRUE(scene.AddFragment<RVX::Test::Marker>(entity, {.color = Vec4(1.0f, 0.0f, 0.0f, 1.0f)}));
+    const RenderFrameCaptureResult drawn = TakePicture();
+    ASSERT_TRUE(drawn.IsComplete());
+    EXPECT_GT(GetRedness(drawn, 0.5f, 0.5f), 80);
+    EXPECT_LT(GetRedness(drawn, 0.05f, 0.05f), 40);
+
+    RenderFrameSettings settings = m_engine.GetRenderFrameSettings();
+    settings.pipelineRequest.recipe = RenderPipelineRecipe::DeferredQuality;
+    ASSERT_TRUE(m_engine.SetRenderFrameSettings(settings));
+    const RenderFrameCaptureResult deferred = TakePicture();
+    ASSERT_TRUE(deferred.IsComplete());
+    EXPECT_GT(GetRedness(deferred, 0.5f, 0.5f), 80);
+    EXPECT_EQ(m_render->GetDiagnosticsSnapshot().frameFeatures.executionReceipt.resolvedRecipe,
+              RenderPipelineRecipe::DeferredQuality);
+
+    const auto* counter = m_engine.GetModuleServices().Find<RVX::Test::IMarkerCounter>();
+    ASSERT_NE(counter, nullptr);
+    EXPECT_EQ(counter->GetMarkerCount(), 1u);
+    ASSERT_EQ(scene.RequestDestroy(entity), SceneECS::DestroyRequestResult::Accepted);
+    ASSERT_TRUE(TickUntil([&] { return !scene.GetRegistry().IsAlive(entity); }));
+    EXPECT_EQ(counter->GetMarkerCount(), 0u);
+    const RenderFrameCaptureResult gone = TakePicture();
+    ASSERT_TRUE(gone.IsComplete());
+    EXPECT_LT(GetRedness(gone, 0.5f, 0.5f), 40);
+}
 
 // Use an exactly representable step. Zero-delta recovery distinguishes
 // previously consumed simulation time from a newly requested substep.

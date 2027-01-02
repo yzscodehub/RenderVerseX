@@ -186,6 +186,7 @@ namespace
                 std::move(shaderProgramProvider));
             m_sceneRenderer->SetExecutionBuildIdentity(
                 config.executionBuildIdentity);
+            m_sceneRenderer->SetModuleFeatures(config.features);
             m_sceneRenderer->Initialize(m_context.get(),
                                         &m_resourceRegistry,
                                         &m_retirementQueue,

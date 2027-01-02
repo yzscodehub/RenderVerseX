@@ -262,6 +262,7 @@ namespace RVX
         std::vector<EcsFrozenSceneLandscapeValue> landscape;
         std::vector<EcsFrozenSceneVegetationValue> vegetation;
         std::vector<EcsFrozenSceneRiverValue> rivers;
+        RenderChannelSet channels;
         std::optional<uint64> selectedCameraId;
         ECS::SceneRuntimeId sceneRuntimeId;
         uint64 snapshotRevision = 0;

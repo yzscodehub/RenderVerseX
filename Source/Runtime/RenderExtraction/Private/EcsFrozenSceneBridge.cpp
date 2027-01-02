@@ -417,6 +417,7 @@ bool EcsFrozenSceneBridge::Build(
 
     outOutput.sceneRuntimeId = snapshot.sceneRuntimeId;
     outOutput.snapshotRevision = snapshot.revision;
+    outOutput.channels = snapshot.channels;
     outOutput.structuralJournalSequence = snapshot.structuralJournalSequence;
     outOutput.renderWorldTransformWriteVersion =
         snapshot.renderWorldTransformWriteVersion;

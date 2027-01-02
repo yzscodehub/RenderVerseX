@@ -133,6 +133,7 @@ bool SceneRenderer::SetupDefaultRenderFeatures()
         : nullptr;
     dependencies.shaderProgramProvider = m_shaderProgramProvider.get();
     dependencies.featureSnapshot = m_featureSnapshot.get();
+    dependencies.moduleFeatures = m_moduleFeatures;
     dependencies.shadowConfig = m_shadowPassConfig;
     dependencies.reverseZ = m_pipelineCache != nullptr &&
         m_pipelineCache->GetConfig().reverseZ;
@@ -1987,6 +1988,7 @@ RenderFrameApplyResult SceneRenderer::ApplyFrameV5(
         // reach RHI binding. Preserve the accepted scene's request separately
         // so diagnostics can still distinguish it from no IBL request.
         m_environmentIBLRequested = environmentIBLRequested;
+        m_channels = frame.GetChannels();
         m_reflectionFrameOwner->CaptureProbeSnapshots(scene);
     }
     return FinalizeFrameApply(frame, std::move(result), registry);
@@ -8929,6 +8931,7 @@ void SceneRenderer::BuildRenderGraph()
     featureContext.snapshotInputs = RenderFeatureSnapshotView(
         m_featureSnapshot,
         GetBuiltinRenderFeatureChannelRegistry());
+    featureContext.channels = m_channels;
     if (featureDevice != nullptr)
     {
         const RHICapabilities& capabilities =

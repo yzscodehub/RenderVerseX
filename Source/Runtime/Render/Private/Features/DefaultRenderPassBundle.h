@@ -3,10 +3,12 @@
 #include "Render/Passes/IRenderPass.h"
 #include "Render/Passes/ShadowPass.h"
 #include "Renderer/RenderPassRegistry.h"
+#include "RenderContracts/RenderFeatureFactory.h"
 
 #include <cstddef>
 #include <memory>
 #include <type_traits>
+#include <vector>
 
 namespace RVX
 {
@@ -46,6 +48,8 @@ namespace RVX
         IShaderProgramProvider* shaderProgramProvider = nullptr;
         const RenderFeatureSnapshot* featureSnapshot = nullptr;
         ShadowPassConfig shadowConfig{};
+        /** Features of modules. They draw after the opaque objects and before the transparent ones. */
+        std::vector<RenderFeatureFactory> moduleFeatures{};
         bool reverseZ = false;
     };
 

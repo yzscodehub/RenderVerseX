@@ -2,6 +2,7 @@
 
 #include "Features/DefaultRenderPassBundle.h"
 #include "Render/Features/RenderFeatureRegistry.h"
+#include "Render/Features/RenderFeatureServices.h"
 #include "Render/Passes/RenderPassRecordContext.h"
 #include "Render/PostProcess/PostProcessStack.h"
 #include "Render/PostProcess/SSR.h"
@@ -320,6 +321,8 @@ namespace RVX
         std::unique_ptr<DefaultRenderPassBundle> m_passBundle;
         std::unique_ptr<RenderFeatureRegistry> m_featureRegistry;
         std::vector<IRenderFeature*> m_featureIndex;
+        std::vector<RenderFeatureFactory> m_moduleFeatures;
+        std::optional<RenderFeatureServices> m_moduleFeatureServices;
         std::unique_ptr<PostProcessStack> m_postProcessStack;
         std::unique_ptr<OpaqueSceneColorHistory> m_opaqueSceneColorHistory;
         std::unique_ptr<DiffuseGI> m_diffuseGI;

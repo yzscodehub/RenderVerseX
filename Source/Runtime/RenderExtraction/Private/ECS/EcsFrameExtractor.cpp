@@ -1719,9 +1719,8 @@ EcsFrameExtractionResult EcsFrameExtractor::Extract(
     // the packet inputs. The factory allocation itself is deliberately outside
     // this update-owned preparation metric.
     finalizeDuration();
-    result.frameV5 = RenderFramePacketV5::Create(
-        header, std::move(view), input.settings, input.captureRequest,
-        result.diagnostics);
+    result.frameV5 = RenderFramePacketV5::Create(header, std::move(view), input.settings, input.captureRequest,
+                                                 result.diagnostics, source.channels);
     if (result.frameV5 == nullptr)
     {
         // No immutable packet exists, so no prepared candidate may remain

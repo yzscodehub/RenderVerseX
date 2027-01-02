@@ -18,6 +18,7 @@ namespace
 {
     using Test::IMarkerCounter;
     using Test::Marker;
+    using Test::MarkerBox;
     using Test::MarkerModule;
 
     class LogEnvironment final : public ::testing::Environment
@@ -212,6 +213,50 @@ TEST(ModuleInterfaceValidation, ObjectsFollowTheirEntities)
     ASSERT_TRUE(world.scene.RemoveFragment<Marker>(first));
     ASSERT_TRUE(world.Tick());
     EXPECT_EQ(counter->GetMarkerCount(), 1u);
+}
+
+TEST(ModuleInterfaceValidation, FramesShareAChannelUntilAValueChanges)
+{
+    MarkerHost modules;
+    TestWorld world(modules.host);
+    ASSERT_TRUE(world.composition.Initialize());
+    const ECS::EntityHandle red = world.scene.CreateEntity();
+    const ECS::EntityHandle blue = world.scene.CreateEntity();
+    ASSERT_TRUE(world.scene.AddFragment<Marker>(red, {.color = Vec4(1.0f, 0.0f, 0.0f, 1.0f)}));
+    ASSERT_TRUE(world.scene.AddFragment<Marker>(blue, {.color = Vec4(0.0f, 0.0f, 1.0f, 1.0f)}));
+    const auto getFrame = [&world]
+    {
+        EXPECT_TRUE(world.Tick());
+        return world.scene.GetLatestFrozenSnapshot()->channels;
+    };
+
+    const RenderChannelSet first = getFrame();
+    const auto items = first.Get<MarkerBox>();
+    ASSERT_EQ(items.size(), 2u);
+    EXPECT_EQ(items[0].source.entitySlot, red.GetIndex());
+    EXPECT_EQ(items[0].value.color.x, 1.0f);
+    EXPECT_EQ(items[1].value.color.z, 1.0f);
+    EXPECT_TRUE(first.Get<int>().empty());
+
+    const RenderChannelSet unchanged = getFrame();
+    EXPECT_EQ(unchanged.Get<MarkerBox>().data(), items.data());
+
+    ASSERT_TRUE(world.scene.SetFragment(blue, Marker{.color = Vec4(0.0f, 1.0f, 0.0f, 1.0f)}));
+    const RenderChannelSet changed = getFrame();
+    ASSERT_EQ(changed.Get<MarkerBox>().size(), 2u);
+    EXPECT_EQ(changed.Get<MarkerBox>()[0].revision, items[0].revision);
+    EXPECT_GT(changed.Get<MarkerBox>()[1].revision, items[1].revision);
+    EXPECT_EQ(changed.Get<MarkerBox>()[1].value.color.y, 1.0f);
+    EXPECT_EQ(items[1].value.color.z, 1.0f) << "an older frame must keep its values";
+
+    ASSERT_TRUE(world.scene.RemoveFragment<Marker>(red));
+    const RenderChannelSet fewer = getFrame();
+    ASSERT_EQ(fewer.Get<MarkerBox>().size(), 1u);
+    EXPECT_EQ(fewer.Get<MarkerBox>()[0].source.entitySlot, blue.GetIndex());
+
+    ASSERT_EQ(world.scene.RequestDestroy(blue, SceneECS::ToCleanupDomainMask(SceneECS::CleanupDomain::None)),
+              SceneECS::DestroyRequestResult::Accepted);
+    EXPECT_TRUE(getFrame().Get<MarkerBox>().empty());
 }
 
 TEST(ModuleInterfaceValidation, AnEntityStaysUntilItsModuleHasReleasedIt)

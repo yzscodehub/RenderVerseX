@@ -8,6 +8,7 @@
 #include "Core/Types.h"
 #include "Render/PostProcess/PostProcessTypes.h"
 #include "RenderContracts/FeatureChannelContracts.h"
+#include "RenderContracts/RenderChannel.h"
 #include "RenderContracts/RenderExposure.h"
 #include "RenderContracts/RenderFeatureChannelRegistry.h"
 #include "RenderContracts/RenderFrameTypes.h"
@@ -65,6 +66,8 @@ namespace RVX
         inline constexpr RenderFeatureId VolumetricLighting{12};
         /** Indirect diffuse transport and explicit raster-lighting passthrough. */
         inline constexpr RenderFeatureId DiffuseGI{13};
+        /** The features of modules get their identities from here on. */
+        inline constexpr uint32 FirstOfModules = 1000;
     } // namespace BuiltinRenderFeatureIds
 
     /** @brief Legal feature bands. Resource edges determine actual execution order. */
@@ -331,6 +334,8 @@ namespace RVX
         std::shared_ptr<const RenderViewFamilySnapshot> viewFamily{};
         /** @brief Immutable typed feature channels retained through preparation. */
         RenderFeatureSnapshotView snapshotInputs{};
+        /** @brief What the modules published for this frame. */
+        RenderChannelSet channels{};
     };
 
     /** @brief One feature's graph-registration and execution evidence. */

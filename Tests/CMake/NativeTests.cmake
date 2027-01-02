@@ -23,11 +23,14 @@ if(RVX_NATIVE_LIFECYCLE_BACKEND)
     rvx_add_gtest(
         NAME EngineWorldLifecycleValidation
         LANE native
-        SOURCES EngineWorldLifecycleValidation/main.cpp
+        SOURCES
+            EngineWorldLifecycleValidation/main.cpp
+            EngineWorldLifecycleValidation/MarkerRenderFeature.cpp
         LIBS
             RVX::EngineDevelopmentComposition
             RVX::Engine
             RVX::HAL
+            RVX::ModuleApi
             RVX::Render
             RVX::RenderExtraction
             RVX::RHI_BackendFactory

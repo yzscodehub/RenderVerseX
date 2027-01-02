@@ -14,6 +14,7 @@
 #include "Scene/ECS/Fragments.h"
 #include "Scene/ECS/RetirementFragments.h"
 #include "Scene/ECS/SceneFeatureSnapshotStore.h"
+#include "Scene/ECS/SceneRenderChannels.h"
 #include "Scene/ECS/SceneSkinningSnapshotStore.h"
 #include "Scene/ECS/SceneSpatialIndex.h"
 #include "Scene/ECS/TransformHierarchy.h"
@@ -952,6 +953,8 @@ namespace RVX::SceneECS
         {
             return m_latestFrozenSnapshot;
         }
+        /** @brief Where modules hand their values to the renderer. */
+        [[nodiscard]] SceneRenderChannels& GetRenderChannels() { return m_renderChannels; }
         /** @brief Publish a complete Particle value only from the Feature processor phase. */
         [[nodiscard]] bool PublishParticleFeatureSnapshot(
             ECS::EntityHandle entity,
@@ -1276,6 +1279,7 @@ namespace RVX::SceneECS
         SceneSnapshotBuilder m_sceneSnapshotBuilder;
         uint64 m_frozenMeshProjectionReuses = 0;
         SceneFeatureSnapshotStore m_featureSnapshotStore;
+        SceneRenderChannels m_renderChannels{m_registry};
         SceneSkinningSnapshotStore m_skinningSnapshotStore;
         std::shared_ptr<const FrozenSceneSnapshot> m_latestFrozenSnapshot;
         std::optional<ECS::ProcessorPhase> m_executingProcessorPhase;

@@ -5,6 +5,7 @@
  * @brief Latest-complete-wins frame state referencing a persistent scene revision
  */
 
+#include "RenderContracts/RenderChannel.h"
 #include "RenderContracts/RenderFrameTypes.h"
 
 #include <memory>
@@ -39,12 +40,11 @@ namespace RVX
     class RenderFramePacketV5 final
     {
     public:
-        static std::unique_ptr<const RenderFramePacketV5> Create(
-            RenderFrameHeaderV5 header,
-            RenderViewSnapshot view,
-            RenderFrameSettings settings,
-            RenderFrameCaptureRequest captureRequest,
-            RenderExtractionDiagnostics diagnostics);
+        static std::unique_ptr<const RenderFramePacketV5> Create(RenderFrameHeaderV5 header, RenderViewSnapshot view,
+                                                                 RenderFrameSettings settings,
+                                                                 RenderFrameCaptureRequest captureRequest,
+                                                                 RenderExtractionDiagnostics diagnostics,
+                                                                 RenderChannelSet channels = {});
 
         [[nodiscard]] const RenderFrameHeaderV5& GetHeader() const { return m_header; }
         [[nodiscard]] const RenderViewFamilySnapshot& GetViewFamily() const
@@ -72,14 +72,13 @@ namespace RVX
         {
             return m_diagnostics;
         }
+        [[nodiscard]] const RenderChannelSet& GetChannels() const { return m_channels; }
 
     private:
-        RenderFramePacketV5(RenderFrameHeaderV5 header,
-                            RenderViewFamilySnapshot viewFamily,
-                            RenderViewHistoryIdentity historyIdentity,
-                            RenderFrameSettings settings,
-                            RenderFrameCaptureRequest captureRequest,
-                            RenderExtractionDiagnostics diagnostics);
+        RenderFramePacketV5(RenderFrameHeaderV5 header, RenderViewFamilySnapshot viewFamily,
+                            RenderViewHistoryIdentity historyIdentity, RenderFrameSettings settings,
+                            RenderFrameCaptureRequest captureRequest, RenderExtractionDiagnostics diagnostics,
+                            RenderChannelSet channels);
 
         RenderFrameHeaderV5 m_header;
         RenderViewFamilySnapshot m_viewFamily;
@@ -87,5 +86,6 @@ namespace RVX
         RenderFrameSettings m_settings;
         RenderFrameCaptureRequest m_captureRequest;
         RenderExtractionDiagnostics m_diagnostics;
+        RenderChannelSet m_channels;
     };
 } // namespace RVX

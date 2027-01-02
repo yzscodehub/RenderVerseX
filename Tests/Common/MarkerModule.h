@@ -19,6 +19,14 @@ namespace RVX::Test
     {
         static constexpr bool needsModule = true;
         float32 speed = 1.0f;
+        Vec4 color{1.0f};
+    };
+
+    /** @brief What the renderer gets for a marker. */
+    struct MarkerBox
+    {
+        Mat4 world{1.0f};
+        Vec4 color{1.0f};
     };
 
     /** @brief The service of the module. */
@@ -38,15 +46,22 @@ namespace RVX::Test
         uint32 freedCount = 0;
         uint32 fixedStepCount = 0;
 
+        /** @param draw Creates the passes that draw the boxes, nothing if there is no renderer. */
+        explicit MarkerModule(RenderFeatureFactory draw = {}) : m_draw(std::move(draw)) {}
+
         ModuleInfo GetInfo() const override { return {.name = "Marker"}; }
         void Register(ModuleRegistry& registry) override
         {
             registry.Own<Marker>();
             registry.Provide<IMarkerCounter>(*this);
+            if (m_draw)
+            {
+                registry.AddRenderFeature(m_draw);
+            }
         }
-        std::unique_ptr<IWorldModule> CreateWorldModule(const WorldModuleContext&) override
+        std::unique_ptr<IWorldModule> CreateWorldModule(const WorldModuleContext& world) override
         {
-            return std::make_unique<WorldPart>(*this);
+            return std::make_unique<WorldPart>(*this, world.scene);
         }
         uint32 GetMarkerCount() const override { return createdCount - freedCount; }
 
@@ -59,8 +74,9 @@ namespace RVX::Test
         class WorldPart final : public IWorldModule
         {
         public:
-            explicit WorldPart(MarkerModule& owner)
+            WorldPart(MarkerModule& owner, SceneECS::SceneEcsRuntime& scene)
                 : m_owner(owner),
+                  m_scene(scene),
                   m_objects(
                       [&owner](Object&)
                       {
@@ -103,10 +119,25 @@ namespace RVX::Test
                         return std::optional(Object{});
                     },
                     [](ECS::EntityHandle, const Marker& marker, Object& object) { object.distance += marker.speed; });
+                for (const auto& [entity, marker] : markers)
+                {
+                    const uint64 revision = registry.GetFragmentWriteVersion<Marker>(entity) +
+                        registry.GetFragmentWriteVersion<SceneECS::RenderWorldTransform>(entity);
+                    m_scene.GetRenderChannels().Publish<MarkerBox>(
+                        entity, revision,
+                        [&]
+                        {
+                            return MarkerBox{registry.TryGet<SceneECS::RenderWorldTransform>(entity)->matrix,
+                                             marker.color};
+                        });
+                }
             }
 
             MarkerModule& m_owner;
+            SceneECS::SceneEcsRuntime& m_scene;
             RuntimeObjectTable<Object> m_objects;
         };
+
+        RenderFeatureFactory m_draw;
     };
 } // namespace RVX::Test

@@ -859,6 +859,7 @@ std::shared_ptr<const FrozenSceneSnapshot> SceneEcsRuntime::FreezeAtPresentation
         {
             return {};
         }
+        frozen.channels = m_renderChannels.Freeze();
         const bool reusedMeshes = pending.reusedMeshes;
         auto published = std::move(pending).Publish();
         if (reusedMeshes)

@@ -910,10 +910,14 @@ bool Engine::InitializeSubsystems()
             *window,
             std::move(m_runtimeDependencies.shaderPrograms),
             [this]() { return m_subsystems.DeinitializeSubsystem<RenderSubsystem>(); });
+        RenderRuntimeConfig renderConfig = m_config.renderRuntime;
+        for (const ModuleHost::Entry& entry : m_modules->GetModules())
+        {
+            const std::vector<RenderFeatureFactory>& features = entry.registry.GetRenderFeatures();
+            renderConfig.features.insert(renderConfig.features.end(), features.begin(), features.end());
+        }
         m_ecsRenderComposition = std::make_unique<EcsRenderRuntimeComposition>(
-            m_config.renderRuntime,
-            m_config.initialRenderFrameSettings,
-            std::move(services));
+            renderConfig, m_config.initialRenderFrameSettings, std::move(services));
         if (!m_ecsRenderComposition->PrepareBeforeSubsystemInitialization())
         {
             RVX_CORE_ERROR("Failed to prepare ECS Render composition");

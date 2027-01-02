@@ -47,6 +47,8 @@
 #include "Render/Qualification/RenderQualityPerformanceSession.h"
 #include "Render/Visibility/RenderVisibility.h"
 #include "RenderContracts/FeatureRenderSnapshot.h"
+#include "RenderContracts/RenderChannel.h"
+#include "RenderContracts/RenderFeatureFactory.h"
 #include "RenderContracts/RenderProxy.h"
 #include "RenderContracts/RenderSceneUpdate.h"
 #include "RHI/RHICapabilities.h"
@@ -130,6 +132,9 @@ namespace RVX
         {
             m_executionBuildIdentity = std::move(identity);
         }
+
+        /** @brief Features of modules. Call it before Initialize. */
+        void SetModuleFeatures(std::vector<RenderFeatureFactory> features) { m_moduleFeatures = std::move(features); }
 
         /**
          * @brief Shutdown and release resources
@@ -1010,6 +1015,8 @@ namespace RVX
         bool m_reflectionProbePresented = false;
         bool m_reflectionProbeAbandoned = false;
         /** @brief One immutable feature snapshot shared by every view in the frame. */
+        std::vector<RenderFeatureFactory> m_moduleFeatures;
+        RenderChannelSet m_channels;
         std::shared_ptr<const RenderFeatureSnapshot> m_featureSnapshot =
             std::make_shared<const RenderFeatureSnapshot>();
         RenderProxySnapshot m_proxySnapshot;
