@@ -21,8 +21,6 @@ set(_rvx_asset_ids
     post-processing-interior-v1
     pbr-reference-environment-cooked-v1
     transparent-materials-v1
-    particle-fire-v1
-    particle-smoke-v1
     water-surface-reference-fixture-v1
     particle-vfx-ground-caster-v1
     water-bottle-cooked-v1
@@ -76,7 +74,7 @@ file(GLOB_RECURSE _rvx_source_residue RELATIVE "${_rvx_staging}"
     "${_rvx_staging}/*.png" "${_rvx_staging}/*.jpg"
     "${_rvx_staging}/*.jpeg" "${_rvx_staging}/*.tga"
     "${_rvx_staging}/*.dds" "${_rvx_staging}/*.ktx"
-    "${_rvx_staging}/*.ktx2" "${_rvx_staging}/*.rvxparticle"
+    "${_rvx_staging}/*.ktx2"
     "${_rvx_staging}/*.hlsl" "${_rvx_staging}/*.glsl"
     "${_rvx_staging}/*.msl")
 if(_rvx_source_residue)
@@ -85,7 +83,7 @@ if(_rvx_source_residue)
 endif()
 
 file(WRITE "${_rvx_staging}/.rvx-staged"
-    "schemaVersion=1\nsource=RenderVerseSamplesCooked\nassetCount=9\n")
+    "schemaVersion=1\nsource=RenderVerseSamplesCooked\nassetCount=7\n")
 file(REMOVE_RECURSE "${_rvx_destination}")
 file(RENAME "${_rvx_staging}" "${_rvx_destination}")
 if(NOT EXISTS "${STAMP_PATH}")

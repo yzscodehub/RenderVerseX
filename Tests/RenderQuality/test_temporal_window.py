@@ -212,7 +212,7 @@ class WindowTests(unittest.TestCase):
         (self.root / (self.stem + ".log")).write_bytes(log)
         self.result.update(roomGI=False, presentedFrameSequence=44, diffuseGIFeatureId=13,
                            logSha256=hashlib.sha256(log).hexdigest(), screenSpaceReflections=mode == "diffuse")
-        self.report.update(schemaVersion=36, readiness=dict(waitRequested=True, ready=True, maximumFrames=2400,
+        self.report.update(schemaVersion=37, readiness=dict(waitRequested=True, ready=True, maximumFrames=2400,
                                                            timeoutMs=self.launch["readyTimeoutMs"]),
                            runtimeComposition=dict(runtimeOnlyComposition=True, cookedShaderProvider=True,
                                qualifiedCookedShaderProvider=True, sourceShaderFallbackEnabled=False,

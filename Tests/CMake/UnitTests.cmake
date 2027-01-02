@@ -850,26 +850,6 @@ if(TARGET RVX_SampleCommon)
             TIMEOUT 120
         )
     endif()
-
-    rvx_add_gtest(
-        NAME ParticleVfxSampleValidation
-        LANE unit
-        SOURCES ParticleVfxSampleValidation/main.cpp
-        LIBS RVX::SampleCommon
-        TAGS product.samples subsystem.particle suite.particle-vfx
-        TIMEOUT 30
-    )
-    if(TARGET RVX_Gfx18SampleScenarios)
-        rvx_add_gtest(
-            NAME WaterSurfaceSampleValidation
-            LANE unit
-            SOURCES WaterSurfaceSampleValidation/main.cpp
-            LIBS RVX::Gfx18SampleScenarios RVX::SampleCommon RVX::ResourceRuntime
-            INCLUDES ${CMAKE_SOURCE_DIR}/Samples/RenderVerseSamples
-            TAGS product.samples subsystem.water suite.water-sample
-            TIMEOUT 30
-        )
-    endif()
 endif()
 
 rvx_add_gtest(
@@ -1556,13 +1536,11 @@ if(TARGET RVX_Gfx24SampleScenarios)
         RVX_Core
         RVX_ECS
         RVX_Geometry
-        Particle
         RVX_ModuleApi
         RVX_RenderContracts
         RVX_ResourceRuntime
         RVX_ResourceSceneAdapters
         RVX_Scene
-        RVX_Water
         RVX_World
     )
 endif()

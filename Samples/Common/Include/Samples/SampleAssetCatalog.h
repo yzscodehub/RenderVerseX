@@ -27,9 +27,7 @@ namespace RVX
         Model = 0,
         Texture,
         Environment,
-        Animation,
-        /** @brief Strict cooked CPU billboard effect package (.rvxvfx). */
-        Effect
+        Animation
     };
 
     /**

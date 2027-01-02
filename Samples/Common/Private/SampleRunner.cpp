@@ -27,7 +27,6 @@
 #include "Samples/SampleHostComposition.h"
 #include "Samples/SampleLifetimeQualification.h"
 #include "Samples/SampleModelLoader.h"
-#include "Samples/SampleParticleEffectLoader.h"
 #include "Samples/SampleRegistry.h"
 #include "Samples/SampleRenderPathPolicy.h"
 #include "Samples/SampleRenderQualityDiagnostics.h"
@@ -2271,7 +2270,6 @@ namespace
             std::vector<ResolvedSampleAsset> additionalModels;
             ResolvedSampleAsset environment;
             std::vector<ResolvedSampleAsset> animations;
-            std::vector<ResolvedSampleAsset> effects;
         };
 
         struct AssetContentVerificationSummary
@@ -2520,10 +2518,6 @@ namespace
             {
                 append(animation);
             }
-            for (const ResolvedSampleAsset& effect : assets.effects)
-            {
-                append(effect);
-            }
             return SampleAssetRegistry(std::move(entries));
         }
 
@@ -2578,22 +2572,11 @@ namespace
                        : std::nullopt;
         }
 
-        std::optional<Resource::ResourceContentVerificationReceipt>
-        GetEffectContentVerificationReceipt(
-            const SampleParticleEffectLoader& effects,
-            const ResolvedSampleAsset& asset)
-        {
-            return asset.selected && asset.entry.kind == SampleAssetKind::Effect
-                ? effects.GetContentVerificationReceipt(asset.entry.resolvedPath)
-                : std::nullopt;
-        }
-
         AssetContentVerificationSummary BuildAssetContentVerificationSummary(
             const ResolvedSampleAssets& assets,
             const SampleModelLoader& models,
             const SampleEnvironmentLoader& environments,
             const SampleAnimationLoader& animations,
-            const SampleParticleEffectLoader& effects,
             FrameworkAssessmentSession& assessmentSession)
         {
             struct AssetEvidence
@@ -2606,9 +2589,7 @@ namespace
             };
 
             std::map<std::pair<std::string, std::string>, AssetEvidence> evidence;
-            const auto append = [&evidence, &models, &environments, &animations,
-                                 &effects](
-                                    const ResolvedSampleAsset& asset)
+            const auto append = [&evidence, &models, &environments, &animations](const ResolvedSampleAsset& asset)
             {
                 if (!asset.selected)
                 {
@@ -2651,17 +2632,6 @@ namespace
                         value.hasReceipt = true;
                     }
                 }
-                else if (asset.entry.kind == SampleAssetKind::Effect)
-                {
-                    const std::optional<Resource::ResourceContentVerificationReceipt>
-                        receipt = GetEffectContentVerificationReceipt(
-                            effects, asset);
-                    if (receipt.has_value())
-                    {
-                        value.receipt = *receipt;
-                        value.hasReceipt = true;
-                    }
-                }
 
                 // Catalog ids are the portable logical identity. An explicit
                 // path intentionally has no id and cannot enter assetSet.
@@ -2677,10 +2647,6 @@ namespace
             for (const ResolvedSampleAsset& animation : assets.animations)
             {
                 append(animation);
-            }
-            for (const ResolvedSampleAsset& effect : assets.effects)
-            {
-                append(effect);
             }
 
             AssetContentVerificationSummary result;
@@ -2749,26 +2715,8 @@ namespace
             const std::string selectedEnvironmentId =
                 options.environmentId.empty() ? info.defaultEnvironmentId
                                               : options.environmentId;
-            const std::vector<std::string>& declaredEffectIds =
-                info.requiredEffectAssetIds;
-            std::vector<std::string> selectedEffectIds = declaredEffectIds;
-            if (selectedEffectIds.empty() && !info.defaultEffectAssetId.empty())
-            {
-                selectedEffectIds.push_back(info.defaultEffectAssetId);
-            }
-            if (!declaredEffectIds.empty() &&
-                (info.defaultEffectAssetId.empty() ||
-                 selectedEffectIds.front() != info.defaultEffectAssetId))
-            {
-                outError = "Sample multi-effect declaration must retain its first effect as defaultEffectAssetId: " +
-                    info.id;
-                return false;
-            }
             sceneOptions.assetId = selectedModelId;
             sceneOptions.environmentAssetId = selectedEnvironmentId;
-            sceneOptions.effectAssetId = selectedEffectIds.empty()
-                ? std::string{}
-                : selectedEffectIds.front();
             sceneOptions.width = options.common.width;
             sceneOptions.height = options.common.height;
             sceneOptions.quality = options.common.quality;
@@ -2874,11 +2822,9 @@ namespace
                 outError = "Sample requires an environment asset: " + info.id;
                 return false;
             }
-            if (selectedModelId.empty() && options.modelPath.empty() &&
-                selectedEffectIds.empty())
+            if (selectedModelId.empty() && options.modelPath.empty())
             {
-                outError = "Sample has no default model or effect asset and --asset was not provided: " +
-                           info.id;
+                outError = "Sample has no default model and --asset was not provided: " + info.id;
                 return false;
             }
             if (info.assetPolicy == SampleAssetPolicy::Fixed &&
@@ -2904,16 +2850,13 @@ namespace
                                                 !selectedEnvironmentId.empty();
             const bool animationsUseCatalog =
                 !info.requiredAnimationAssetIds.empty();
-            const bool effectsUseCatalog = !selectedEffectIds.empty();
             const bool cookedAdmissionUsesCatalog =
                 !info.requiredCookedAssetIds.empty();
 
             std::filesystem::path catalogPath = options.catalogPath;
             std::filesystem::path assetRoot = options.assetRoot;
             SampleAssetCatalog catalog;
-            if (modelUsesCatalog || environmentUsesCatalog ||
-                animationsUseCatalog || effectsUseCatalog ||
-                cookedAdmissionUsesCatalog)
+            if (modelUsesCatalog || environmentUsesCatalog || animationsUseCatalog || cookedAdmissionUsesCatalog)
             {
                 if (catalogPath.empty() && assetRoot.empty())
                 {
@@ -3088,33 +3031,6 @@ namespace
                 resolvedAssets.animations.push_back(std::move(animation));
             }
 
-            for (const std::string& selectedEffectId : selectedEffectIds)
-            {
-                if (selectedEffectId.empty() ||
-                    std::find(sceneOptions.effectAssetIds.begin(),
-                              sceneOptions.effectAssetIds.end(),
-                              selectedEffectId) !=
-                        sceneOptions.effectAssetIds.end())
-                {
-                    outError = "Sample declares an invalid or duplicate effect asset id: " +
-                        selectedEffectId;
-                    return false;
-                }
-                ResolvedSampleAsset effect;
-                if (!ResolveCatalogAsset(catalog,
-                                         selectedEffectId,
-                                         SampleAssetKind::Effect,
-                                         "effect",
-                                         options.common.smoke,
-                                         effect,
-                                         outError))
-                {
-                    return false;
-                }
-                sceneOptions.effectAssetIds.push_back(effect.entry.id);
-                resolvedAssets.effects.push_back(std::move(effect));
-            }
-
             std::vector<std::string> admittedCookedIds;
             admittedCookedIds.reserve(info.requiredCookedAssetIds.size());
             for (const std::string& cookedId : info.requiredCookedAssetIds)
@@ -3167,20 +3083,6 @@ namespace
                     if (animationIt != resolvedAssets.animations.end())
                     {
                         selectedAsset = &*animationIt;
-                    }
-                }
-                if (!selectedAsset)
-                {
-                    const auto effectIt = std::find_if(
-                        resolvedAssets.effects.begin(),
-                        resolvedAssets.effects.end(),
-                        [&cookedId](const ResolvedSampleAsset& asset)
-                        {
-                            return asset.entry.id == cookedId;
-                        });
-                    if (effectIt != resolvedAssets.effects.end())
-                    {
-                        selectedAsset = &*effectIt;
                     }
                 }
                 if (!selectedAsset)
@@ -4057,12 +3959,6 @@ namespace
                     renderDiagnostics);
             result.toonOutlineActualExecution =
                 ProjectSampleToonOutlineExecutionDiagnostics(
-                    renderDiagnostics);
-            result.particleVfxActualExecution =
-                ProjectSampleParticleVfxExecutionDiagnostics(
-                    renderDiagnostics);
-            result.waterSurfaceActualExecution =
-                ProjectSampleWaterSurfaceExecutionDiagnostics(
                     renderDiagnostics);
             result.weightedBlendedOITActualExecution =
                 MakeSampleWeightedBlendedOITExecutionDiagnostics(
@@ -8020,9 +7916,6 @@ namespace
                 *runtimeServices,
                 scene->GetSceneRuntimeId(),
                 assetRegistry);
-            SampleParticleEffectLoader particleEffects(
-                *resourceSubsystem,
-                assetRegistry);
             SampleSceneLifetimeScope sceneLifetime(*scene);
             const SceneECS::SceneEcsDiagnosticsSnapshot engineBaselineScene =
                 scene->GetDiagnosticsSnapshot();
@@ -8044,7 +7937,6 @@ namespace
                 models,
                 environments,
                 animations,
-                particleEffects,
                 sceneLifetime,
                 sceneOptions,
                 assessmentSession.GetChannel(),
@@ -12094,37 +11986,14 @@ namespace
                     models,
                     environments,
                     animations,
-                    particleEffects,
                     assessmentSession);
             const auto primaryModelContentReceipt =
                 GetModelContentVerificationReceipt(models, resolvedAssets.model);
-            // Preserve the long-standing Model primary-asset contract, but do
-            // not manufacture a Model identity for effect-only scenarios.
-            // A mixed scenario keeps its selected Model as primary; otherwise
-            // the explicitly selected effect becomes the report's primary
-            // asset and is backed by its own owner-thread verification receipt.
+            // The selected model is the primary asset of the report.
             const ResolvedSampleAsset* primaryAsset =
                 resolvedAssets.model.selected ? &resolvedAssets.model : nullptr;
             std::optional<Resource::ResourceContentVerificationReceipt>
                 primaryAssetContentReceipt = primaryModelContentReceipt;
-            if (primaryAsset == nullptr && !sceneOptions.effectAssetId.empty())
-            {
-                const auto selectedEffect = std::find_if(
-                    resolvedAssets.effects.begin(),
-                    resolvedAssets.effects.end(),
-                    [&sceneOptions](const ResolvedSampleAsset& asset)
-                    {
-                        return asset.selected &&
-                               asset.entry.id == sceneOptions.effectAssetId;
-                    });
-                if (selectedEffect != resolvedAssets.effects.end())
-                {
-                    primaryAsset = &*selectedEffect;
-                    primaryAssetContentReceipt =
-                        GetEffectContentVerificationReceipt(
-                            particleEffects, *selectedEffect);
-                }
-            }
             const SceneECS::SceneEcsDiagnosticsSnapshot reportSceneDiagnostics =
                 scene->GetDiagnosticsSnapshot();
             const WorldEcsRuntimeServicesDiagnostics reportServiceDiagnostics =
@@ -12423,12 +12292,6 @@ namespace
                     animation,
                     GetAnimationContentVerificationReceipt(
                         animations, animation)));
-            }
-            for (const ResolvedSampleAsset& effect : resolvedAssets.effects)
-            {
-                report.assets.push_back(MakeReportAsset(
-                    "effect", effect,
-                    GetEffectContentVerificationReceipt(particleEffects, effect)));
             }
             report.renderDiagnostics = sampleRenderDiagnostics;
             report.roomPointBounce = options.roomPointBounce;

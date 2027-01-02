@@ -30,7 +30,6 @@ namespace RVX
     class SampleAnimationLoader;
     class SampleEnvironmentLoader;
     class SampleModelLoader;
-    class SampleParticleEffectLoader;
     class World;
 
     /** @brief One legacy host-resolved model input; contains no loader policy. */
@@ -248,10 +247,6 @@ namespace RVX
         std::string viewBookmarkId;
         /** @brief Required animation catalog ids in deterministic request order. */
         std::vector<std::string> animationAssetIds;
-        /** @brief Required cooked effect catalog ids in deterministic request order. */
-        std::vector<std::string> effectAssetIds;
-        /** @brief Primary cooked effect id for an effect-focused VFX scenario. */
-        std::string effectAssetId;
 
         // Compatibility-only path fields. New catalog-backed sample scenes must
         // use the ids above with RequestByAssetId().
@@ -312,8 +307,6 @@ namespace RVX
         SampleModelLoader& models;
         SampleEnvironmentLoader& environments;
         SampleAnimationLoader& animations;
-        /** Cooked-only CPU billboard effect admission for VFX scenarios. */
-        SampleParticleEffectLoader& particleEffects;
         /** Host-owned scope for direct procedural sample entities only. */
         SampleSceneLifetimeScope& sceneLifetime;
         const SampleSceneOptions& options;

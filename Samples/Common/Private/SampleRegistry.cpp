@@ -82,7 +82,6 @@ namespace RVX
             return false;
         };
         if (!requireDeclaredAsset(info.defaultAssetId) ||
-            !requireDeclaredAsset(info.defaultEffectAssetId) ||
             !requireDeclaredAsset(info.defaultEnvironmentId))
         {
             return false;
@@ -95,13 +94,6 @@ namespace RVX
             }
         }
         for (const std::string& assetId : info.requiredAnimationAssetIds)
-        {
-            if (!requireDeclaredAsset(assetId))
-            {
-                return false;
-            }
-        }
-        for (const std::string& assetId : info.requiredEffectAssetIds)
         {
             if (!requireDeclaredAsset(assetId))
             {

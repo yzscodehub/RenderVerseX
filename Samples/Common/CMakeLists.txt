@@ -57,7 +57,6 @@ add_library(RVX_SampleCommon STATIC
     Private/SampleLifetimeQualification.cpp
     Private/SampleManifest.cpp
     Private/SampleModelLoader.cpp
-    Private/SampleParticleEffectLoader.cpp
     Private/SampleOrbitCameraController.cpp
     Private/SampleRegistry.cpp
     Private/SampleRunner.cpp
@@ -76,7 +75,6 @@ target_include_directories(RVX_SampleCommon PRIVATE "${CMAKE_CURRENT_BINARY_DIR}
 target_link_libraries(RVX_SampleCommon PUBLIC
     RVX::Core
     RVX::Engine
-    RVX::Particle
     RVX::Render
     RVX::ResourceRuntime
     RVX::ResourceSceneAdapters
@@ -148,11 +146,6 @@ add_executable(RVXSampleTransparentMaterialsFixtureWriter
 )
 target_compile_features(RVXSampleTransparentMaterialsFixtureWriter PRIVATE cxx_std_20)
 
-add_executable(RVXSampleParticleVfxFixtureWriter
-    Tools/SampleParticleVfxFixtureWriter.cpp
-)
-target_compile_features(RVXSampleParticleVfxFixtureWriter PRIVATE cxx_std_20)
-
 # Build-time publisher for the GFX14 cooked-only Sample asset.  It links only
 # Runtime resource contracts and verifies RVXCook output before emitting the
 # staged catalog declaration; it is not part of the Sample runtime closure.
@@ -208,10 +201,6 @@ rvx_register_module_target(
 )
 rvx_register_module_target(
     TARGET RVXSampleTransparentMaterialsFixtureWriter
-    MODULE Samples
-)
-rvx_register_module_target(
-    TARGET RVXSampleParticleVfxFixtureWriter
     MODULE Samples
 )
 rvx_register_module_target(

@@ -17,9 +17,7 @@
 #include "Samples/SampleAssetCatalog.h"
 #include "Samples/SampleFeatureReporter.h"
 #include "Samples/SampleInfo.h"
-#include "Samples/SampleParticleVfxDiagnostics.h"
 #include "Samples/SampleRenderQualityDiagnostics.h"
-#include "Samples/SampleWaterSurfaceDiagnostics.h"
 
 #include <array>
 #include <cmath>
@@ -166,7 +164,7 @@ namespace RVX
         const RenderExecutionReceipt& receipt, uint64 expectedPresentedFrame) noexcept;
 
     /** @brief Current JSON schema version written by sample report producers. */
-    inline constexpr uint32 RVX_SAMPLE_REPORT_SCHEMA_VERSION = 36;
+    inline constexpr uint32 RVX_SAMPLE_REPORT_SCHEMA_VERSION = 37;
     /** Optional room study diagnostics use the current visual-contract report. */
     inline constexpr uint32 RVX_SAMPLE_REPORT_ROOM_GI_SSR_SCHEMA_VERSION = 36;
     inline constexpr uint32
@@ -188,10 +186,6 @@ namespace RVX
         RVX_SAMPLE_REPORT_PRE_TRANSLUCENCY_EXECUTION_SCHEMA_VERSION = 27;
     inline constexpr uint32
         RVX_SAMPLE_REPORT_PRE_COOKED_ONLY_ADMISSION_SCHEMA_VERSION = 28;
-    inline constexpr uint32
-        RVX_SAMPLE_REPORT_PRE_PARTICLE_VFX_EXECUTION_SCHEMA_VERSION = 29;
-    inline constexpr uint32
-        RVX_SAMPLE_REPORT_PRE_WATER_SURFACE_EXECUTION_SCHEMA_VERSION = 30;
     inline constexpr uint32
         RVX_SAMPLE_REPORT_PRE_RUNTIME_ONLY_COMPOSITION_SCHEMA_VERSION = 31;
     inline constexpr uint32
@@ -1359,10 +1353,6 @@ namespace RVX
         SampleToonLightingExecutionDiagnostics toonLightingActualExecution{};
         /** Exact, main-view execution projection for HDR Toon outlines. */
         SampleToonOutlineExecutionDiagnostics toonOutlineActualExecution{};
-        /** Exact, main-view execution projection for GFX17 CPU billboard VFX. */
-        SampleParticleVfxExecutionDiagnostics particleVfxActualExecution{};
-        /** Exact, main-view execution projection for GFX18 Gerstner water. */
-        SampleWaterSurfaceExecutionDiagnostics waterSurfaceActualExecution{};
         /** Exact main-view receipt projection for GFX22 weighted-blended OIT. */
         SampleWeightedBlendedOITExecutionDiagnostics
             weightedBlendedOITActualExecution{};
@@ -2006,12 +1996,6 @@ namespace RVX
             const RenderDiagnosticsSnapshot& renderDiagnostics);
     [[nodiscard]] SampleToonOutlineExecutionDiagnostics
         ProjectSampleToonOutlineExecutionDiagnostics(
-            const RenderDiagnosticsSnapshot& renderDiagnostics);
-    [[nodiscard]] SampleParticleVfxExecutionDiagnostics
-        ProjectSampleParticleVfxExecutionDiagnostics(
-            const RenderDiagnosticsSnapshot& renderDiagnostics);
-    [[nodiscard]] SampleWaterSurfaceExecutionDiagnostics
-        ProjectSampleWaterSurfaceExecutionDiagnostics(
             const RenderDiagnosticsSnapshot& renderDiagnostics);
 
     /** Terminal state of the exact presented Toon-outline qualification target. */

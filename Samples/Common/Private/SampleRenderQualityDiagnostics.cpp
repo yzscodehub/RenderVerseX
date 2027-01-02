@@ -6,8 +6,6 @@
 #include "Samples/SampleRenderQualityDiagnostics.h"
 
 #include "Samples/SampleCLI.h"
-#include "Samples/SampleParticleVfxDiagnostics.h"
-#include "Samples/SampleWaterSurfaceDiagnostics.h"
 
 #include <algorithm>
 #include <cmath>
@@ -255,16 +253,10 @@ namespace RVX
             return false;
         }
 
-        return diagnostics.postProcessActualExecution
-                   .HasQualifiedPresentation() &&
-               diagnostics.postProcessActualExecution
-                   .IsTemporalAAQualificationReady() &&
-               HasSampleRenderQualityDirectionalShadowExecution(diagnostics) &&
-               HasSampleRenderQualityTranslucencyExecution(diagnostics) &&
-               GetSampleParticleVfxExecutionDiagnostics(diagnostics)
-                   .HasFireAndSmokeExecution() &&
-               GetSampleWaterSurfaceExecutionDiagnostics(diagnostics)
-                   .HasWaterExecution();
+        return diagnostics.postProcessActualExecution.HasQualifiedPresentation() &&
+            diagnostics.postProcessActualExecution.IsTemporalAAQualificationReady() &&
+            HasSampleRenderQualityDirectionalShadowExecution(diagnostics) &&
+            HasSampleRenderQualityTranslucencyExecution(diagnostics);
     }
 
     bool HasSampleRenderQualityPresentedScene(

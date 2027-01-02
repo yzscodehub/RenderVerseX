@@ -88,8 +88,6 @@ glass and large scenes live in [Samples/Scenes](../Scenes/README.md).
 | `asset-gallery` | Static multi-model catalog gallery through the production resource path | Three hermetic defaults; `--asset`/`--model` focuses one item |
 | `render-pipeline` | Engine-owned shadow, scene, sky, bloom, and tone-mapping Pass chain | Fixed pipeline fixture |
 | `rendering-stress` | Deterministic retained-scene/GPU-scene stress with fixed object churn profile | `r7-triangle` plus PR workload (`1k` objects, dirty `10`, churn `100`) |
-| `particle-fire` | Cooked CPU billboard fire: HDR flipbook, additive blend, distortion, reactive mask, and one bounded light hint | Fixed package-only `.rvxvfx` |
-| `particle-smoke` | Cooked CPU billboard smoke: premultiplied blend, required soft depth, and reactive mask | Fixed package-only `.rvxvfx` |
 
 `asset-gallery` intentionally does not offer in-process model switching yet.
 Per-run selection remains deterministic until scene destruction and Resource
@@ -108,10 +106,6 @@ unsupported rather than hiding the limitation.
   catalog/root pair.
 - Smoke runs accept only redistributable catalog assets with complete license
   and source metadata.
-- Particle VFX scenarios accept only the runner-admitted Effect catalog id; at
-  runtime they read the staged `.rvxvfx` package and its same-directory cooked
-  atlas. They do not import, compile, or read authoring `.rvxparticle`/`.tga`
-  inputs.
 
 Catalog paths are normalized and required to stay under the selected asset
 root. Missing entries, traversal, duplicate ids, incomplete provenance, and
@@ -137,11 +131,6 @@ success requires a recorded GPU culling graph pass and an indirect submission;
 Direct success requires a Direct execution report and no indirect submission.
 DX12/Vulkan parity gates render the same `gpu-driven` scene twice and require
 zero differing pixels.
-
-The GFX17 fire/smoke 640×360 DX12/Vulkan Forward+/Deferred matrix is a
-functional gate: it proves a presentation-aligned particle packet, atlas,
-upload, draw, and effect-specific receipt. 1280×720 visual-quality/ROI
-qualification is intentionally reserved for GFX24.
 
 All product-facing samples are independent controllers under `Scenes/` and are
 registered in `RegisterSamples.cpp`. Low-level backend and contract coverage

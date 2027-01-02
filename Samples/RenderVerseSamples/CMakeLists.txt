@@ -35,8 +35,6 @@ target_link_libraries(RenderVerseSamples PRIVATE
     RVX::SampleDevelopmentComposition
     RVX::Scene
     RVX::World
-    RVX::Gfx17SampleScenarios
-    RVX::Gfx18SampleScenarios
     RVX::Gfx24SampleScenarios
     RVX::Gfx25SampleScenarios
 )
@@ -62,83 +60,8 @@ target_link_libraries(RenderVerseSamplesCooked PRIVATE
     RVX::Gfx25SampleScenarios
 )
 
-# GFX17 scenarios compile against the narrow scenario contracts only. Their
-# final symbols are resolved by the existing Sample host/SampleCommon runtime,
-# but their target closure intentionally cannot pull Renderer, RHI, a backend,
-# or Developer composition into scene code.
-add_library(RVX_Gfx17SampleScenarios STATIC
-    Scenes/ParticleVfxSamples.cpp
-)
-target_compile_features(RVX_Gfx17SampleScenarios PRIVATE cxx_std_20)
-target_include_directories(RVX_Gfx17SampleScenarios PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}
-)
-rvx_apply_scenario_contract_include_roots(
-    RVX_Gfx17SampleScenarios
-    RVX_Animation
-    RVX_AssetContracts
-    RVX_Core
-    RVX_ECS
-    RVX_Geometry
-    Particle
-    RVX_ModuleApi
-    RVX_RenderContracts
-    RVX_ResourceRuntime
-    RVX_ResourceSceneAdapters
-    RVX_Scene
-    RVX_World
-)
-target_link_libraries(RVX_Gfx17SampleScenarios PRIVATE
-    RVX::SampleScenarioContracts
-    glm::glm-header-only
-)
-add_library(RVX::Gfx17SampleScenarios ALIAS RVX_Gfx17SampleScenarios)
-rvx_register_module_target(
-    TARGET RVX_Gfx17SampleScenarios
-    MODULE Samples
-    ALIASES RVX::Gfx17SampleScenarios
-)
-
-# GFX18 follows the narrow scenario boundary established for GFX17.  It may
-# author public Water/ECS values and use the public gameplay evaluator, but it
-# cannot pull renderer, RHI, backend, importer, or compiler implementation
-# objects into scenario code.
-add_library(RVX_Gfx18SampleScenarios STATIC
-    Scenes/WaterSurfaceSample.cpp
-)
-target_compile_features(RVX_Gfx18SampleScenarios PRIVATE cxx_std_20)
-target_include_directories(RVX_Gfx18SampleScenarios PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}
-)
-rvx_apply_scenario_contract_include_roots(
-    RVX_Gfx18SampleScenarios
-    RVX_Animation
-    RVX_AssetContracts
-    RVX_Core
-    RVX_ECS
-    RVX_Geometry
-    RVX_ModuleApi
-    RVX_RenderContracts
-    RVX_ResourceRuntime
-    RVX_ResourceSceneAdapters
-    RVX_Scene
-    RVX_Water
-    RVX_World
-)
-target_link_libraries(RVX_Gfx18SampleScenarios PRIVATE
-    RVX::SampleScenarioContracts
-    RVX::Water
-    glm::glm-header-only
-)
-add_library(RVX::Gfx18SampleScenarios ALIAS RVX_Gfx18SampleScenarios)
-rvx_register_module_target(
-    TARGET RVX_Gfx18SampleScenarios
-    MODULE Samples
-    ALIASES RVX::Gfx18SampleScenarios
-)
-
 # GFX24 is intentionally a composition-only scenario.  It consumes the
-# public Sample/World, Particle, and Water contracts while keeping all render
+# public Sample/World contracts while keeping all render
 # feature, graph, backend, importer, and compiler ownership in the host.
 add_library(RVX_Gfx24SampleScenarios STATIC
     Scenes/RenderQualityLabSample.cpp
@@ -157,18 +80,15 @@ rvx_apply_scenario_contract_include_roots(
     RVX_Engine
     RVX_Geometry
     RVX_HAL
-    Particle
     RVX_ModuleApi
     RVX_RenderContracts
     RVX_ResourceRuntime
     RVX_ResourceSceneAdapters
     RVX_Scene
-    RVX_Water
     RVX_World
 )
 target_link_libraries(RVX_Gfx24SampleScenarios PRIVATE
     RVX::SampleScenarioContracts
-    RVX::Water
     glm::glm-header-only
 )
 add_library(RVX::Gfx24SampleScenarios ALIAS RVX_Gfx24SampleScenarios)
@@ -407,7 +327,6 @@ add_custom_command(
         "-DHDR_FIXTURE_WRITER=$<TARGET_FILE:RVXSampleHDRFixtureWriter>"
         "-DINTERIOR_FIXTURE_WRITER=$<TARGET_FILE:RVXSampleInteriorFixtureWriter>"
         "-DTRANSPARENT_MATERIALS_FIXTURE_WRITER=$<TARGET_FILE:RVXSampleTransparentMaterialsFixtureWriter>"
-        "-DPARTICLE_VFX_FIXTURE_WRITER=$<TARGET_FILE:RVXSampleParticleVfxFixtureWriter>"
         "-DCOOK_EXECUTABLE=$<TARGET_FILE:RVXCook>"
         "-DCOOKED_CATALOG_WRITER=$<TARGET_FILE:RVXSampleCookedCatalogWriter>"
         "-DTOON_COOK_PROFILE=${CMAKE_CURRENT_SOURCE_DIR}/AssetRecipes/stylized-materials-toon.rvxprofile"
@@ -418,7 +337,6 @@ add_custom_command(
         RVXSampleHDRFixtureWriter
         RVXSampleInteriorFixtureWriter
         RVXSampleTransparentMaterialsFixtureWriter
-        RVXSampleParticleVfxFixtureWriter
         RVXCook
         RVXSampleCookedCatalogWriter
     COMMENT "Staging a clean, dependency-tracked RenderVerseSamples asset tree"
@@ -433,7 +351,7 @@ rvx_register_module_target(
 )
 
 # The normal Sample staging tree contains source assets for development
-# scenarios.  The Cooked product receives a separate nine-package subset so
+# scenarios.  The Cooked product receives a separate seven-package subset so
 # its final runtime directory has no authoring model, image, HDR, or shader
 # source fallback to accidentally mount.
 set(RVX_SAMPLE_COOKED_PRODUCT_ASSET_DESTINATION

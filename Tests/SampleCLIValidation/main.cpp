@@ -1465,8 +1465,7 @@ namespace
         std::ostringstream currentStream;
         RVX::WriteSampleReportJson(currentStream, current);
         const std::string currentJson = currentStream.str();
-        EXPECT_NE(currentJson.find("\"schemaVersion\": 36"),
-                  std::string::npos);
+        EXPECT_NE(currentJson.find("\"schemaVersion\": 37"), std::string::npos);
         EXPECT_NE(currentJson.find("\"halfResolutionTrace\": true"),
                   std::string::npos);
         EXPECT_NE(currentJson.find("\"guidedUpscaleScheduled\": true"),
@@ -1542,11 +1541,7 @@ namespace
         std::ostringstream stream;
         RVX::WriteSampleReportJson(stream, report);
         const std::string json = stream.str();
-        EXPECT_NE(json.find("\"schemaVersion\": 36"), std::string::npos);
-        EXPECT_NE(json.find("\"waterSurfaceActualExecution\": {"),
-                  std::string::npos);
-        EXPECT_NE(json.find("\"qualifiedWater\": false"),
-                  std::string::npos);
+        EXPECT_NE(json.find("\"schemaVersion\": 37"), std::string::npos);
         EXPECT_NE(json.find("\"validationRunId\": \"" +
                             std::string(32, '1') + "\""),
                   std::string::npos);
@@ -5928,10 +5923,13 @@ namespace
     {
         const char* argv[] = {
             "RenderVerseSamples",
-            "--sample", "water-surface",
-            "--backend", "dx12",
+            "--sample",
+            "stylized-materials",
+            "--backend",
+            "dx12",
             "--runtime-only-composition",
-            "--cooked-shader-root", "Artifacts/Shaders/DX12",
+            "--cooked-shader-root",
+            "Artifacts/Shaders/DX12",
         };
 
         RVX::SampleRunnerCLIOptions options;
@@ -5978,7 +5976,7 @@ namespace
         report.runtimeComposition.sourceShaderFallbackEnabled = false;
         report.runtimeComposition.cookedResourcePolicy = true;
         report.runtimeComposition.cookedShaderRoot = "Artifacts/Shaders/DX12";
-        report.runtimeComposition.cookedResourceRoot = "Assets/Samples/cooked/water";
+        report.runtimeComposition.cookedResourceRoot = "Assets/Samples/cooked/room";
         report.runtimeComposition.shaderProgramProvider = "CookedShaderArtifactV2";
 
         std::ostringstream stream;
@@ -6402,7 +6400,7 @@ namespace
         const std::string json = stream.str();
 
         EXPECT_NE(json.find("\"schemaId\": \"RVX.SampleReport\""), std::string::npos);
-        EXPECT_NE(json.find("\"schemaVersion\": 36"), std::string::npos);
+        EXPECT_NE(json.find("\"schemaVersion\": 37"), std::string::npos);
         EXPECT_NE(json.find("\"sampleName\": \"BasicRHI\""), std::string::npos);
         EXPECT_NE(json.find("\"category\": \"sample\""), std::string::npos);
         EXPECT_NE(json.find("\"requestedBackend\": \"dx12\""), std::string::npos);
@@ -6687,7 +6685,7 @@ namespace
         RVX::WriteSampleReportJson(stream, report);
         const std::string json = stream.str();
 
-        EXPECT_NE(json.find("\"schemaVersion\": 36"), std::string::npos);
+        EXPECT_NE(json.find("\"schemaVersion\": 37"), std::string::npos);
         EXPECT_NE(json.find("\"contractRevision\": 7"), std::string::npos);
         EXPECT_NE(json.find("\"phase\": \"complete\""),
                   std::string::npos);
@@ -7178,7 +7176,7 @@ namespace
         RVX::WriteSampleReportJson(stream, report);
         const std::string json = stream.str();
 
-        EXPECT_NE(json.find("\"schemaVersion\": 36"), std::string::npos);
+        EXPECT_NE(json.find("\"schemaVersion\": 37"), std::string::npos);
         EXPECT_NE(json.find("\"packageContentId\""), std::string::npos);
         EXPECT_NE(json.find(asset.packageContentId.digest), std::string::npos);
         EXPECT_NE(json.find("\"cook\": {\"required\": true, \"accepted\": true, \"packageOnly\": true, \"actualLoadDomain\": \"CookedArtifact\", \"code\": \"accepted\""),
@@ -7261,7 +7259,7 @@ namespace
         std::ostringstream stream;
         RVX::WriteSampleReportJson(stream, report);
         const std::string json = stream.str();
-        EXPECT_NE(json.find("\"schemaVersion\": 36"), std::string::npos);
+        EXPECT_NE(json.find("\"schemaVersion\": 37"), std::string::npos);
         EXPECT_NE(json.find("\"presentedMaterialBindingsAvailable\": true"),
                   std::string::npos);
         EXPECT_NE(json.find("\"materialSlot\":17"), std::string::npos);

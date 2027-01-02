@@ -837,51 +837,23 @@ namespace
         EXPECT_FALSE(development->qualificationEligible);
     }
 
-    TEST(SampleAssetCatalogValidation,
-         ParsesSchemaV4EffectAndRejectsUnknownOrDuplicateEffectKind)
+    TEST(SampleAssetCatalogValidation, RejectsUnknownKindAndDuplicateSchemaV4Entries)
     {
         TemporaryCatalog fixture;
-        constexpr std::string_view EffectBytes = "cooked effect fixture";
-        fixture.Write("effects/fire/effect.rvxvfx", std::string(EffectBytes));
+        constexpr std::string_view Bytes = "cooked model fixture";
+        fixture.Write("models/box/scene.rva", std::string(Bytes));
         fixture.Write("license.txt", "test license");
-        const std::vector<ManifestFile> files{
-            {"effects/fire/effect.rvxvfx", "runtime-root",
-             std::string(EffectBytes)}};
-        const std::string effectEntry = MakeV4Entry(
-            "particle-fire-v1", "effects/fire/effect.rvxvfx", files,
-            {}, {}, "effect");
-        fixture.Write("catalog.json", MakeCatalog(effectEntry, 4));
+        const std::vector<ManifestFile> files{{"models/box/scene.rva", "runtime-root", std::string(Bytes)}};
 
         RVX::SampleAssetCatalog catalog;
         std::string error;
-        ASSERT_TRUE(catalog.Load(fixture.CatalogPath(), fixture.Root(), &error))
-            << error;
-        const RVX::SampleAssetEntry* entry = catalog.Find("particle-fire-v1");
-        ASSERT_NE(entry, nullptr);
-        EXPECT_EQ(entry->kind, RVX::SampleAssetKind::Effect);
-        EXPECT_EQ(entry->path.generic_string(), "effects/fire/effect.rvxvfx");
-
-        RVX::SampleAssetRegistryEntry registryEntry;
-        registryEntry.id = entry->id;
-        registryEntry.kind = entry->kind;
-        registryEntry.resolvedPath = entry->resolvedPath;
-        registryEntry.contentIdentity = entry->contentIdentity;
-        registryEntry.assetContentId = entry->assetContentId;
-        RVX::SampleAssetRegistry registry({std::move(registryEntry)});
-        EXPECT_TRUE(registry.Lookup("particle-fire-v1",
-                                    RVX::SampleAssetKind::Effect).IsFound());
-        EXPECT_EQ(registry.Lookup("particle-fire-v1",
-                                  RVX::SampleAssetKind::Model).code,
-                  RVX::SampleAssetRegistryLookupCode::KindMismatch);
-
-        fixture.Write("catalog.json", MakeCatalog(
-            MakeV4Entry("particle-fire-v1", "effects/fire/effect.rvxvfx",
-                        files, {}, {}, "not-an-effect"), 4));
-        error.clear();
+        fixture.Write("catalog.json",
+                      MakeCatalog(MakeV4Entry("box", "models/box/scene.rva", files, {}, {}, "effect"), 4));
         EXPECT_FALSE(catalog.Load(fixture.CatalogPath(), fixture.Root(), &error));
         EXPECT_NE(error.find("kind"), std::string::npos) << error;
 
-        fixture.Write("catalog.json", MakeCatalog(effectEntry + "," + effectEntry, 4));
+        const std::string entry = MakeV4Entry("box", "models/box/scene.rva", files, {}, {}, "model");
+        fixture.Write("catalog.json", MakeCatalog(entry + "," + entry, 4));
         error.clear();
         EXPECT_FALSE(catalog.Load(fixture.CatalogPath(), fixture.Root(), &error));
         EXPECT_NE(error.find("Duplicate"), std::string::npos) << error;

@@ -151,7 +151,7 @@ def validate_launch(launch, study, result, report, stem, *, sampling_flags=None,
         expected["--render-budget-mib"] = budget
     if "sceneGI" in study:
         require(study.get("renderPath") in ("direct", "gpu-driven"), "Missing SceneGI submission path")
-        unsigned(report["schemaVersion"], "SceneGI report schema", 36, 36)
+        unsigned(report["schemaVersion"], "SceneGI report schema", 37, 37)
         ready, runtime = report["readiness"], report["runtimeComposition"]
         flags(ready, True, "waitRequested", "ready")
         flags(runtime, True, "runtimeOnlyComposition", "cookedShaderProvider",

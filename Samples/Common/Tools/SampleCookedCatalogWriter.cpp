@@ -66,36 +66,34 @@ namespace
 
     void PrintUsage()
     {
-        std::cout
-            << "RVXSampleCookedCatalogWriter\n"
-            << "  --input-catalog <path>\n"
-            << "  --source-catalog <path> (preserve licensed source entry selected by --derived-from)\n"
-            << "  --output-catalog <path>\n"
-            << "  --asset-root <path>\n"
-            << "  --source-root <path>\n"
-            << "  --manifest <path>\n"
-            << "  --cooked-root <path>\n"
-            << "  --cooked-root-relative <path>\n"
-            << "  --asset-id <id>\n"
-            << "  --asset-kind <model|environment|effect>\n"
-            << "  --asset-path-relative <path>\n"
-            << "  --source-path <path>\n"
-            << "  --source-name <name>\n"
-            << "  --source-uri <uri>\n"
-            << "  --source-version <version>\n"
-            << "  --attribution <text>\n"
-            << "  --modification-notice <text>\n"
-            << "  --derived-from <id>\n"
-            << "  --generation-recipe <id>\n"
-            << "  --usage-policy <required-qualification|development-only|optional-nightly>\n"
-            << "  --qualification-eligible <true|false>\n"
-            << "  --self-test\n";
+        std::cout << "RVXSampleCookedCatalogWriter\n"
+                  << "  --input-catalog <path>\n"
+                  << "  --source-catalog <path> (preserve licensed source entry selected by --derived-from)\n"
+                  << "  --output-catalog <path>\n"
+                  << "  --asset-root <path>\n"
+                  << "  --source-root <path>\n"
+                  << "  --manifest <path>\n"
+                  << "  --cooked-root <path>\n"
+                  << "  --cooked-root-relative <path>\n"
+                  << "  --asset-id <id>\n"
+                  << "  --asset-kind <model|environment>\n"
+                  << "  --asset-path-relative <path>\n"
+                  << "  --source-path <path>\n"
+                  << "  --source-name <name>\n"
+                  << "  --source-uri <uri>\n"
+                  << "  --source-version <version>\n"
+                  << "  --attribution <text>\n"
+                  << "  --modification-notice <text>\n"
+                  << "  --derived-from <id>\n"
+                  << "  --generation-recipe <id>\n"
+                  << "  --usage-policy <required-qualification|development-only|optional-nightly>\n"
+                  << "  --qualification-eligible <true|false>\n"
+                  << "  --self-test\n";
     }
 
     bool IsSupportedAssetKind(const std::string_view assetKind) noexcept
     {
-        return assetKind == "model" || assetKind == "environment" ||
-               assetKind == "effect";
+        return assetKind == "model" || assetKind == "environment";
     }
 
     bool IsValidUsagePolicy(const std::string_view policy) noexcept
@@ -177,11 +175,6 @@ namespace
         if (assetKind == "environment")
         {
             outType = RVX::Resource::CookAssetType::Environment;
-            return true;
-        }
-        if (assetKind == "effect")
-        {
-            outType = RVX::Resource::CookAssetType::Effect;
             return true;
         }
         return false;
