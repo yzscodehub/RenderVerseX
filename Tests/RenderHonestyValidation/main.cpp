@@ -3190,6 +3190,32 @@ TEST_F(RenderHonestyValidationFixture,
 }
 
 TEST_F(RenderHonestyValidationFixture,
+       MeshGenerateTangentsSharesTheNeighbourTangentWithDegenerateTriangles)
+{
+    // The second triangle has no UV area and shares an edge with the first.
+    RVX::Mesh mesh;
+    mesh.SetPositions({{0.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f},
+                       {1.0f, 1.0f, 0.0f}});
+    mesh.SetNormals({{0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 1.0f},
+                     {0.0f, 0.0f, 1.0f}});
+    mesh.SetUVs({{0.0f, 0.0f}, {0.0f, 1.0f}, {1.0f, 0.0f}, {0.5f, 0.5f}});
+    mesh.SetIndices(std::vector<RVX::uint32>{0u, 1u, 2u, 1u, 3u, 2u});
+
+    const RVX::TangentGenerationResult result = mesh.GenerateTangentsDetailed();
+    ASSERT_TRUE(result.success) << static_cast<int>(result.failure);
+    EXPECT_EQ(result.degenerateUVTriangleCount, 1u);
+    EXPECT_FALSE(result.topologySplit);
+    EXPECT_EQ(result.fallbackCornerCount, 1u);
+
+    const float* values = static_cast<const float*>(
+        mesh.GetAttribute(RVX::VertexBufferNames::Tangent)->GetData());
+    for (int vertex = 0; vertex < 3; ++vertex)
+    {
+        EXPECT_NEAR(values[vertex * 4 + 1], 1.0f, 1.0e-4f) << vertex;
+    }
+}
+
+TEST_F(RenderHonestyValidationFixture,
        MeshGenerateTangentsUsesMikkAndDeterministicDegenerateFallback)
 {
     const auto makeMesh = []()
