@@ -119,11 +119,9 @@ namespace
         }
     }
 
-    void AddOrReplaceEvidence(
-        std::vector<EcsSceneRenderProofGateway::RemovalEvidence>& target,
-        EcsSceneRenderProofGateway::RemovalEvidence value,
-        size_t maxHistory,
-        bool& outContinuityLost)
+    void AddOrReplaceEvidence(std::vector<EcsSceneRenderProofGateway::RemovalEvidence>& target,
+                              EcsSceneRenderProofGateway::RemovalEvidence value, size_t maxHistory,
+                              bool& outContinuityLost)
     {
         const auto existing = std::find_if(
             target.begin(), target.end(), [&value](const auto& current)
@@ -144,8 +142,7 @@ namespace
     }
 } // namespace
 
-EcsSceneRenderProofGateway::EcsSceneRenderProofGateway(
-    EcsFrameExtractor& extractor, size_t maxMemberHistory) noexcept
+EcsSceneRenderProofGateway::EcsSceneRenderProofGateway(EcsFrameExtractor& extractor, size_t maxMemberHistory) noexcept
     : m_extractor(extractor), m_maxMemberHistory(maxMemberHistory)
 {
 }
@@ -452,8 +449,7 @@ try
     }
     // Publication consumes the extractor's resolution exactly once. Prepare
     // both possible reliable outcomes before admitting this candidate.
-    const size_t knownCapacity = std::min(m_maxMemberHistory,
-        m_knownReliableMembers.size() + candidate.members.size());
+    const size_t knownCapacity = std::min(m_maxMemberHistory, m_knownReliableMembers.size() + candidate.members.size());
     m_knownReliableMembers.reserve(knownCapacity);
     m_knownMemberIndex.reserve(knownCapacity);
     m_incompleteEntityHistory.reserve(knownCapacity);
@@ -461,8 +457,7 @@ try
     m_currentReliableMembers.reserve(candidate.members.size());
     const size_t possibleRemovals = m_unpresentedRemovals.size() + m_currentReliableMembers.size();
     m_unpresentedRemovals.reserve(possibleRemovals);
-    m_removalEvidence.reserve(std::min(m_maxMemberHistory,
-                                       m_removalEvidence.size() + possibleRemovals));
+    m_removalEvidence.reserve(std::min(m_maxMemberHistory, m_removalEvidence.size() + possibleRemovals));
     for (RetirementEntry& entry : m_retirements)
     {
         if (entry.token.IsValid())
@@ -602,8 +597,7 @@ void EcsSceneRenderProofGateway::UpdateMembershipHistory(
                              {.member = member,
                               .renderSceneRevision = candidate.renderSceneRevision,
                               .carryingFrameSequence = candidate.frameSequence},
-                             m_maxMemberHistory,
-                             m_historyContinuityLost);
+                             m_maxMemberHistory, m_historyContinuityLost);
     };
 
     for (const RenderedMember& previous : m_currentReliableMembers)
@@ -1017,8 +1011,7 @@ EcsSceneRenderProofGateway::BuildEnvironmentPresentationReceipt(
     ECS::EntityHandle skyboxEntity,
     uint64 skyboxWriteVersion) const
 {
-    if (m_progress.deviceLost || m_historyContinuityLost || !sceneRuntimeId.IsValid() ||
-        !skyboxEntity.IsValid() ||
+    if (m_progress.deviceLost || m_historyContinuityLost || !sceneRuntimeId.IsValid() || !skyboxEntity.IsValid() ||
         m_presentedCandidates.empty())
     {
         return std::nullopt;

@@ -454,9 +454,9 @@ TEST(HDRTextureLoaderValidation, SmallBrightSunLightsEveryNormalByItsCosine)
                 const float v = (static_cast<float>(y) + 0.5f) / outputSize * 2.0f - 1.0f;
                 const float length = std::sqrt(1.0f + u * u + v * v);
                 // On a side face v points down. The sun is straight up.
-                const float cosine = face == CubemapFaces::PositiveY   ? 1.0f / length
-                                     : face == CubemapFaces::NegativeY ? 0.0f
-                                                                       : std::max(0.0f, -v / length);
+                const float cosine = face == CubemapFaces::PositiveY ? 1.0f / length
+                    : face == CubemapFaces::NegativeY                ? 0.0f
+                                                                     : std::max(0.0f, -v / length);
                 EXPECT_NEAR(irradiance.faces[face][(y * outputSize + x) * 4], fullLight * cosine, fullLight * 0.05f)
                     << "face=" << face << " x=" << x << " y=" << y;
             }
@@ -478,8 +478,7 @@ TEST(HDRTextureLoaderValidation, SmallSunKeepsItsEnergyAtEveryCubemapSize)
         {
             sky[(size_t{y} * width + x) * 4] = radiance;
             const double elevation = (0.5 - (y + 0.5) / height) * glm::pi<double>();
-            expected += radiance * std::cos(elevation) * (glm::pi<double>() / height) *
-                        (glm::two_pi<double>() / width);
+            expected += radiance * std::cos(elevation) * (glm::pi<double>() / height) * (glm::two_pi<double>() / width);
         }
     }
 
@@ -496,8 +495,8 @@ TEST(HDRTextureLoaderValidation, SmallSunKeepsItsEnergyAtEveryCubemapSize)
                 {
                     const double u = (x + 0.5) / size * 2.0 - 1.0;
                     const double v = (y + 0.5) / size * 2.0 - 1.0;
-                    actual += face[(size_t{y} * size + x) * 4] * 4.0 / (size * size) /
-                              std::pow(1.0 + u * u + v * v, 1.5);
+                    actual +=
+                        face[(size_t{y} * size + x) * 4] * 4.0 / (size * size) / std::pow(1.0 + u * u + v * v, 1.5);
                 }
             }
         }

@@ -602,12 +602,9 @@ namespace RVX
         EXPECT_TRUE(sample.GetReadiness(diagnostics).IsFailed());
     }
 
-    TEST(InteriorRenderingSampleValidation,
-         ReportsOptionalCapabilitiesWithoutFailingWhenTheyAreSupported)
+    TEST(InteriorRenderingSampleValidation, ReportsOptionalCapabilitiesWithoutFailingWhenTheyAreSupported)
     {
-        const auto assertSupported = [](const auto configure,
-                                        std::string_view capabilityCode,
-                                        std::string_view gapCode)
+        const auto assertSupported = [](const auto configure, std::string_view capabilityCode, std::string_view gapCode)
         {
             InteriorRenderingSample sample;
             SampleAssessmentChannel assessment;
@@ -625,18 +622,12 @@ namespace RVX
             EXPECT_FALSE(sample.GetReadiness(diagnostics).IsFailed());
         };
 
-        assertSupported([](SampleRenderDiagnostics& diagnostics)
-                        { diagnostics.pointShadowSupported = true; },
-                        "RENDER.CAPABILITY.POINT_SHADOW",
-                        "RENDER.INTERIOR.POINT_SHADOW_CAPABILITY_GAP");
-        assertSupported([](SampleRenderDiagnostics& diagnostics)
-                        { diagnostics.spotShadowSupported = true; },
-                        "RENDER.CAPABILITY.SPOT_SHADOW",
-                        "RENDER.INTERIOR.SPOT_SHADOW_CAPABILITY_GAP");
-        assertSupported([](SampleRenderDiagnostics& diagnostics)
-                        { diagnostics.hzbSupported = true; },
-                        "RENDER.CAPABILITY.HZB_OCCLUSION",
-                        "RENDER.INTERIOR.HZB_CAPABILITY_GAP");
+        assertSupported([](SampleRenderDiagnostics& diagnostics) { diagnostics.pointShadowSupported = true; },
+                        "RENDER.CAPABILITY.POINT_SHADOW", "RENDER.INTERIOR.POINT_SHADOW_CAPABILITY_GAP");
+        assertSupported([](SampleRenderDiagnostics& diagnostics) { diagnostics.spotShadowSupported = true; },
+                        "RENDER.CAPABILITY.SPOT_SHADOW", "RENDER.INTERIOR.SPOT_SHADOW_CAPABILITY_GAP");
+        assertSupported([](SampleRenderDiagnostics& diagnostics) { diagnostics.hzbSupported = true; },
+                        "RENDER.CAPABILITY.HZB_OCCLUSION", "RENDER.INTERIOR.HZB_CAPABILITY_GAP");
     }
 
     TEST(InteriorRenderingSampleValidation,

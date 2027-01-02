@@ -1294,8 +1294,7 @@ bool TranslucencyFeatureAdapter::BuildFramePlan(
         context.resolvedQuality == RenderQualityTier::High ||
         context.resolvedQuality == RenderQualityTier::Ultra;
     // Only particles use weighted blending. Meshes are sorted together with glass.
-    const bool policyRequested = hasWeightedParticleCandidate &&
-        context.resolvedQuality != RenderQualityTier::Low;
+    const bool policyRequested = hasWeightedParticleCandidate && context.resolvedQuality != RenderQualityTier::Low;
     if (policyRequested && m_pipelineCache == nullptr)
     {
         outDiagnostic =
@@ -1331,17 +1330,15 @@ bool TranslucencyFeatureAdapter::BuildFramePlan(
         }
     }
     request.weightedBlendedReadiness =
-        WeightedBlendedOITCapabilityReadiness{
-            .requested = policyRequested,
-            .compiled = true,
-            .hardwareSupported = hardwareReady,
-            .independentBlendSupported = hardwareReady,
-            .accumulationFormatBlendSupported = hardwareReady,
-            .revealageFormatBlendSupported = hardwareReady,
-            .implementationSupported = true,
-            .pipelineReady = compositePipelineReady &&
-                particleWeightedPipelineReady,
-            .inputsReady = context.outputExtent.IsValid()};
+        WeightedBlendedOITCapabilityReadiness{.requested = policyRequested,
+                                              .compiled = true,
+                                              .hardwareSupported = hardwareReady,
+                                              .independentBlendSupported = hardwareReady,
+                                              .accumulationFormatBlendSupported = hardwareReady,
+                                              .revealageFormatBlendSupported = hardwareReady,
+                                              .implementationSupported = true,
+                                              .pipelineReady = compositePipelineReady && particleWeightedPipelineReady,
+                                              .inputsReady = context.outputExtent.IsValid()};
 
     TranslucencyFramePlanBuildResult result =
         TranslucencyFramePlanBuilder{}.Build(request);

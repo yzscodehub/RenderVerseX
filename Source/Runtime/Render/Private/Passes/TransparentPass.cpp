@@ -587,15 +587,11 @@ namespace RVX
             record.translucencyRoute = translucencyRoute;
             record.sourceOrdinal = sourceOrdinal;
             record.materialHandle = item.material;
-            record.pipeline = RHIPipelineRef(
-                data.pipelineCache->GetTransparentMrtPipeline(
-                    data.colorFormat,
-                    skinned ? DefaultLitDirectVertexInputMode::Skinned
-                            : DefaultLitDirectVertexInputMode::Rigid,
-                    item.packet.pipelineKey.cullMode,
-                    item.packet.pipelineKey.reverseWinding,
-                    item.packet.pipelineKey.blendMode,
-                    item.packet.pipelineKey.materialTransport));
+            record.pipeline = RHIPipelineRef(data.pipelineCache->GetTransparentMrtPipeline(
+                data.colorFormat,
+                skinned ? DefaultLitDirectVertexInputMode::Skinned : DefaultLitDirectVertexInputMode::Rigid,
+                item.packet.pipelineKey.cullMode, item.packet.pipelineKey.reverseWinding,
+                item.packet.pipelineKey.blendMode, item.packet.pipelineKey.materialTransport));
             if (!record.pipeline)
             {
                 return DrawPreparationResult::SkippedResource;
@@ -832,27 +828,19 @@ namespace RVX
                     volumetricLighting.integratedScatteringTransmittance);
             const RHITextureDesc* const reactiveMaskDesc =
                 builder.GetTextureDesc(view.reactiveMaskTarget);
-            const bool targetsValid =
-                data.colorFormat == RHIFormat::RGBA16_FLOAT &&
+            const bool targetsValid = data.colorFormat == RHIFormat::RGBA16_FLOAT &&
                 HasFlag(colorDesc->usage, RHITextureUsage::RenderTarget) &&
-                sceneColorPyramid.texture.index != view.colorTarget.index &&
-                sceneColorPyramidDesc != nullptr &&
+                sceneColorPyramid.texture.index != view.colorTarget.index && sceneColorPyramidDesc != nullptr &&
                 sceneColorPyramidDesc->format == RHIFormat::RGBA16_FLOAT &&
-                sceneColorPyramidDesc->width ==
-                    sceneColorPyramid.baseExtent.width &&
-                sceneColorPyramidDesc->height ==
-                    sceneColorPyramid.baseExtent.height &&
+                sceneColorPyramidDesc->width == sceneColorPyramid.baseExtent.width &&
+                sceneColorPyramidDesc->height == sceneColorPyramid.baseExtent.height &&
                 sceneColorPyramidDesc->mipLevels == sceneColorPyramid.mipCount &&
                 sceneColorPyramidDesc->sampleCount == RHISampleCount::Count1 &&
-                HasFlag(sceneColorPyramidDesc->usage,
-                        RHITextureUsage::ShaderResource) &&
-                reactiveMaskDesc != nullptr &&
-                reactiveMaskDesc->format == RHIFormat::R8_UNORM &&
-                reactiveMaskDesc->width == colorDesc->width &&
+                HasFlag(sceneColorPyramidDesc->usage, RHITextureUsage::ShaderResource) && reactiveMaskDesc != nullptr &&
+                reactiveMaskDesc->format == RHIFormat::R8_UNORM && reactiveMaskDesc->width == colorDesc->width &&
                 reactiveMaskDesc->height == colorDesc->height &&
                 reactiveMaskDesc->sampleCount == colorDesc->sampleCount &&
-                HasFlag(reactiveMaskDesc->usage,
-                        RHITextureUsage::RenderTarget);
+                HasFlag(reactiveMaskDesc->usage, RHITextureUsage::RenderTarget);
             const bool sceneColorPyramidInputsValid =
                 sceneColorPyramid.texture.index !=
                     view.colorTarget.index &&
@@ -867,34 +855,21 @@ namespace RVX
                 sceneColorPyramidDesc->sampleCount == RHISampleCount::Count1 &&
                 HasFlag(sceneColorPyramidDesc->usage,
                         RHITextureUsage::ShaderResource);
-            if (!targetsValid ||
-                !sceneColorPyramidInputsValid ||
+            if (!targetsValid || !sceneColorPyramidInputsValid ||
                 (!volumetricLighting.identityRoute &&
-                 !IsExactFroxelVolumetricTexture(
-                     volumetricLightingDesc, volumetricLighting)))
+                 !IsExactFroxelVolumetricTexture(volumetricLightingDesc, volumetricLighting)))
             {
-                RVX_CORE_WARN(
-                    "TransparentPass: target contract unavailable "
-                    "(targets={}, "
-                    "pyramidInputs={}, volumetricIdentityRoute={}, "
-                    "colorFormat={}, colorExtent={}x{}, pyramidExtent={}x{}, "
-                    "pyramidMips={}, expectedPyramidMips={})",
-                    targetsValid,
-                    sceneColorPyramidInputsValid,
-                    volumetricLighting.identityRoute,
-                    static_cast<uint32>(data.colorFormat),
-                    colorDesc->width,
-                    colorDesc->height,
-                    sceneColorPyramidDesc != nullptr
-                        ? sceneColorPyramidDesc->width
-                        : 0u,
-                    sceneColorPyramidDesc != nullptr
-                        ? sceneColorPyramidDesc->height
-                        : 0u,
-                    sceneColorPyramidDesc != nullptr
-                        ? sceneColorPyramidDesc->mipLevels
-                        : 0u,
-                    sceneColorPyramid.mipCount);
+                RVX_CORE_WARN("TransparentPass: target contract unavailable "
+                              "(targets={}, "
+                              "pyramidInputs={}, volumetricIdentityRoute={}, "
+                              "colorFormat={}, colorExtent={}x{}, pyramidExtent={}x{}, "
+                              "pyramidMips={}, expectedPyramidMips={})",
+                              targetsValid, sceneColorPyramidInputsValid, volumetricLighting.identityRoute,
+                              static_cast<uint32>(data.colorFormat), colorDesc->width, colorDesc->height,
+                              sceneColorPyramidDesc != nullptr ? sceneColorPyramidDesc->width : 0u,
+                              sceneColorPyramidDesc != nullptr ? sceneColorPyramidDesc->height : 0u,
+                              sceneColorPyramidDesc != nullptr ? sceneColorPyramidDesc->mipLevels : 0u,
+                              sceneColorPyramid.mipCount);
                 MarkTransparentPreflightFailure(
                     data, RenderPolicyReason::ResourcesUnavailable);
                 return false;
@@ -1499,81 +1474,58 @@ namespace RVX
                 "primitive={} objectIndex={} key={} descriptor={} layout={} textures={} first={} count={} base={} "
                 "world={},{},{},{},{},{},{},{},{},{},{},{}",
                 data.identity.frameSequence, data.captureRequestId, ordinal, draw.sourceOrdinal,
-                static_cast<uint32>(item.translucencySortPriority),
-                bits(item.viewSpaceDepth), item.packet.objectId, item.submeshIndex, item.material.slot,
-                item.material.generation, item.mesh.slot, item.mesh.generation, item.packet.primitiveData,
-                item.objectIndex, BuildTransparentDrawSortKey(item), material.descriptorContentKey,
-                material.parameterLayoutHash, material.textureEntries.size(), draw.submesh.indexOffset,
-                draw.submesh.indexCount, draw.submesh.baseVertex,
-                bits(world[0][0]), bits(world[0][1]), bits(world[0][2]),
-                bits(world[1][0]), bits(world[1][1]), bits(world[1][2]),
-                bits(world[2][0]), bits(world[2][1]), bits(world[2][2]),
-                bits(world[3][0]), bits(world[3][1]), bits(world[3][2]));
+                static_cast<uint32>(item.translucencySortPriority), bits(item.viewSpaceDepth), item.packet.objectId,
+                item.submeshIndex, item.material.slot, item.material.generation, item.mesh.slot, item.mesh.generation,
+                item.packet.primitiveData, item.objectIndex, BuildTransparentDrawSortKey(item),
+                material.descriptorContentKey, material.parameterLayoutHash, material.textureEntries.size(),
+                draw.submesh.indexOffset, draw.submesh.indexCount, draw.submesh.baseVertex, bits(world[0][0]),
+                bits(world[0][1]), bits(world[0][2]), bits(world[1][0]), bits(world[1][1]), bits(world[1][2]),
+                bits(world[2][0]), bits(world[2][1]), bits(world[2][2]), bits(world[3][0]), bits(world[3][1]),
+                bits(world[3][2]));
         }
 
         [[nodiscard]] bool ExecuteRecording(const GraphPassData& data,
                                             RenderGraphPassContext& context)
         {
             RHICommandContext& ctx = context.Commands();
-            if (!data.contextValid || !OwnsMeshResults(data) || !data.recordingPrepared ||
-                data.draws.empty() ||
-                !data.bindings.IsValid() ||
-                data.execution.lightingPlan == nullptr ||
-                !data.execution.lightingPlan->IsValid() ||
-                data.execution.lightingPlan->GetIdentityHash() == 0 ||
-                data.execution.lightingResources == nullptr ||
-                !data.execution.lightingResources->IsComplete() ||
+            if (!data.contextValid || !OwnsMeshResults(data) || !data.recordingPrepared || data.draws.empty() ||
+                !data.bindings.IsValid() || data.execution.lightingPlan == nullptr ||
+                !data.execution.lightingPlan->IsValid() || data.execution.lightingPlan->GetIdentityHash() == 0 ||
+                data.execution.lightingResources == nullptr || !data.execution.lightingResources->IsComplete() ||
                 data.execution.lightingResources->lightingPlanIdentity !=
                     data.execution.lightingPlan->GetIdentityHash() ||
                 data.execution.frameSnapshot == nullptr ||
-                data.execution.frameSnapshot->lightingPlan !=
-                    data.execution.lightingPlan ||
-                data.execution.frameSnapshot->lightingResources !=
-                    data.execution.lightingResources ||
-                data.execution.view.textureIBLEnabled != static_cast<uint32>(
-                    data.execution.lightingResources->textureIBLEnabled) ||
-                data.execution.lightingPlan->GetCSMRequest().inputsReady !=
-                    data.execution.directionalShadow.enabled ||
-                !data.execution.directionalShadow.IsCompatibleWith(
-                    data.identity,
-                    data.execution.lightingPlan->GetIdentityHash()) ||
+                data.execution.frameSnapshot->lightingPlan != data.execution.lightingPlan ||
+                data.execution.frameSnapshot->lightingResources != data.execution.lightingResources ||
+                data.execution.view.textureIBLEnabled !=
+                    static_cast<uint32>(data.execution.lightingResources->textureIBLEnabled) ||
+                data.execution.lightingPlan->GetCSMRequest().inputsReady != data.execution.directionalShadow.enabled ||
+                !data.execution.directionalShadow.IsCompatibleWith(data.identity,
+                                                                   data.execution.lightingPlan->GetIdentityHash()) ||
                 !data.execution.rayTracedShadow.IsCompatibleWith(data.identity) ||
                 !data.execution.localShadowOutput.IsCompatibleWith(
-                    data.identity,
-                    data.execution.lightingPlan->GetFrameIdentity(),
-                    data.execution.lightingPlan->GetViewIdentity(),
-                    data.execution.lightingPlan->GetIdentityHash()) ||
-                !data.execution.volumetricLighting.IsCompatibleWith(
-                    data.identity) ||
-                !data.identity.IsValid() || data.identity.graph == nullptr ||
-                !data.identity.Matches(*data.identity.graph) ||
-                !data.colorHandle.IsValid() ||
-                data.colorHandle.graphIdentity != data.identity.graphIdentity ||
-                data.colorHandle.recordingGeneration !=
-                    data.identity.graphRecordingGeneration ||
-                !data.reactiveMaskHandle.IsValid() ||
-                !data.reactiveMaskViewHandle.IsValid() ||
+                    data.identity, data.execution.lightingPlan->GetFrameIdentity(),
+                    data.execution.lightingPlan->GetViewIdentity(), data.execution.lightingPlan->GetIdentityHash()) ||
+                !data.execution.volumetricLighting.IsCompatibleWith(data.identity) || !data.identity.IsValid() ||
+                data.identity.graph == nullptr || !data.identity.Matches(*data.identity.graph) ||
+                !data.colorHandle.IsValid() || data.colorHandle.graphIdentity != data.identity.graphIdentity ||
+                data.colorHandle.recordingGeneration != data.identity.graphRecordingGeneration ||
+                !data.reactiveMaskHandle.IsValid() || !data.reactiveMaskViewHandle.IsValid() ||
                 data.reactiveMaskHandle.graphIdentity != data.identity.graphIdentity ||
-                data.reactiveMaskHandle.recordingGeneration !=
-                    data.identity.graphRecordingGeneration ||
+                data.reactiveMaskHandle.recordingGeneration != data.identity.graphRecordingGeneration ||
                 !data.opaqueSceneColorPyramidReadHandle.IsValid() ||
                 !data.opaqueSceneColorPyramidViewHandle.IsValid() ||
-                data.opaqueSceneColorPyramidReadHandle.graphIdentity !=
-                    data.identity.graphIdentity ||
-                data.opaqueSceneColorPyramidReadHandle.recordingGeneration !=
-                    data.identity.graphRecordingGeneration ||
+                data.opaqueSceneColorPyramidReadHandle.graphIdentity != data.identity.graphIdentity ||
+                data.opaqueSceneColorPyramidReadHandle.recordingGeneration != data.identity.graphRecordingGeneration ||
                 (!data.execution.volumetricLighting.identityRoute &&
                  (!data.froxelVolumetricLightingReadHandle.IsValid() ||
                   !data.froxelVolumetricLightingViewHandle.IsValid() ||
-                  data.froxelVolumetricLightingReadHandle.graphIdentity !=
-                      data.identity.graphIdentity ||
+                  data.froxelVolumetricLightingReadHandle.graphIdentity != data.identity.graphIdentity ||
                   data.froxelVolumetricLightingReadHandle.recordingGeneration !=
                       data.identity.graphRecordingGeneration)) ||
                 (data.depthAvailable &&
-                 (!data.depthHandle.IsValid() ||
-                  data.depthHandle.graphIdentity != data.identity.graphIdentity ||
-                  data.depthHandle.recordingGeneration !=
-                      data.identity.graphRecordingGeneration)))
+                 (!data.depthHandle.IsValid() || data.depthHandle.graphIdentity != data.identity.graphIdentity ||
+                  data.depthHandle.recordingGeneration != data.identity.graphRecordingGeneration)))
             {
                 return false;
             }
@@ -1931,10 +1883,8 @@ namespace RVX
             }
 
             RHIRenderPassDesc renderPassDesc;
-            renderPassDesc.AddColorAttachment(
-                colorView, RHILoadOp::Load, RHIStoreOp::Store);
-            renderPassDesc.AddColorAttachment(
-                reactiveMaskView, RHILoadOp::Load, RHIStoreOp::Store);
+            renderPassDesc.AddColorAttachment(colorView, RHILoadOp::Load, RHIStoreOp::Store);
+            renderPassDesc.AddColorAttachment(reactiveMaskView, RHILoadOp::Load, RHIStoreOp::Store);
             if (depthView)
             {
                 renderPassDesc.SetDepthStencil(
@@ -2200,13 +2150,9 @@ namespace RVX
             {
                 const TranslucencyPlanEntry* const entry = plan.FindEntry(
                     TranslucencySourceKind::Mesh, sourceOrdinal);
-                if (entry == nullptr || entry->sourceOrdinal != sourceOrdinal ||
-                    entry->sourceIdentityHash == 0 ||
-                    entry->sourceIdentityHash !=
-                        BuildTransparentDrawItemIdentityHash(
-                            drawItems[sourceOrdinal]) ||
-                    entry->firstItem != 0 || entry->itemCount != 1 ||
-                    entry->route == TranslucencyRoute::Unsupported ||
+                if (entry == nullptr || entry->sourceOrdinal != sourceOrdinal || entry->sourceIdentityHash == 0 ||
+                    entry->sourceIdentityHash != BuildTransparentDrawItemIdentityHash(drawItems[sourceOrdinal]) ||
+                    entry->firstItem != 0 || entry->itemCount != 1 || entry->route == TranslucencyRoute::Unsupported ||
                     (entry->route != TranslucencyRoute::SortedRefraction &&
                      entry->route != TranslucencyRoute::DirectAdditive))
                 {
@@ -2238,9 +2184,7 @@ namespace RVX
             return outPalettes.HasPalettes();
         }
 
-        void MarkStagedExecution(
-            const std::shared_ptr<TransparentStagedRecordingState>& state,
-            bool succeeded) noexcept
+        void MarkStagedExecution(const std::shared_ptr<TransparentStagedRecordingState>& state, bool succeeded) noexcept
         {
             if (state == nullptr)
             {
@@ -2261,13 +2205,11 @@ namespace RVX
             state->stats.directExecuted = true;
             for (const DrawRecord& draw : state->prepared.draws)
             {
-                if (draw.translucencyRoute ==
-                    TranslucencyRoute::SortedRefraction)
+                if (draw.translucencyRoute == TranslucencyRoute::SortedRefraction)
                 {
                     ++state->stats.sortedRefractionExecutedDrawCount;
                 }
-                else if (draw.translucencyRoute ==
-                         TranslucencyRoute::DirectAdditive)
+                else if (draw.translucencyRoute == TranslucencyRoute::DirectAdditive)
                 {
                     ++state->stats.directAdditiveExecutedDrawCount;
                 }
@@ -2429,8 +2371,8 @@ namespace RVX
         uint32 drawCount = 0;
         {
             std::lock_guard lock(state->mutex);
-            if (!state->stats.prepared || state->stats.preparationFailed ||
-                state->directRecorded || !state->prepared.execution.MatchesTargetGraph(graph))
+            if (!state->stats.prepared || state->stats.preparationFailed || state->directRecorded ||
+                !state->prepared.execution.MatchesTargetGraph(graph))
             {
                 return false;
             }
@@ -2447,10 +2389,8 @@ namespace RVX
         }
 
         graph.AddPass<GraphPassData>(
-            "TransparentSortedAndAdditive",
-            RenderGraphPassType::Graphics,
-            [&passData, sceneHDR, reactiveMask](RenderGraphBuilder& builder,
-                                                GraphPassData& data) mutable
+            "TransparentSortedAndAdditive", RenderGraphPassType::Graphics,
+            [&passData, sceneHDR, reactiveMask](RenderGraphBuilder& builder, GraphPassData& data) mutable
             {
                 data = std::move(passData);
                 data.execution.view.colorTarget = sceneHDR;
@@ -2460,8 +2400,7 @@ namespace RVX
                     data.draws.clear();
                 }
             },
-            [state](const GraphPassData& data,
-                               RenderGraphPassContext& context)
+            [state](const GraphPassData& data, RenderGraphPassContext& context)
             {
                 const bool succeeded = data.recordingPrepared &&
                     ExecuteRecording(data, context);

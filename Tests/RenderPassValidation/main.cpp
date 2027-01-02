@@ -33362,8 +33362,7 @@ TEST_F(RenderPassValidationFixture,
     tracker.Shutdown();
 }
 
-TEST_F(RenderPassValidationFixture,
-       TransparentPassStagedRecordingPreparesOnceAndDrawsBlendedMeshesWithGlass)
+TEST_F(RenderPassValidationFixture, TransparentPassStagedRecordingPreparesOnceAndDrawsBlendedMeshesWithGlass)
 {
     RVX_REQUIRE_RENDER_RUNTIME_PIPELINE();
     VerifyStagedLighting(false);
@@ -33522,12 +33521,8 @@ void RenderPassValidationFixture::VerifyStagedLighting(bool injectFailure, bool 
         EXPECT_FALSE(prepared.GetStats().directPassRecorded);
         context.results->identity = context.identity;
     }
-    EXPECT_TRUE(pass.RecordDirect(
-        graph, prepared, sceneColor,
-        context.view.reactiveMaskTarget));
-    EXPECT_FALSE(pass.RecordDirect(
-        graph, prepared, sceneColor,
-        context.view.reactiveMaskTarget));
+    EXPECT_TRUE(pass.RecordDirect(graph, prepared, sceneColor, context.view.reactiveMaskTarget));
+    EXPECT_FALSE(pass.RecordDirect(graph, prepared, sceneColor, context.view.reactiveMaskTarget));
 
     TransparentTemporalCandidates candidates;
     RenderGraph unrelatedGraph;
@@ -33574,14 +33569,16 @@ void RenderPassValidationFixture::VerifyStagedLighting(bool injectFailure, bool 
     // admission consumer that reads every candidate attachment and contributes
     // to the external output; do not disable production graph culling.
     struct TemporalConsumerData {};
-    graph.AddPass<TemporalConsumerData>("TestTemporalCandidateConsumer", RenderGraphPassType::Graphics,
+    graph.AddPass<TemporalConsumerData>(
+        "TestTemporalCandidateConsumer", RenderGraphPassType::Graphics,
         [candidates, sceneColor](RenderGraphBuilder& builder, TemporalConsumerData&)
         {
             static_cast<void>(builder.Read(candidates.motionCoverageDepth, RHIResourceState::ShaderResource));
             static_cast<void>(builder.Read(candidates.flags, RHIResourceState::ShaderResource));
             static_cast<void>(builder.Read(candidates.layerCount, RHIResourceState::ShaderResource));
             static_cast<void>(builder.Write(sceneColor, RHIResourceState::RenderTarget));
-        }, [](const TemporalConsumerData&, RenderGraphPassContext&) {});
+        },
+        [](const TemporalConsumerData&, RenderGraphPassContext&) {});
 
     RenderGraphValidationAccess::Compile(graph);
     ASSERT_TRUE(graph.GetCompileStats().compileValid);
@@ -33919,8 +33916,7 @@ TEST_F(RenderPassValidationFixture,
     }
 }
 
-TEST_F(RenderPassValidationFixture,
-       TransparentPassDrawsBlendedMeshesWithoutWeightedBlending)
+TEST_F(RenderPassValidationFixture, TransparentPassDrawsBlendedMeshesWithoutWeightedBlending)
 {
     RVX_REQUIRE_RENDER_RUNTIME_PIPELINE();
 

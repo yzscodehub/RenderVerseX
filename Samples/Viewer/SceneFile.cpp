@@ -102,10 +102,7 @@ namespace
         return node.contains(name) ? ReadColor(node[name], where + "." + name) : fallback;
     }
 
-    [[nodiscard]] Json ToJson(const Vec3& value)
-    {
-        return Json::array({value.x, value.y, value.z});
-    }
+    [[nodiscard]] Json ToJson(const Vec3& value) { return Json::array({value.x, value.y, value.z}); }
 
     /** Repeatable value in [0, 1) for one property of one object. */
     [[nodiscard]] float32 Random(uint64 seed, uint64 index, uint64 channel)
@@ -160,22 +157,26 @@ namespace
             const float32 jitterHeight = ReadNumber(jitter, "height", 0.0f, jitterWhere);
             const auto seed = static_cast<uint64>(ReadNumber(jitter, "seed", 1.0f, jitterWhere));
 
-            uint64 index = 0;
-            for (uint32 z = 0; z < static_cast<uint32>(count.z); ++z)
-            for (uint32 y = 0; y < static_cast<uint32>(count.y); ++y)
-            for (uint32 x = 0; x < static_cast<uint32>(count.x); ++x, ++index)
+            const auto columns = static_cast<uint64>(count.x);
+            const auto rows = static_cast<uint64>(count.y);
+            const uint64 total = columns * rows * static_cast<uint64>(count.z);
+            for (uint64 index = 0; index < total; ++index)
             {
+                const uint64 row = index / columns;
+                const uint64 layer = row / rows;
+                const Vec3 cell(static_cast<float32>(index % columns), static_cast<float32>(row % rows),
+                                static_cast<float32>(layer));
                 Json material = Pick(materials, seed, index, 0);
                 if (!vary.empty() || !sequence.empty())
                 {
                     material = Resolve(material, where);
-                    const float32 along = count.x > 1.0f ? static_cast<float32>(x) / (count.x - 1.0f) : 0.0f;
+                    const float32 along = count.x > 1.0f ? cell.x / (count.x - 1.0f) : 0.0f;
                     for (const auto& [name, range] : vary.items())
                     {
                         if (!range.is_array() || range.size() != 2)
                             Fail(repeatWhere + ".vary." + name, "expected the first and the last value");
-                        material[name] = glm::mix(ReadNumber(range[0], repeatWhere), ReadNumber(range[1], repeatWhere),
-                                                  along);
+                        material[name] =
+                            glm::mix(ReadNumber(range[0], repeatWhere), ReadNumber(range[1], repeatWhere), along);
                     }
                     for (const auto& [name, values] : sequence.items())
                     {
@@ -187,9 +188,7 @@ namespace
 
                 Vec3 objectScale = scale * (1.0f + jitterScale * (Random(seed, index, 1) * 2.0f - 1.0f));
                 objectScale.y *= 1.0f + jitterHeight * Random(seed, index, 2);
-                Vec3 objectPosition = position +
-                    (Vec3(static_cast<float32>(x), static_cast<float32>(y), static_cast<float32>(z)) -
-                     (count - 1.0f) * 0.5f) * step;
+                Vec3 objectPosition = position + (cell - (count - 1.0f) * 0.5f) * step;
                 for (int axis = 0; axis < 3; ++axis)
                     objectPosition[axis] += jitterPosition[axis] * (Random(seed, index, 3 + axis) * 2.0f - 1.0f);
                 if (onGround)
@@ -197,10 +196,11 @@ namespace
                 Vec3 objectRotation = rotation;
                 objectRotation.y += jitterYaw * (Random(seed, index, 6) * 2.0f - 1.0f);
 
-                const Quat turn = QuatFromEuler(Vec3(radians(objectRotation.x), radians(objectRotation.y),
-                                                     radians(objectRotation.z)));
-                m_nodes.push_back({{"mesh", GetMesh(ReadText(Pick(shapes, seed, index, 7), where + ".shape"),
-                                                    GetMaterial(material, where + ".material"), where)},
+                const Quat turn = QuatFromEuler(
+                    Vec3(radians(objectRotation.x), radians(objectRotation.y), radians(objectRotation.z)));
+                m_nodes.push_back({{"mesh",
+                                    GetMesh(ReadText(Pick(shapes, seed, index, 7), where + ".shape"),
+                                            GetMaterial(material, where + ".material"), where)},
                                    {"translation", ToJson(objectPosition)},
                                    {"rotation", Json::array({turn.x, turn.y, turn.z, turn.w})},
                                    {"scale", ToJson(objectScale)}});
@@ -279,8 +279,8 @@ namespace
                                               uint64 channel)
         {
             const auto last = choices.size() - 1;
-            return choices[std::min(last, static_cast<size_t>(Random(seed, index, channel) *
-                                                              static_cast<float32>(choices.size())))];
+            return choices[std::min(
+                last, static_cast<size_t>(Random(seed, index, channel) * static_cast<float32>(choices.size())))];
         }
 
         [[nodiscard]] Json Resolve(const Json& material, const std::string& where) const
@@ -306,14 +306,13 @@ namespace
                         "attenuationDistance", "doubleSided"});
             const Vec3 color = ReadColor(material, "color", Vec3(0.8f), where);
             const float32 alpha = ReadNumber(material, "alpha", 1.0f, where);
-            Json result = {
-                {"pbrMetallicRoughness",
-                 {{"baseColorFactor", Json::array({color.x, color.y, color.z, alpha})},
-                  {"metallicFactor", ReadNumber(material, "metallic", 0.0f, where)},
-                  {"roughnessFactor", ReadNumber(material, "roughness", 0.5f, where)}}},
-                {"emissiveFactor", ToJson(ReadColor(material, "emissive", Vec3(0.0f), where))},
-                {"alphaMode", alpha < 1.0f ? "BLEND" : "OPAQUE"},
-                {"doubleSided", ReadBool(material, "doubleSided", false, where)}};
+            Json result = {{"pbrMetallicRoughness",
+                            {{"baseColorFactor", Json::array({color.x, color.y, color.z, alpha})},
+                             {"metallicFactor", ReadNumber(material, "metallic", 0.0f, where)},
+                             {"roughnessFactor", ReadNumber(material, "roughness", 0.5f, where)}}},
+                           {"emissiveFactor", ToJson(ReadColor(material, "emissive", Vec3(0.0f), where))},
+                           {"alphaMode", alpha < 1.0f ? "BLEND" : "OPAQUE"},
+                           {"doubleSided", ReadBool(material, "doubleSided", false, where)}};
             const auto extend = [&](const char* extension, const char* field, const char* name)
             {
                 if (!material.contains(name))
@@ -350,9 +349,13 @@ namespace
                 return known->second;
             const Shape& geometry = GetShape(shape, where);
             const size_t index = m_meshIndices.size();
-            m_gltf["meshes"].push_back({{"primitives", Json::array({{{"attributes",
-                {{"POSITION", geometry.position}, {"NORMAL", geometry.normal}, {"TEXCOORD_0", geometry.uv}}},
-                {"indices", geometry.index}, {"material", material}}})}});
+            m_gltf["meshes"].push_back(
+                {{"primitives",
+                  Json::array(
+                      {{{"attributes",
+                         {{"POSITION", geometry.position}, {"NORMAL", geometry.normal}, {"TEXCOORD_0", geometry.uv}}},
+                        {"indices", geometry.index},
+                        {"material", material}}})}});
             m_meshIndices.emplace(key, index);
             return index;
         }
@@ -386,8 +389,7 @@ namespace
             const size_t vertexCount = mesh->GetVertexCount();
             const auto* positions =
                 static_cast<const float32*>(mesh->GetAttribute(VertexBufferNames::Position)->GetData());
-            const auto* normals =
-                static_cast<const float32*>(mesh->GetAttribute(VertexBufferNames::Normal)->GetData());
+            const auto* normals = static_cast<const float32*>(mesh->GetAttribute(VertexBufferNames::Normal)->GetData());
             const auto* uvs = static_cast<const float32*>(mesh->GetAttribute(VertexBufferNames::UV)->GetData());
             if (mesh->GetIndexType() != IndexType::UInt32)
                 Fail(where, "shape '" + name + "' does not use 32-bit indices");
@@ -400,10 +402,10 @@ namespace
             for (size_t corner = 0; corner + 2 < indices.size(); corner += 3)
             {
                 const Vec3 origin = at(positions, indices[corner]);
-                const Vec3 face = cross(at(positions, indices[corner + 1]) - origin,
-                                        at(positions, indices[corner + 2]) - origin);
-                const Vec3 outward = at(normals, indices[corner]) + at(normals, indices[corner + 1]) +
-                                     at(normals, indices[corner + 2]);
+                const Vec3 face =
+                    cross(at(positions, indices[corner + 1]) - origin, at(positions, indices[corner + 2]) - origin);
+                const Vec3 outward =
+                    at(normals, indices[corner]) + at(normals, indices[corner + 1]) + at(normals, indices[corner + 2]);
                 if (dot(face, outward) < 0.0f)
                     std::swap(indices[corner + 1], indices[corner + 2]);
             }
@@ -429,8 +431,7 @@ namespace
                                          int componentType)
         {
             const size_t index = m_gltf.contains("accessors") ? m_gltf["accessors"].size() : 0;
-            m_gltf["bufferViews"].push_back(
-                {{"buffer", 0}, {"byteOffset", m_buffer.size()}, {"byteLength", bytes}});
+            m_gltf["bufferViews"].push_back({{"buffer", 0}, {"byteOffset", m_buffer.size()}, {"byteLength", bytes}});
             m_gltf["accessors"].push_back(
                 {{"bufferView", index}, {"componentType", componentType}, {"count", count}, {"type", type}});
             const auto* first = static_cast<const uint8*>(data);
@@ -470,9 +471,9 @@ namespace
             Fail(where, "lux belongs to the sun, lumens and candela to the other lights");
         const char* unit = node.contains("lux") ? "lux" : node.contains("lumens") ? "lumens" : "candela";
         result.light.intensity = ReadNumber(node[unit], where + "." + unit);
-        result.light.intensityUnit = node.contains("lux")      ? SceneECS::LightIntensityUnit::Lux
-                                     : node.contains("lumens") ? SceneECS::LightIntensityUnit::Lumen
-                                                               : SceneECS::LightIntensityUnit::Candela;
+        result.light.intensityUnit = node.contains("lux") ? SceneECS::LightIntensityUnit::Lux
+            : node.contains("lumens")                     ? SceneECS::LightIntensityUnit::Lumen
+                                                          : SceneECS::LightIntensityUnit::Candela;
         result.light.color = ReadColor(node, "color", Vec3(1.0f), where);
         result.light.range = ReadNumber(node, "range", 10.0f, where);
         result.light.innerConeRadians = radians(ReadNumber(node, "innerAngle", 20.0f, where));
@@ -533,9 +534,8 @@ namespace
         scene.postProcess.colorGradingContrast = ReadNumber(node, "contrast", 1.0f, where);
         scene.postProcess.colorGradingSaturation = ReadNumber(node, "saturation", 1.0f, where);
         scene.shadows.maxDistance = ReadNumber(node, "shadowDistance", 60.0f, where);
-        const std::string antialiasing = node.contains("antialiasing")
-                                             ? ReadText(node["antialiasing"], where + ".antialiasing")
-                                             : "taa";
+        const std::string antialiasing =
+            node.contains("antialiasing") ? ReadText(node["antialiasing"], where + ".antialiasing") : "taa";
         if (antialiasing == "taa")
             scene.postProcess.antiAliasingMode = RenderAntiAliasingMode::TAA;
         else if (antialiasing == "fxaa")
@@ -550,8 +550,9 @@ namespace
     void ReadScene(const Json& root, const std::filesystem::path& file, const std::filesystem::path& cacheFolder,
                    SceneFile& scene)
     {
-        CheckNames(root, "scene", {"title", "shows", "camera", "environment", "settings", "materials", "objects",
-                                   "models", "lights", "captureFrame"});
+        CheckNames(root, "scene",
+                   {"title", "shows", "camera", "environment", "settings", "materials", "objects", "models", "lights",
+                    "captureFrame"});
         scene.title = ReadText(root.value("title", Json(file.stem().string())), "title");
 
         if (root.contains("camera"))
@@ -615,8 +616,7 @@ bool LoadSceneFile(const std::filesystem::path& file, const std::filesystem::pat
         if (!stream)
             Fail(file.string(), "could not be opened");
         SceneFile result;
-        ReadScene(Json::parse(stream), std::filesystem::absolute(file), std::filesystem::absolute(cacheFolder),
-                  result);
+        ReadScene(Json::parse(stream), std::filesystem::absolute(file), std::filesystem::absolute(cacheFolder), result);
         scene = std::move(result);
         return true;
     }

@@ -1331,12 +1331,10 @@ bool FrameBindingResources::UpdateFrameExposureStateBuffer(RHIBuffer* exposureSt
 
 void FrameBindingResources::UpdateViewConstants(const ViewData& view)
 {
-    if (!m_viewConstantBuffer)
+    if (!m_viewConstantBuffer || !m_device)
         return;
 
-    const RHIBackendType backend = m_device ? m_device->GetBackendType() : RHIBackendType::None;
-    const ViewConstants constants = BuildViewConstantsSnapshot(
-        view, backend, m_reverseZ);
+    const ViewConstants constants = BuildViewConstantsSnapshot(view, m_device->GetBackendType(), m_reverseZ);
 
     // The GPU may still read the buffer of an earlier frame. Writing into it
     // would draw that frame with this camera, so every update gets its own. The

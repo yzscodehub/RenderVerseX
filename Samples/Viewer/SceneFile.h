@@ -54,8 +54,6 @@ namespace RVX::Viewer
     };
 
     /** @brief Read a scene file. Generated models are written to @p cacheFolder. */
-    [[nodiscard]] bool LoadSceneFile(const std::filesystem::path& file,
-                                     const std::filesystem::path& cacheFolder,
-                                     SceneFile& scene,
-                                     std::string& error);
+    [[nodiscard]] bool LoadSceneFile(const std::filesystem::path& file, const std::filesystem::path& cacheFolder,
+                                     SceneFile& scene, std::string& error);
 } // namespace RVX::Viewer

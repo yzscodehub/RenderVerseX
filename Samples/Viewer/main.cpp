@@ -193,7 +193,7 @@ namespace
             config.renderRuntime.swapChain.vsync = !capture;
             config.renderRuntime.enableValidation = m_options.validation;
             config.initialRenderFrameSettings.pipelineRequest = {.recipe = m_options.pipeline,
-                                                                .quality = RenderQualityTier::High};
+                                                                 .quality = RenderQualityTier::High};
             config.initialRenderFrameSettings.gpuCulling.mode = m_options.gpuDriven;
             config.initialRenderFrameSettings.postProcess = scene.postProcess;
             config.initialRenderFrameSettings.shadows = scene.shadows;
@@ -295,15 +295,14 @@ namespace
         {
             auto& cameras = m_world->GetCameraService();
             return cameras.SetPose(m_camera, {.position = m_position}) &&
-                   cameras.LookAt(m_camera, m_position + m_forward);
+                cameras.LookAt(m_camera, m_position + m_forward);
         }
 
         void FollowPath(const SceneCamera& camera, uint32 frame)
         {
             if (camera.moveFrames == 0)
                 return;
-            const float32 along =
-                std::min(static_cast<float32>(frame) / static_cast<float32>(camera.moveFrames), 1.0f);
+            const float32 along = std::min(static_cast<float32>(frame) / static_cast<float32>(camera.moveFrames), 1.0f);
             m_position = glm::mix(camera.position, camera.endPosition, along);
             m_forward = normalize(glm::mix(camera.target, camera.endTarget, along) - m_position);
             if (!PlaceCamera())
@@ -327,8 +326,7 @@ namespace
                 m_forward = Vec3(std::cos(pitch) * std::cos(yaw), std::sin(pitch), std::cos(pitch) * std::sin(yaw));
             }
             const Vec3 move = m_forward * axis(HAL::Key::W, HAL::Key::S) +
-                              normalize(cross(m_forward, up)) * axis(HAL::Key::D, HAL::Key::A) +
-                              up * axis(HAL::Key::E, HAL::Key::Q);
+                normalize(cross(m_forward, up)) * axis(HAL::Key::D, HAL::Key::A) + up * axis(HAL::Key::E, HAL::Key::Q);
             const float32 speed = m_speed * (m_input->IsKeyDown(HAL::Key::LeftShift) ? 4.0f : 1.0f);
             m_position += move * speed * deltaSeconds;
             if (!PlaceCamera())
@@ -376,8 +374,7 @@ namespace
                 Step();
             }
             std::cout << "loaded in "
-                      << std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count()
-                      << " ms\n";
+                      << std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count() << " ms\n";
         }
 
         void Show()

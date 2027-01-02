@@ -161,12 +161,10 @@ namespace
         // glTF describes glass as an opaque surface that transmits light. It has to be
         // drawn after the scene behind it, like blended surfaces. Cooking does the same.
         // The texture scales the factor, so a factor of zero transmits nothing.
-        const bool transmits = material.GetWorkflow() != MaterialWorkflow::Unlit &&
-                               material.GetTransmissionFactor() > 0.0f;
-        const Material::AlphaMode alphaMode =
-            transmits ? Material::AlphaMode::Blend : material.GetAlphaMode();
-        descriptor.shadingModel = material.GetWorkflow() == MaterialWorkflow::Unlit
-            ? MaterialShadingModel::Unlit
+        const bool transmits =
+            material.GetWorkflow() != MaterialWorkflow::Unlit && material.GetTransmissionFactor() > 0.0f;
+        const Material::AlphaMode alphaMode = transmits ? Material::AlphaMode::Blend : material.GetAlphaMode();
+        descriptor.shadingModel = material.GetWorkflow() == MaterialWorkflow::Unlit ? MaterialShadingModel::Unlit
             : transmits ? MaterialShadingModel::ThinTransmission
                         : MaterialShadingModel::StandardLit;
         descriptor.programFamily = std::string(GetMaterialProgramFamily(
@@ -261,12 +259,8 @@ namespace
             material.GetClearcoatNormalTexture());
         if (transmits)
         {
-            AddSlotDefinition(
-                definition, MaterialTextureSlot::Transmission,
-                material.GetTransmissionTexture());
-            AddSlotDefinition(
-                definition, MaterialTextureSlot::Thickness,
-                material.GetThicknessTexture());
+            AddSlotDefinition(definition, MaterialTextureSlot::Transmission, material.GetTransmissionTexture());
+            AddSlotDefinition(definition, MaterialTextureSlot::Thickness, material.GetThicknessTexture());
         }
         return definition;
     }

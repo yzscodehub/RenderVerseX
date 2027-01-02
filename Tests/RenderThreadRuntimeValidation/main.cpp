@@ -6741,8 +6741,7 @@ namespace
                       RenderFramePublishCode::ShuttingDown);
             // The render thread reports Failed before it tears down. Stop joins it.
             static_cast<void>(runtime.Stop());
-            EXPECT_EQ(probe->GetShutdownMode(),
-                      RenderTeardownMode::DeviceLostTeardown);
+            EXPECT_EQ(probe->GetShutdownMode(), RenderTeardownMode::DeviceLostTeardown);
             EXPECT_EQ(probe->GetLiveObjectCount(), 0U);
         }
     }
