@@ -6733,11 +6733,12 @@ namespace
                       RenderRuntimeCode::DeviceLost);
             EXPECT_EQ(runtime.GetLastRuntimeResult().terminalCause,
                       RenderTerminalCause::DeviceLost);
-            EXPECT_EQ(probe->GetShutdownMode(),
-                      RenderTeardownMode::DeviceLostTeardown);
             EXPECT_EQ(PublishFrame(runtime, MakePacket(8901)).code,
                       RenderFramePublishCode::ShuttingDown);
+            // The render thread reports Failed before it tears down. Stop joins it.
             static_cast<void>(runtime.Stop());
+            EXPECT_EQ(probe->GetShutdownMode(),
+                      RenderTeardownMode::DeviceLostTeardown);
             EXPECT_EQ(probe->GetLiveObjectCount(), 0U);
         }
     }
