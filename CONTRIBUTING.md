@@ -1,0 +1,46 @@
+# 开发约定
+
+## 代码
+
+- 引擎代码放在 `RVX` 命名空间，结尾写 `} // namespace RVX`。头文件用 `#pragma once`。
+- 基本类型用 `Core/Types.h` 里的别名，例如 `uint32`、`float32`。
+- 成员变量在声明处初始化。独占对象用 `std::unique_ptr`，GPU 资源用 `Ref` 类别名，例如 `RHIBufferRef`。
+- 用 `RVX_CORE_ERROR` 这类分模块的宏写日志，用 `RVX_ASSERT`、`RVX_VERIFY` 检查约束。
+- 注释说明原因和约束，不复述代码。代码、注释和提交信息用英文，文档用中文。
+
+| 对象 | 写法 | 例子 |
+| --- | --- | --- |
+| 类、结构体、函数 | PascalCase | `RenderGraph`、`CreateBuffer()` |
+| 接口 | `I` 开头 | `IRHIDevice` |
+| 局部变量、结构体成员 | camelCase | `bufferDesc` |
+| 类的成员变量 | `m_` 开头 | `m_device` |
+| 静态成员 | `s_` 开头 | `s_instance` |
+| 常量 | `RVX_` 加大写 | `RVX_INVALID_INDEX` |
+| 枚举 | `enum class`，写明底层类型 | `enum class RHIBackendType : uint8` |
+
+## 模块
+
+- 公开头文件放 `Include/<模块>/`，其余放 `Private/`。只公开别的模块真正要用的内容。
+- 依赖方向由 [module-boundaries.json](Docs/module-boundaries.json) 规定，并由脚本检查。
+- 新增可选模块前先看[模块扩展](Docs/architecture/modules.md)。
+
+## 规模
+
+新文件不超过 1500 行，新函数不超过 150 行。已经超过的旧代码只能变小，不能继续增长。
+
+## 测试
+
+- 测试公开行为，不搜索源码文本，不依赖其他模块的私有头文件。
+- 修改渲染结果时附上修改前后的截图。修改性能时附上同一场景、同一配置的前后数据。
+- 一次性的实验脚本不进主分支。有长期价值的，整理成工具并加上测试再提交。
+
+## 提交
+
+- 从 `master` 新建分支，一个 PR 只做一个主题，一个提交只做一件事。
+- 提交信息写成 `type(scope): subject`，例如 `fix(render): keep depth state after clears`。
+
+## 文档
+
+- 一个事实只写在一处。能从代码、清单或 `--help` 得到的内容，不另写文档。
+- 设计写进 `Docs/architecture/`，要注明哪些已经实现。重要决定写进 `Docs/decisions/`。
+- 进度、实验报告和交接记录放到 Issue 或 PR，不进仓库。

@@ -18,12 +18,10 @@ the four presentations. Launch `RVXShowcaseLauncher` or start
 `--showcase-profile cinematic`. Both use the `hero` bookmark by default.
 
 On Windows, fixed-length runs, screenshots and benchmarks initially appear
-behind other applications. The [background presentation checks](../../Tests/RenderQuality/WindowsBackground/verify.py)
-exercise native swap chains and framebuffer readback. Interactive starts keep
-the usual foreground behavior.
+behind other applications. Interactive starts keep the usual foreground
+behavior.
 
-The [streaming preview](../../Tests/RenderQuality/GorgeGeometry/LiveClusters/preview.py) cooks fresh
-page files and runs an isolated DX12 Gorge comparison. The [room capture script](Tools/CaptureRoomLayeredSSR.ps1)
+The [room capture script](Tools/CaptureRoomLayeredSSR.ps1)
 records the opt-in layered GI and SSR comparison.
 When the room uses diffuse-only GI with SSR or layered
 beauty output, a present local atlas now supplies indoor specular occlusion.

@@ -38,7 +38,7 @@ cannot recover. Evaluate mesh LOD quality on the actual model.
 
 ## Experimental geometry
 
-[Cluster preview](../Tests/RenderQuality/GorgeGeometry/LiveClusters/preview.py) · [Archive](../Source/Runtime/ResourceRuntime/Include/Resource/Cooked/VirtualGeometryPages.h)
+[Archive](../Source/Runtime/ResourceRuntime/Include/Resource/Cooked/VirtualGeometryPages.h)
 · [Cache](../Source/Runtime/ResourceRuntime/Include/Resource/Cooked/VirtualGeometryPageCache.h)
 
 The archive needs immutable storage for its lifetime. The cache borrows a span
