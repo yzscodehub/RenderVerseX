@@ -40,16 +40,8 @@ namespace
     [[nodiscard]] bool IsRenderableMemberType(
         EcsRenderSceneRetainedMemberType type) noexcept
     {
-        return type == EcsRenderSceneRetainedMemberType::Mesh ||
-               type == EcsRenderSceneRetainedMemberType::Light ||
-               type == EcsRenderSceneRetainedMemberType::Skybox ||
-               type == EcsRenderSceneRetainedMemberType::Probe ||
-               type == EcsRenderSceneRetainedMemberType::Particle ||
-               type == EcsRenderSceneRetainedMemberType::Water ||
-               type == EcsRenderSceneRetainedMemberType::Terrain ||
-               type == EcsRenderSceneRetainedMemberType::Landscape ||
-               type == EcsRenderSceneRetainedMemberType::Vegetation ||
-               type == EcsRenderSceneRetainedMemberType::River;
+        return type == EcsRenderSceneRetainedMemberType::Mesh || type == EcsRenderSceneRetainedMemberType::Light ||
+            type == EcsRenderSceneRetainedMemberType::Skybox || type == EcsRenderSceneRetainedMemberType::Probe;
     }
 
     [[nodiscard]] bool IsKnownDisposition(
@@ -213,12 +205,8 @@ try
     candidate.acceptedFrameSequenceAtObserve =
         m_extractor.GetAcceptedFrameSequence();
     candidate.fullReset = !frameOnly && extraction.sceneUpdate->fullReset;
-    candidate.members.reserve(source.primitiveTemporalValues.size() +
-                              source.lightValues.size() + source.skyboxes.size() +
-                              source.reflectionProbes.size() +
-                              source.particles.size() + source.water.size() +
-                              source.terrain.size() + source.landscape.size() +
-                              source.vegetation.size() + source.rivers.size());
+    candidate.members.reserve(source.primitiveTemporalValues.size() + source.lightValues.size() +
+                              source.skyboxes.size() + source.reflectionProbes.size());
 
     m_primitiveIds.clear();
     m_temporalIds.clear();
@@ -321,115 +309,6 @@ try
         }
         candidate.members.push_back({source.sceneRuntimeId, probe.sourceEntity,
                                      EcsRenderSceneRetainedMemberType::Probe, 0});
-    }
-    for (const EcsFrozenSceneParticleValue& particle : source.particles)
-    {
-        const uint64 expectedId = EcsFrozenSceneBridge::DeriveRenderId(
-            {source.sceneRuntimeId,
-             particle.sourceEntity,
-             SceneECS::FrozenSceneObjectType::Particle,
-             0});
-        if (particle.id == 0 || !particle.sourceEntity.IsValid() ||
-            particle.id != expectedId || particle.state.instanceId != particle.id ||
-            particle.state.systemId != particle.id)
-        {
-            return false;
-        }
-        RenderedMember member{source.sceneRuntimeId,
-                              particle.sourceEntity,
-                              EcsRenderSceneRetainedMemberType::Particle,
-                              0};
-        candidate.members.push_back(member);
-    }
-    for (const EcsFrozenSceneWaterValue& water : source.water)
-    {
-        const uint64 expectedId = EcsFrozenSceneBridge::DeriveRenderId(
-            {source.sceneRuntimeId,
-             water.sourceEntity,
-             SceneECS::FrozenSceneObjectType::Water,
-             0});
-        if (water.id == 0 || !water.sourceEntity.IsValid() ||
-            water.id != expectedId || water.state.componentId != water.id)
-        {
-            return false;
-        }
-        RenderedMember member{source.sceneRuntimeId,
-                              water.sourceEntity,
-                              EcsRenderSceneRetainedMemberType::Water,
-                              0};
-        candidate.members.push_back(member);
-    }
-    for (const EcsFrozenSceneTerrainValue& terrain : source.terrain)
-    {
-        const uint64 expectedId = EcsFrozenSceneBridge::DeriveRenderId(
-            {source.sceneRuntimeId,
-             terrain.sourceEntity,
-             SceneECS::FrozenSceneObjectType::Terrain,
-             0});
-        if (terrain.id == 0 || !terrain.sourceEntity.IsValid() ||
-            terrain.id != expectedId || terrain.state.componentId != terrain.id)
-        {
-            return false;
-        }
-        RenderedMember member{source.sceneRuntimeId,
-                              terrain.sourceEntity,
-                              EcsRenderSceneRetainedMemberType::Terrain,
-                              0};
-        candidate.members.push_back(member);
-    }
-    for (const EcsFrozenSceneLandscapeValue& landscape : source.landscape)
-    {
-        const uint64 expectedId = EcsFrozenSceneBridge::DeriveRenderId(
-            {source.sceneRuntimeId,
-             landscape.sourceEntity,
-             SceneECS::FrozenSceneObjectType::Landscape,
-             0});
-        if (landscape.id == 0 || !landscape.sourceEntity.IsValid() ||
-            landscape.id != expectedId || landscape.state.componentId != landscape.id)
-        {
-            return false;
-        }
-        RenderedMember member{source.sceneRuntimeId,
-                              landscape.sourceEntity,
-                              EcsRenderSceneRetainedMemberType::Landscape,
-                              0};
-        candidate.members.push_back(member);
-    }
-    for (const EcsFrozenSceneVegetationValue& vegetation : source.vegetation)
-    {
-        const uint64 expectedId = EcsFrozenSceneBridge::DeriveRenderId(
-            {source.sceneRuntimeId,
-             vegetation.sourceEntity,
-             SceneECS::FrozenSceneObjectType::Vegetation,
-             0});
-        if (vegetation.id == 0 || !vegetation.sourceEntity.IsValid() ||
-            vegetation.id != expectedId || vegetation.state.componentId != vegetation.id)
-        {
-            return false;
-        }
-        RenderedMember member{source.sceneRuntimeId,
-                              vegetation.sourceEntity,
-                              EcsRenderSceneRetainedMemberType::Vegetation,
-                              0};
-        candidate.members.push_back(member);
-    }
-    for (const EcsFrozenSceneRiverValue& rivers : source.rivers)
-    {
-        const uint64 expectedId = EcsFrozenSceneBridge::DeriveRenderId(
-            {source.sceneRuntimeId,
-             rivers.sourceEntity,
-             SceneECS::FrozenSceneObjectType::River,
-             0});
-        if (rivers.id == 0 || !rivers.sourceEntity.IsValid() ||
-            rivers.id != expectedId || rivers.state.componentId != rivers.id)
-        {
-            return false;
-        }
-        RenderedMember member{source.sceneRuntimeId,
-                              rivers.sourceEntity,
-                              EcsRenderSceneRetainedMemberType::River,
-                              0};
-        candidate.members.push_back(member);
     }
 
     m_observedMemberIndex.clear();
@@ -568,7 +447,7 @@ void EcsSceneRenderProofGateway::UpdateMembershipHistory(const Candidate& candid
     }
     if (omittedTypes)
     {
-        // An already known Mesh cannot stand in for a later Water (or other
+        // An already known Mesh cannot stand in for a later Light (or other
         // type) on the same entity. Record this permanently, even after that
         // type disappears. Wholly unknown entities fail admission separately.
         m_incompleteEntityHistory.resize(m_knownMemberIndex.size(), 0);

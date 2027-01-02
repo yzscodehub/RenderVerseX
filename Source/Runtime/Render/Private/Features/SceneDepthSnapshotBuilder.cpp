@@ -141,7 +141,7 @@ bool BuildSceneDepthSnapshot(
                     destination, RHIResourceState::CopyDest);
                 // Blackboard publication is semantic only. Preserve this
                 // destination for consumers that are absent in a given frame;
-                // actual Water/Particle sampling still registers explicit reads.
+                // actual sampling still registers explicit reads.
                 graphBuilder.SetExportState(
                     data.destination, RHIResourceState::ShaderResource);
                 data.receipt = receipt;

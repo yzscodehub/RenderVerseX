@@ -62,17 +62,6 @@ namespace
         };
     }
 
-    [[nodiscard]] RenderFeatureSourceIdentity MakeFeatureSourceIdentity(
-        ECS::SceneRuntimeId sceneRuntimeId,
-        ECS::EntityHandle entity) noexcept
-    {
-        return {
-            .sceneRuntimeId = sceneRuntimeId.GetValue(),
-            .entitySlot = entity.GetIndex(),
-            .entityGeneration = entity.GetGeneration(),
-        };
-    }
-
     [[nodiscard]] std::optional<RenderLightProxy::Type> ToRenderLightType(
         SceneECS::LightType type) noexcept
     {
@@ -438,26 +427,17 @@ bool EcsFrozenSceneBridge::Build(
     outOutput.cameras.reserve(snapshot.cameras.size());
     outOutput.skyboxes.reserve(snapshot.skyboxes.size());
     outOutput.reflectionProbes.reserve(snapshot.reflectionProbes.size());
-    outOutput.particles.reserve(snapshot.particles.size());
-    outOutput.water.reserve(snapshot.water.size());
-    outOutput.terrain.reserve(snapshot.terrain.size());
-    outOutput.landscape.reserve(snapshot.landscape.size());
-    outOutput.vegetation.reserve(snapshot.vegetation.size());
-    outOutput.rivers.reserve(snapshot.rivers.size());
 
     // Hints only. Keep registration and its first error in source order,
-    // including omitted probes and disabled water in the upper bound.
+    // including omitted probes in the upper bound.
     const auto addCount = [](size_t& total, size_t count)
     {
         constexpr size_t limit = std::numeric_limits<size_t>::max();
         total = count <= limit - total ? total + count : limit;
     };
     size_t identityCount = 0;
-    for (const size_t count : {snapshot.cameras.size(), snapshot.lights.size(),
-                               snapshot.skyboxes.size(), snapshot.reflectionProbes.size(),
-                               snapshot.particles.size(), snapshot.water.size(),
-                               snapshot.terrain.size(), snapshot.landscape.size(),
-                               snapshot.vegetation.size(), snapshot.rivers.size()})
+    for (const size_t count :
+         {snapshot.cameras.size(), snapshot.lights.size(), snapshot.skyboxes.size(), snapshot.reflectionProbes.size()})
         addCount(identityCount, count);
     size_t materialBindingCount = 0;
     for (const SceneECS::FrozenSceneMesh& mesh : snapshot.meshes)
@@ -880,256 +860,6 @@ bool EcsFrozenSceneBridge::Build(
         });
     }
 
-    for (const SceneECS::FrozenSceneParticle& particle : snapshot.particles)
-    {
-        if (!particle.sourceEntity.IsValid() ||
-            particle.sourceEntity != particle.id.entity)
-        {
-            result.code = EcsFrozenSceneBridgeCode::SourceIdentityMismatch;
-            return fail();
-        }
-        uint64 particleId = 0;
-        if (!identityValidator.Register(particle.id,
-                                        SceneECS::FrozenSceneObjectType::Particle,
-                                        particleId))
-        {
-            return fail();
-        }
-
-        const RenderFeatureSourceIdentity expectedSource =
-            MakeFeatureSourceIdentity(particle.id.sceneRuntimeId,
-                                      particle.sourceEntity);
-        if (particle.state.ValidateChannel(expectedSource) !=
-                RenderFeatureChannelValidationCode::Valid ||
-            particle.payloadRevision !=
-                particle.state.header.configurationRevision)
-        {
-            result.code = EcsFrozenSceneBridgeCode::SourceIdentityMismatch;
-            return fail();
-        }
-
-        ParticleRenderSnapshotItem state = particle.state;
-        // Legacy instance/system values are intentionally discarded. One
-        // feature source has exactly one generation-qualified render identity.
-        state.instanceId = particleId;
-        state.systemId = particleId;
-        outOutput.particles.push_back({
-            .id = particleId,
-            .source = MakeObjectSourceIdentity(particle.id.sceneRuntimeId,
-                                               particle.sourceEntity),
-            .sourceEntity = particle.sourceEntity,
-            .payloadRevision = particle.payloadRevision,
-            .state = std::move(state),
-        });
-    }
-
-    for (const SceneECS::FrozenSceneWater& water : snapshot.water)
-    {
-        if (!water.sourceEntity.IsValid() || water.sourceEntity != water.id.entity)
-        {
-            result.code = EcsFrozenSceneBridgeCode::SourceIdentityMismatch;
-            return fail();
-        }
-
-        // Disabled water is a canonical absence marker, not a renderable
-        // retained object. Do not assign it a RenderScene identity: omitting
-        // it lets retained-scene extraction emit the corresponding removal.
-        if (water.state.payloadStatus == WaterRenderSnapshotPayloadStatus::Disabled)
-        {
-            continue;
-        }
-        uint64 waterId = 0;
-        if (!identityValidator.Register(water.id,
-                                        SceneECS::FrozenSceneObjectType::Water,
-                                        waterId))
-        {
-            return fail();
-        }
-
-        const RenderFeatureSourceIdentity expectedSource =
-            MakeFeatureSourceIdentity(water.id.sceneRuntimeId,
-                                      water.sourceEntity);
-        if (!water.state.IsStructurallyValid() ||
-            water.state.ValidateChannel(expectedSource) !=
-                RenderFeatureChannelValidationCode::Valid ||
-            water.payloadRevision != water.state.header.configurationRevision)
-        {
-            result.code = EcsFrozenSceneBridgeCode::SourceIdentityMismatch;
-            return fail();
-        }
-
-        WaterRenderSnapshotItem state = water.state;
-        state.componentId = waterId;
-        outOutput.water.push_back({
-            .id = waterId,
-            .source = MakeObjectSourceIdentity(water.id.sceneRuntimeId,
-                                               water.sourceEntity),
-            .sourceEntity = water.sourceEntity,
-            .payloadRevision = water.payloadRevision,
-            .state = std::move(state),
-        });
-    }
-
-    for (const SceneECS::FrozenSceneTerrain& terrain : snapshot.terrain)
-    {
-        if (!terrain.sourceEntity.IsValid() ||
-            terrain.sourceEntity != terrain.id.entity)
-        {
-            result.code = EcsFrozenSceneBridgeCode::SourceIdentityMismatch;
-            return fail();
-        }
-        uint64 terrainId = 0;
-        if (!identityValidator.Register(terrain.id,
-                                        SceneECS::FrozenSceneObjectType::Terrain,
-                                        terrainId))
-        {
-            return fail();
-        }
-
-        const RenderFeatureSourceIdentity expectedSource =
-            MakeFeatureSourceIdentity(terrain.id.sceneRuntimeId,
-                                      terrain.sourceEntity);
-        if (terrain.state.ValidateChannel(expectedSource) !=
-                RenderFeatureChannelValidationCode::Valid ||
-            terrain.payloadRevision !=
-                terrain.state.header.configurationRevision)
-        {
-            result.code = EcsFrozenSceneBridgeCode::SourceIdentityMismatch;
-            return fail();
-        }
-
-        TerrainRenderSnapshotItem state = terrain.state;
-        state.componentId = terrainId;
-        outOutput.terrain.push_back({
-            .id = terrainId,
-            .source = MakeObjectSourceIdentity(terrain.id.sceneRuntimeId,
-                                               terrain.sourceEntity),
-            .sourceEntity = terrain.sourceEntity,
-            .payloadRevision = terrain.payloadRevision,
-            .state = std::move(state),
-        });
-    }
-    for (const SceneECS::FrozenSceneLandscape& landscape : snapshot.landscape)
-    {
-        if (!landscape.sourceEntity.IsValid() ||
-            landscape.sourceEntity != landscape.id.entity ||
-            !landscape.state.IsStructurallyValid())
-        {
-            result.code = EcsFrozenSceneBridgeCode::SourceIdentityMismatch;
-            return fail();
-        }
-        uint64 landscapeId = 0;
-        if (!identityValidator.Register(landscape.id,
-                                        SceneECS::FrozenSceneObjectType::Landscape,
-                                        landscapeId))
-        {
-            return fail();
-        }
-
-        const RenderFeatureSourceIdentity expectedSource =
-            MakeFeatureSourceIdentity(landscape.id.sceneRuntimeId,
-                                      landscape.sourceEntity);
-        if (landscape.state.ValidateChannel(expectedSource) !=
-                RenderFeatureChannelValidationCode::Valid ||
-            landscape.payloadRevision !=
-                landscape.state.header.configurationRevision)
-        {
-            result.code = EcsFrozenSceneBridgeCode::SourceIdentityMismatch;
-            return fail();
-        }
-
-        LandscapeRenderSnapshotItem state = landscape.state;
-        state.componentId = landscapeId;
-        outOutput.landscape.push_back({
-            .id = landscapeId,
-            .source = MakeObjectSourceIdentity(landscape.id.sceneRuntimeId,
-                                               landscape.sourceEntity),
-            .sourceEntity = landscape.sourceEntity,
-            .payloadRevision = landscape.payloadRevision,
-            .state = std::move(state),
-        });
-    }
-    for (const SceneECS::FrozenSceneVegetation& vegetation : snapshot.vegetation)
-    {
-        if (!vegetation.sourceEntity.IsValid() ||
-            vegetation.sourceEntity != vegetation.id.entity ||
-            !vegetation.state.IsStructurallyValid())
-        {
-            result.code = EcsFrozenSceneBridgeCode::SourceIdentityMismatch;
-            return fail();
-        }
-        uint64 vegetationId = 0;
-        if (!identityValidator.Register(vegetation.id,
-                                        SceneECS::FrozenSceneObjectType::Vegetation,
-                                        vegetationId))
-        {
-            return fail();
-        }
-
-        const RenderFeatureSourceIdentity expectedSource =
-            MakeFeatureSourceIdentity(vegetation.id.sceneRuntimeId,
-                                      vegetation.sourceEntity);
-        if (vegetation.state.ValidateChannel(expectedSource) !=
-                RenderFeatureChannelValidationCode::Valid ||
-            vegetation.payloadRevision !=
-                vegetation.state.header.configurationRevision)
-        {
-            result.code = EcsFrozenSceneBridgeCode::SourceIdentityMismatch;
-            return fail();
-        }
-
-        VegetationRenderSnapshotItem state = vegetation.state;
-        state.componentId = vegetationId;
-        outOutput.vegetation.push_back({
-            .id = vegetationId,
-            .source = MakeObjectSourceIdentity(vegetation.id.sceneRuntimeId,
-                                               vegetation.sourceEntity),
-            .sourceEntity = vegetation.sourceEntity,
-            .payloadRevision = vegetation.payloadRevision,
-            .state = std::move(state),
-        });
-    }
-    for (const SceneECS::FrozenSceneRiver& rivers : snapshot.rivers)
-    {
-        if (!rivers.sourceEntity.IsValid() ||
-            rivers.sourceEntity != rivers.id.entity ||
-            !rivers.state.IsStructurallyValid())
-        {
-            result.code = EcsFrozenSceneBridgeCode::SourceIdentityMismatch;
-            return fail();
-        }
-        uint64 riversId = 0;
-        if (!identityValidator.Register(rivers.id,
-                                        SceneECS::FrozenSceneObjectType::River,
-                                        riversId))
-        {
-            return fail();
-        }
-
-        const RenderFeatureSourceIdentity expectedSource =
-            MakeFeatureSourceIdentity(rivers.id.sceneRuntimeId,
-                                      rivers.sourceEntity);
-        if (rivers.state.ValidateChannel(expectedSource) !=
-                RenderFeatureChannelValidationCode::Valid ||
-            rivers.payloadRevision !=
-                rivers.state.header.configurationRevision)
-        {
-            result.code = EcsFrozenSceneBridgeCode::SourceIdentityMismatch;
-            return fail();
-        }
-
-        RiverRenderSnapshotItem state = rivers.state;
-        state.componentId = riversId;
-        outOutput.rivers.push_back({
-            .id = riversId,
-            .source = MakeObjectSourceIdentity(rivers.id.sceneRuntimeId,
-                                               rivers.sourceEntity),
-            .sourceEntity = rivers.sourceEntity,
-            .payloadRevision = rivers.payloadRevision,
-            .state = std::move(state),
-        });
-    }
-
     if (snapshot.selectedCamera.has_value())
     {
         uint64 selectedCameraId = 0;
@@ -1155,12 +885,6 @@ bool EcsFrozenSceneBridge::Build(
     result.skyboxCount = static_cast<uint32>(outOutput.skyboxes.size());
     result.reflectionProbeCount =
         static_cast<uint32>(outOutput.reflectionProbes.size());
-    result.particleCount = static_cast<uint32>(outOutput.particles.size());
-    result.waterCount = static_cast<uint32>(outOutput.water.size());
-    result.terrainCount = static_cast<uint32>(outOutput.terrain.size());
-    result.landscapeCount = static_cast<uint32>(outOutput.landscape.size());
-    result.vegetationCount = static_cast<uint32>(outOutput.vegetation.size());
-    result.riversCount = static_cast<uint32>(outOutput.rivers.size());
     if (outResult != nullptr)
     {
         *outResult = result;

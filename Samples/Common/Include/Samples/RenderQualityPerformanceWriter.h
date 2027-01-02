@@ -59,11 +59,10 @@ namespace RVX
     /**
      * @brief Machine-readable scope for bounded GFX24 telemetry.
      *
-     * Upload values cover only completion-qualified mutations plus particle
-     * and water frame uploads. Footprint values are estimates from the
-     * transient pool, imported Persistent and History resources, and the
-     * resource registry; they
-     * are not allocator- or driver-wide GPU-memory counters.
+     * Upload values cover only completion-qualified mutations. Footprint
+     * values are estimates from the transient pool, imported Persistent and
+     * History resources, and the resource registry; they are not allocator- or
+     * driver-wide GPU-memory counters.
      */
     struct RenderQualityPerformanceTelemetryCoverage
     {

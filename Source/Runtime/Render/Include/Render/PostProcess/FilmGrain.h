@@ -35,8 +35,8 @@ namespace RVX
         
         float intensity = 0.2f;             ///< Grain strength (0 to 1)
         float response = 0.8f;              ///< Luminance response (how grain varies with brightness)
-        
-        float size = 1.5f;                  ///< Grain particle size
+
+        float size = 1.5f;                  ///< Size of a grain
         float luminanceContribution = 1.0f; ///< Contribution to luminance
         float colorContribution = 0.0f;     ///< Contribution to color
         

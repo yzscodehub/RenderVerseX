@@ -510,13 +510,6 @@ WorldEcsRuntimeComposition::GetRuntimeDiagnostics() const
         composition.resourceAnimationEvaluator.has_value() ?
             composition.resourceAnimationEvaluator->activePlaybackCount :
             0;
-    const SceneECS::SceneFeatureSnapshotStoreCounts featureSnapshots =
-        m_runtime.GetFeatureSnapshotCounts();
-    diagnostics.featureSnapshotStoreAvailable =
-        m_runtime.GetSceneRuntimeId().IsValid();
-    diagnostics.particleFeatureSnapshotCount = featureSnapshots.particleCount;
-    diagnostics.waterFeatureSnapshotCount = featureSnapshots.waterCount;
-    diagnostics.featureSnapshotInstanceCount = featureSnapshots.particleCount + featureSnapshots.waterCount;
     diagnostics.trackedModelRequestCount = composition.trackedModelRequestCount;
     diagnostics.trackedEnvironmentRequestCount = composition.trackedEnvironmentRequestCount;
     diagnostics.trackedAnimationRequestCount =

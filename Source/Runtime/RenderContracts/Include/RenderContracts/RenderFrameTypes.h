@@ -8,7 +8,6 @@
 #include "Core/MathTypes.h"
 #include "Core/Diagnostics/SkinningPaletteHash.h"
 #include "Core/Types.h"
-#include "RenderContracts/FeatureRenderSnapshot.h"
 #include "RenderContracts/RenderAmbientOcclusion.h"
 #include "RenderContracts/RenderExposure.h"
 #include "RenderContracts/RenderIdentity.h"

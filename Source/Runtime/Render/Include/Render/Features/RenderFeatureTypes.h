@@ -7,10 +7,8 @@
 
 #include "Core/Types.h"
 #include "Render/PostProcess/PostProcessTypes.h"
-#include "RenderContracts/FeatureChannelContracts.h"
 #include "RenderContracts/RenderChannel.h"
 #include "RenderContracts/RenderExposure.h"
-#include "RenderContracts/RenderFeatureChannelRegistry.h"
 #include "RenderContracts/RenderFrameTypes.h"
 #include "RenderContracts/RenderPipelineProfile.h"
 #include "RHI/RHIDefinitions.h"
@@ -62,7 +60,7 @@ namespace RVX
         inline constexpr RenderFeatureId ReflectionResolve{9};
         /** ForwardStandard special surfaces after the reflection resolve. */
         inline constexpr RenderFeatureId ForwardSpecialChain{10};
-        /** Recipe-neutral mesh/particle translucency composition. */
+        /** Recipe-neutral translucency composition. */
         inline constexpr RenderFeatureId Translucency{11};
         /** Froxel volumetric integration shared by every translucent surface. */
         inline constexpr RenderFeatureId VolumetricLighting{12};
@@ -200,9 +198,6 @@ namespace RVX
         RenderFeatureFallbackPolicy fallbackPolicy =
             RenderFeatureFallbackPolicy::None;
         RenderFeatureId fallbackFeatureId{};
-        RenderFeatureChannelId snapshotChannel =
-            RenderFeatureChannelId::Invalid;
-        uint32 snapshotChannelSchemaVersion = 0;
         std::string shaderPipelineFamily{};
         /**
          * @brief Permits a ready feature with declared typed outputs to finish
@@ -236,80 +231,6 @@ namespace RVX
         }
     };
 
-    /**
-     * @brief Immutable, typed feature-input routing for one frozen render frame.
-     *
-     * The view deliberately exposes only const, concrete channel payloads. It
-     * retains the snapshot and its sealed endpoint registry for the lifetime of
-     * a feature context, so feature code cannot observe a dangling or
-     * type-erased input route.
-     */
-    class RenderFeatureSnapshotView final
-    {
-    public:
-        RenderFeatureSnapshotView() = default;
-
-        RenderFeatureSnapshotView(
-            std::shared_ptr<const RenderFeatureSnapshot> snapshot,
-            std::shared_ptr<const RenderFeatureChannelRegistry> channelRegistry,
-            RenderFeatureProducerEndpointId producerEndpoint =
-                RenderFeatureProducerEndpointId::SceneFeatureSnapshotStore,
-            RenderFeatureConsumerEndpointId consumerEndpoint =
-                RenderFeatureConsumerEndpointId::RenderSceneDatabase) noexcept
-            : m_snapshot(std::move(snapshot))
-            , m_channelRegistry(std::move(channelRegistry))
-            , m_producerEndpoint(producerEndpoint)
-            , m_consumerEndpoint(consumerEndpoint)
-        {
-        }
-
-        [[nodiscard]] const RenderFeatureSnapshot* GetSnapshot() const noexcept
-        {
-            return m_snapshot.get();
-        }
-
-        [[nodiscard]] const RenderFeatureChannelRegistry* GetChannelRegistry()
-            const noexcept
-        {
-            return m_channelRegistry.get();
-        }
-
-        [[nodiscard]] const ParticleRenderSnapshot* GetParticle() const noexcept
-        {
-            return m_snapshot != nullptr ? &m_snapshot->particles : nullptr;
-        }
-
-        [[nodiscard]] const WaterRenderSnapshot* GetWater() const noexcept
-        {
-            return m_snapshot != nullptr ? &m_snapshot->water : nullptr;
-        }
-
-        [[nodiscard]] const TerrainRenderSnapshot* GetTerrain() const noexcept
-        {
-            return m_snapshot != nullptr ? &m_snapshot->terrain : nullptr;
-        }
-
-        [[nodiscard]] RenderFeatureProducerEndpointId GetProducerEndpoint()
-            const noexcept
-        {
-            return m_producerEndpoint;
-        }
-
-        [[nodiscard]] RenderFeatureConsumerEndpointId GetConsumerEndpoint()
-            const noexcept
-        {
-            return m_consumerEndpoint;
-        }
-
-    private:
-        std::shared_ptr<const RenderFeatureSnapshot> m_snapshot{};
-        std::shared_ptr<const RenderFeatureChannelRegistry> m_channelRegistry{};
-        RenderFeatureProducerEndpointId m_producerEndpoint =
-            RenderFeatureProducerEndpointId::Invalid;
-        RenderFeatureConsumerEndpointId m_consumerEndpoint =
-            RenderFeatureConsumerEndpointId::Invalid;
-    };
-
     /** @brief Frozen per-frame inputs passed to every selected feature. */
     struct RenderFeatureContext
     {
@@ -334,8 +255,6 @@ namespace RVX
         RenderFeatureCapabilityMask hardwareCapabilities = 0;
         /** @brief Immutable family proving the recorded ordinal and view identity. */
         std::shared_ptr<const RenderViewFamilySnapshot> viewFamily{};
-        /** @brief Immutable typed feature channels retained through preparation. */
-        RenderFeatureSnapshotView snapshotInputs{};
         /** @brief Camera of this recording with the jitter of temporal antialiasing. */
         std::shared_ptr<const ViewData> view{};
         /** @brief What the modules published for this frame. */

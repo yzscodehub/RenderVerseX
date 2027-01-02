@@ -182,8 +182,7 @@ namespace RVX
     };
 
     /**
-     * @brief Late opaque HDR refraction pyramid shared by Water and
-     *        ThinTransmission.
+     * @brief Late opaque HDR refraction pyramid of ThinTransmission.
      *
      * One RGBA16F graph texture owns every mip. The logical source extent is
      * retained independently because High begins at half resolution while
@@ -213,7 +212,7 @@ namespace RVX
 
     /**
      * @brief Full-resolution sampled D32 surface produced once by the selected
-     *        special-surface composition and borrowed by Water/Particle.
+     *        special-surface composition and borrowed by its consumers.
      *
      * The blackboard captures semantic provenance and the copy receipt. It
      * does not replace the concrete RenderGraph Read edge each consumer must
@@ -717,8 +716,8 @@ namespace RVX
     };
 
     /**
-     * @brief Scene-linear surface after Sky/Water but before mesh or particle
-     *        translucency consumes it.
+     * @brief Scene-linear surface after the sky but before translucency
+     *        consumes it.
      *
      * This boundary deliberately excludes OIT accumulation resources. Those
      * resources are private to the recipe-neutral Translucency feature and

@@ -604,7 +604,7 @@ TEST(EcsWorldRuntimeCompositionValidation, R02OwnershipUnacknowledgedFeatureBloc
         SCOPED_TRACE(published);
         SceneEcsRuntime runtime;
         const auto entity = runtime.CreateEntity();
-        ASSERT_TRUE(runtime.AddFragment<ParticleRuntimeTag>(entity));
+        ASSERT_TRUE(runtime.AddFragment<Animator>(entity));
         ASSERT_EQ(runtime.RequestDestroy(entity, ToCleanupDomainMask(CleanupDomain::None)),
                   DestroyRequestResult::Accepted);
         if (published)
@@ -613,15 +613,14 @@ TEST(EcsWorldRuntimeCompositionValidation, R02OwnershipUnacknowledgedFeatureBloc
         }
         AdvancingTransport transport;
         EcsRenderFramePipeline pipeline(transport);
-        WorldEcsRuntimeComposition composition(runtime, pipeline);
+        WorldEcsRuntimeComposition composition(runtime, pipeline, nullptr, {.enableAnimation = false});
         const bool initialized = composition.Initialize();
         EXPECT_FALSE(initialized);
         const auto* lifecycle = runtime.GetRegistry().TryGet<EntityLifecycleState>(entity);
         ASSERT_NE(lifecycle, nullptr);
         EXPECT_EQ(lifecycle->phase, published ? EntityLifecyclePhase::CleanupRequired :
                                                EntityLifecyclePhase::PendingDestroy);
-        EXPECT_EQ(lifecycle->requiredCleanupDomains,
-                  ToCleanupDomainMask(CleanupDomain::ParticleFeature) | ToCleanupDomainMask(CleanupDomain::Render));
+        EXPECT_EQ(lifecycle->requiredCleanupDomains, ToCleanupDomainMask(CleanupDomain::Animation));
         EXPECT_EQ(lifecycle->acknowledgedCleanupDomains, 0u);
 
         // The original standalone owner can finish its exact outstanding obligation.
@@ -629,8 +628,7 @@ TEST(EcsWorldRuntimeCompositionValidation, R02OwnershipUnacknowledgedFeatureBloc
         {
             ASSERT_EQ(runtime.PublishPendingDestroyCleanup(), 1u);
         }
-        ASSERT_TRUE(runtime.AcknowledgeCleanup(
-            entity, ToCleanupDomainMask(CleanupDomain::ParticleFeature) | ToCleanupDomainMask(CleanupDomain::Render)));
+        ASSERT_TRUE(runtime.AcknowledgeCleanup(entity, ToCleanupDomainMask(CleanupDomain::Animation)));
         if (!initialized)
         {
             ASSERT_TRUE(composition.Initialize());
@@ -650,17 +648,17 @@ TEST(EcsWorldRuntimeCompositionValidation, R02UnavailableConsumersRejectDirectDe
     SceneEcsRuntime runtime;
     const auto entity = runtime.CreateEntity();
     auto commands = runtime.CreateCommandBuffer();
-    const auto deferred = commands.Add<ParticleRuntimeTag>(entity);
+    const auto deferred = commands.Add<Animator>(entity);
     auto spawn = runtime.BeginSpawnTransaction();
     const auto first = spawn.Create();
     const auto second = spawn.Create();
-    ASSERT_TRUE(spawn.Add<WaterRuntimeTag>(second));
+    ASSERT_TRUE(spawn.Add<SkinnedMeshBinding>(second));
 
     AdvancingTransport transport;
     EcsRenderFramePipeline pipeline(transport);
-    WorldEcsRuntimeComposition composition(runtime, pipeline);
+    WorldEcsRuntimeComposition composition(runtime, pipeline, nullptr, {.enableAnimation = false});
     ASSERT_TRUE(composition.Initialize());
-    EXPECT_FALSE(runtime.AddFragment<WaterRuntimeTag>(entity));
+    EXPECT_FALSE(runtime.AddFragment<SkinnedMeshBinding>(entity));
     ASSERT_TRUE(runtime.SubmitCommandBuffer(std::move(commands)).IsQueued());
     ASSERT_TRUE(composition.Tick(TickRequest()).succeeded);
     EXPECT_TRUE(deferred.IsRejected());
@@ -669,8 +667,8 @@ TEST(EcsWorldRuntimeCompositionValidation, R02UnavailableConsumersRejectDirectDe
     EXPECT_FALSE(result.GetEntity(first).IsValid());
     EXPECT_FALSE(result.GetEntity(second).IsValid());
     EXPECT_EQ(runtime.GetDiagnosticsSnapshot().entityCount, 1u);
-    EXPECT_FALSE(runtime.GetRegistry().Has<WaterRuntimeTag>(entity));
-    EXPECT_FALSE(runtime.GetRegistry().Has<ParticleRuntimeTag>(entity));
+    EXPECT_FALSE(runtime.GetRegistry().Has<SkinnedMeshBinding>(entity));
+    EXPECT_FALSE(runtime.GetRegistry().Has<Animator>(entity));
     EXPECT_TRUE(runtime.GetRegistry().IsEnabled(entity));
     const auto* lifecycle = runtime.GetRegistry().TryGet<EntityLifecycleState>(entity);
     ASSERT_NE(lifecycle, nullptr);
@@ -689,19 +687,19 @@ TEST(EcsWorldRuntimeCompositionValidation, R02UnavailableExistingDisabledOwnerRe
     using namespace SceneECS;
     SceneEcsRuntime runtime;
     const auto entity = runtime.CreateEntity();
-    ASSERT_TRUE(runtime.AddFragment<ParticleRuntimeTag>(entity));
+    ASSERT_TRUE(runtime.AddFragment<Animator>(entity));
     ASSERT_TRUE(runtime.SetActive(entity, false));
     AdvancingTransport transport;
     EcsRenderFramePipeline pipeline(transport);
-    WorldEcsRuntimeComposition composition(runtime, pipeline);
+    WorldEcsRuntimeComposition composition(runtime, pipeline, nullptr, {.enableAnimation = false});
     const bool initialized = composition.Initialize();
     EXPECT_FALSE(initialized);
-    EXPECT_TRUE(runtime.GetRegistry().Has<ParticleRuntimeTag>(entity));
+    EXPECT_TRUE(runtime.GetRegistry().Has<Animator>(entity));
     EXPECT_FALSE(runtime.GetRegistry().IsEnabled(entity));
     const auto* lifecycle = runtime.GetRegistry().TryGet<EntityLifecycleState>(entity);
     ASSERT_NE(lifecycle, nullptr);
     EXPECT_EQ(lifecycle->phase, EntityLifecyclePhase::Alive);
-    ASSERT_TRUE(runtime.RemoveFragment<ParticleRuntimeTag>(entity));
+    ASSERT_TRUE(runtime.RemoveFragment<Animator>(entity));
     if (!initialized)
     {
         EXPECT_TRUE(composition.GetDiagnostics().processorsCleared);
@@ -742,10 +740,6 @@ TEST(EcsWorldRuntimeCompositionValidation, RegistersTheAnimationPhasesAndReports
     EXPECT_EQ(diagnostics.animationRejectedEvaluationCount, 0u);
     EXPECT_FALSE(diagnostics.resourceAnimationEvaluatorAvailable);
     EXPECT_EQ(diagnostics.resourceAnimationPlaybackSideTableEntryCount, 0u);
-    EXPECT_TRUE(diagnostics.featureSnapshotStoreAvailable);
-    EXPECT_EQ(diagnostics.particleFeatureSnapshotCount, 0u);
-    EXPECT_EQ(diagnostics.waterFeatureSnapshotCount, 0u);
-    EXPECT_EQ(diagnostics.featureSnapshotInstanceCount, 0u);
     EXPECT_TRUE(composition.PrepareForShutdown(TickRequest()));
 }
 

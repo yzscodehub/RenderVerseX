@@ -332,11 +332,6 @@ TEST_F(EngineWorldLifecycleValidation, WorldReportsGatewayComposition)
     EXPECT_TRUE(diagnostics.available);
     EXPECT_TRUE(diagnostics.initialized);
     EXPECT_EQ(diagnostics.sceneRuntimeId, world->GetSceneEcsRuntime().GetSceneRuntimeId().GetValue());
-
-    auto& scene = world->GetSceneEcsRuntime();
-    const auto entity = scene.CreateEntity();
-    ASSERT_TRUE(entity.IsValid());
-    EXPECT_FALSE(scene.AddFragment<SceneECS::TerrainRuntimeTag>(entity));
 }
 
 TEST_F(EngineWorldLifecycleValidation, TickWithoutRenderPreservesRemovalProgress)

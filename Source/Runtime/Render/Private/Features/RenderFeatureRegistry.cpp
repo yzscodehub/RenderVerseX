@@ -193,173 +193,6 @@ namespace
         }
         return true;
     }
-
-    struct RenderFeatureSnapshotBindingValidation
-    {
-        bool valid = false;
-        const char* diagnostic = "Render feature snapshot input is invalid";
-    };
-
-    template<typename SnapshotType>
-    [[nodiscard]] RenderFeatureSnapshotBindingValidation
-    ValidateSnapshotChannel(const SnapshotType& snapshot,
-                            const RenderFeatureDescriptor& descriptor,
-                            const RenderFrameIdentity& frameIdentity) noexcept
-    {
-        const auto metadata = snapshot.GetMetadata();
-        using Status = std::decay_t<decltype(metadata.status)>;
-        if (metadata.schemaVersion != descriptor.snapshotChannelSchemaVersion)
-        {
-            return {false, "Render feature snapshot channel schema mismatches its descriptor"};
-        }
-        if (!metadata.complete || metadata.status != Status::Complete)
-        {
-            return {false, "Render feature snapshot channel is incomplete"};
-        }
-        if (metadata.sequence != frameIdentity.frameSequence)
-        {
-            return {false, "Render feature snapshot channel generation is stale"};
-        }
-
-        for (size_t itemIndex = 0; itemIndex < snapshot.items.size(); ++itemIndex)
-        {
-            const auto& item = snapshot.items[itemIndex];
-            const RenderFeatureChannelValidationCode headerCode =
-                item.header.Validate(descriptor.snapshotChannel,
-                                     descriptor.snapshotChannelSchemaVersion);
-            if (headerCode == RenderFeatureChannelValidationCode::SchemaMismatch)
-            {
-                return {false, "Render feature snapshot item schema mismatches its descriptor"};
-            }
-            if (headerCode != RenderFeatureChannelValidationCode::Valid)
-            {
-                return {false, "Render feature snapshot item channel identity is invalid"};
-            }
-            for (size_t previousIndex = 0; previousIndex < itemIndex;
-                 ++previousIndex)
-            {
-                if (snapshot.items[previousIndex].header.source ==
-                    item.header.source)
-                {
-                    return {false,
-                            "Render feature snapshot channel contains duplicate producer source"};
-                }
-            }
-            // The aggregate snapshot sequence is the Render-frame generation.
-            // Individual item headers deliberately retain their producer-owned
-            // capture/configuration revisions.  Equating those independent
-            // clocks incorrectly rejects a stable source published into a
-            // newer Render frame.
-        }
-        return {true, {}};
-    }
-
-    template<typename Item>
-    [[nodiscard]] RenderFeatureSnapshotBindingValidation ValidateNatureSnapshotChannel(
-        const std::vector<Item>& items, const RenderFeatureDescriptor& descriptor) noexcept
-    {
-        if (descriptor.snapshotChannelSchemaVersion != Item::SchemaVersion)
-        {
-            return {false, "Nature channel schema mismatches its descriptor"};
-        }
-        for (size_t index = 0; index < items.size(); ++index)
-        {
-            const Item& item = items[index];
-            if (item.ValidateChannel() != RenderFeatureChannelValidationCode::Valid ||
-                !item.IsStructurallyValid())
-            {
-                return {false, "Nature channel item is invalid"};
-            }
-            for (size_t previous = 0; previous < index; ++previous)
-            {
-                if (item.header.source == items[previous].header.source)
-                {
-                    return {false, "Nature channel contains duplicate producer source"};
-                }
-            }
-        }
-        return {true, {}};
-    }
-
-    [[nodiscard]] RenderFeatureSnapshotBindingValidation
-    ValidateSnapshotBinding(const RenderFeatureDescriptor& descriptor,
-                            const RenderFeatureContext& context) noexcept
-    {
-        if (descriptor.snapshotChannel == RenderFeatureChannelId::Invalid)
-        {
-            return {true, {}};
-        }
-
-        const RenderFeatureSnapshot* const snapshot =
-            context.snapshotInputs.GetSnapshot();
-        if (snapshot == nullptr)
-        {
-            return {false, "Required render feature snapshot input is missing"};
-        }
-        if (snapshot->metadata.schemaVersion !=
-            RVX_RENDER_FEATURE_SNAPSHOT_SCHEMA_VERSION)
-        {
-            return {false, "Render feature snapshot schema is invalid"};
-        }
-        if (!snapshot->metadata.complete ||
-            snapshot->metadata.status != RenderFeatureSnapshotStatus::Complete)
-        {
-            return {false, "Render feature snapshot is incomplete"};
-        }
-        const bool natureChannel =
-            descriptor.snapshotChannel == RenderFeatureChannelId::Landscape ||
-            descriptor.snapshotChannel == RenderFeatureChannelId::Vegetation ||
-            descriptor.snapshotChannel == RenderFeatureChannelId::River;
-        const uint64 frameSequence = natureChannel ? snapshot->metadata.natureFrameSequence
-                                                   : snapshot->metadata.sequence;
-        if (frameSequence != context.frameIdentity.frameSequence)
-        {
-            return {false, "Render feature snapshot generation is stale"};
-        }
-
-        const RenderFeatureChannelRegistry* const channelRegistry =
-            context.snapshotInputs.GetChannelRegistry();
-        if (channelRegistry == nullptr)
-        {
-            return {false, "Render feature channel registry is missing"};
-        }
-        if (!channelRegistry->IsSealed())
-        {
-            return {false, "Render feature channel registry is not sealed"};
-        }
-        if (channelRegistry->ValidateRoute(
-                descriptor.snapshotChannel,
-                descriptor.snapshotChannelSchemaVersion,
-                context.snapshotInputs.GetProducerEndpoint(),
-                context.snapshotInputs.GetConsumerEndpoint()) !=
-            RenderFeatureChannelRegistryCode::Success)
-        {
-            return {false, "Render feature snapshot channel route mismatches composition"};
-        }
-
-        switch (descriptor.snapshotChannel)
-        {
-            case RenderFeatureChannelId::Particle:
-                return ValidateSnapshotChannel(
-                    snapshot->particles, descriptor, context.frameIdentity);
-            case RenderFeatureChannelId::Water:
-                return ValidateSnapshotChannel(
-                    snapshot->water, descriptor, context.frameIdentity);
-            case RenderFeatureChannelId::Terrain:
-                return ValidateSnapshotChannel(
-                    snapshot->terrain, descriptor, context.frameIdentity);
-            case RenderFeatureChannelId::Landscape:
-                return ValidateNatureSnapshotChannel(snapshot->landscape, descriptor);
-            case RenderFeatureChannelId::Vegetation:
-                return ValidateNatureSnapshotChannel(snapshot->vegetation, descriptor);
-            case RenderFeatureChannelId::River:
-                return ValidateNatureSnapshotChannel(snapshot->rivers, descriptor);
-            case RenderFeatureChannelId::Invalid:
-            default:
-                return {false, "Render feature snapshot channel is invalid"};
-        }
-    }
-
 } // namespace
 
 const char* GetRenderFeatureRegistryCodeName(
@@ -376,7 +209,6 @@ const char* GetRenderFeatureRegistryCodeName(
         case RenderFeatureRegistryCode::InvalidRecipeMask: return "InvalidRecipeMask";
         case RenderFeatureRegistryCode::InvalidQualityMask: return "InvalidQualityMask";
         case RenderFeatureRegistryCode::InvalidResourceContract: return "InvalidResourceContract";
-        case RenderFeatureRegistryCode::InvalidSnapshotChannel: return "InvalidSnapshotChannel";
         case RenderFeatureRegistryCode::DuplicateResourceContract: return "DuplicateResourceContract";
         case RenderFeatureRegistryCode::DuplicateProducer: return "DuplicateProducer";
         case RenderFeatureRegistryCode::MissingProducer: return "MissingProducer";
@@ -449,18 +281,6 @@ RenderFeatureRegistryCode RenderFeatureRegistry::Register(
         // A data-only completion is meaningful only when the feature owns a
         // declared typed output that the blackboard can prove was published.
         return RenderFeatureRegistryCode::InvalidResourceContract;
-    }
-    const bool hasSnapshotChannel =
-        descriptor.snapshotChannel != RenderFeatureChannelId::Invalid;
-    if ((hasSnapshotChannel &&
-         (!IsKnownRenderFeatureChannel(descriptor.snapshotChannel) ||
-          descriptor.snapshotChannelSchemaVersion !=
-              GetRenderFeatureChannelSchemaVersion(
-                  descriptor.snapshotChannel))) ||
-        (!hasSnapshotChannel &&
-         descriptor.snapshotChannelSchemaVersion != 0))
-    {
-        return RenderFeatureRegistryCode::InvalidSnapshotChannel;
     }
     if (HasDuplicateResources(descriptor.consumedResources) ||
         HasDuplicateResources(descriptor.producedResources))
@@ -1562,19 +1382,8 @@ RenderFeatureRegistryCode RenderFeatureRegistry::SelectFeature(
     RenderFeatureId fallbackFor,
     std::string& outDiagnostic)
 {
-    const RenderFeatureSnapshotBindingValidation snapshotValidation =
-        ValidateSnapshotBinding(entry.descriptor, context);
-    RenderFeatureReadiness readiness;
-    if (snapshotValidation.valid)
-    {
-        entry.feature->Prepare(context);
-        readiness = entry.feature->ResolveReadiness();
-    }
-    else
-    {
-        readiness.inputsReady = false;
-        readiness.diagnostic = snapshotValidation.diagnostic;
-    }
+    entry.feature->Prepare(context);
+    RenderFeatureReadiness readiness = entry.feature->ResolveReadiness();
     if ((GetRecipeMask(entry.descriptor) &
          ToMask(context.resolvedRecipe)) == 0)
     {

@@ -2,7 +2,7 @@
 
 /**
  * @file TranslucencyFeatureAdapter.h
- * @brief Recipe-neutral translucency composition after Sky and Water.
+ * @brief Recipe-neutral translucency composition after the sky.
  */
 
 #include "Render/Features/IRenderFeature.h"

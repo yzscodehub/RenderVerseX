@@ -24,7 +24,6 @@ namespace RVX
     class RenderResourceRegistry;
     class RenderSubmissionTracker;
     class ResourceViewCache;
-    struct RenderFeatureSnapshot;
 
     /**
      * @brief Construction-only dependencies for the built-in raster pass set.
@@ -45,7 +44,6 @@ namespace RVX
         RayTracingSceneManager* rayTracingScene = nullptr;
         RenderSubmissionTracker* submissionTracker = nullptr;
         IShaderProgramProvider* shaderProgramProvider = nullptr;
-        const RenderFeatureSnapshot* featureSnapshot = nullptr;
         ShadowPassConfig shadowConfig{};
         /** Features of modules. They draw after the opaque objects and before the transparent ones. */
         std::vector<RenderFeatureFactory> moduleFeatures{};

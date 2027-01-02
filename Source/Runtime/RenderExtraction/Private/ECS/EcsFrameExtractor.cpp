@@ -202,12 +202,6 @@ namespace
             case EcsRenderSceneRetainedMemberType::Mesh:
             case EcsRenderSceneRetainedMemberType::Light:
             case EcsRenderSceneRetainedMemberType::Skybox:
-            case EcsRenderSceneRetainedMemberType::Particle:
-            case EcsRenderSceneRetainedMemberType::Water:
-            case EcsRenderSceneRetainedMemberType::Landscape:
-            case EcsRenderSceneRetainedMemberType::Vegetation:
-            case EcsRenderSceneRetainedMemberType::River:
-            case EcsRenderSceneRetainedMemberType::Terrain:
             case EcsRenderSceneRetainedMemberType::Probe: return true;
             case EcsRenderSceneRetainedMemberType::Invalid:
             default: return false;
@@ -231,24 +225,6 @@ namespace
             case EcsRenderSceneRetainedMemberType::Skybox:
                 sourceType = SceneECS::FrozenSceneObjectType::Skybox;
                 break;
-            case EcsRenderSceneRetainedMemberType::Particle:
-                sourceType = SceneECS::FrozenSceneObjectType::Particle;
-                break;
-            case EcsRenderSceneRetainedMemberType::Water:
-                sourceType = SceneECS::FrozenSceneObjectType::Water;
-                break;
-            case EcsRenderSceneRetainedMemberType::Terrain:
-                sourceType = SceneECS::FrozenSceneObjectType::Terrain;
-                break;
-            case EcsRenderSceneRetainedMemberType::Landscape:
-                sourceType = SceneECS::FrozenSceneObjectType::Landscape;
-                break;
-            case EcsRenderSceneRetainedMemberType::Vegetation:
-                sourceType = SceneECS::FrozenSceneObjectType::Vegetation;
-                break;
-            case EcsRenderSceneRetainedMemberType::River:
-                sourceType = SceneECS::FrozenSceneObjectType::River;
-                break;
             case EcsRenderSceneRetainedMemberType::Probe:
                 sourceType = SceneECS::FrozenSceneObjectType::Probe;
                 break;
@@ -260,17 +236,6 @@ namespace
     }
 
     [[nodiscard]] RenderSceneObjectSourceIdentity MakeObjectSourceIdentity(
-        ECS::SceneRuntimeId sceneRuntimeId,
-        ECS::EntityHandle entity) noexcept
-    {
-        return {
-            .sceneRuntimeId = sceneRuntimeId.GetValue(),
-            .entitySlot = entity.GetIndex(),
-            .entityGeneration = entity.GetGeneration(),
-        };
-    }
-
-    [[nodiscard]] RenderFeatureSourceIdentity MakeFeatureSourceIdentity(
         ECS::SceneRuntimeId sceneRuntimeId,
         ECS::EntityHandle entity) noexcept
     {
@@ -777,169 +742,6 @@ EcsFrameExtractionResult EcsFrameExtractor::Extract(
     }
 
     RetainedSceneState currentScene;
-    currentScene.particles.reserve(source.particles.size());
-    std::unordered_set<uint64> particleIds;
-    particleIds.reserve(source.particles.size());
-    for (const EcsFrozenSceneParticleValue& value : source.particles)
-    {
-        const EcsRenderSceneRetirementMember member{
-            .entity = value.sourceEntity,
-            .type = EcsRenderSceneRetainedMemberType::Particle};
-        const RenderSceneObjectSourceIdentity expectedObjectSource =
-            MakeObjectSourceIdentity(source.sceneRuntimeId, value.sourceEntity);
-        const RenderFeatureSourceIdentity expectedFeatureSource =
-            MakeFeatureSourceIdentity(source.sceneRuntimeId, value.sourceEntity);
-        if (value.id == 0 || !value.sourceEntity.IsValid() ||
-            value.source != expectedObjectSource ||
-            value.payloadRevision != value.state.header.configurationRevision ||
-            value.state.ValidateChannel(expectedFeatureSource) !=
-                RenderFeatureChannelValidationCode::Valid ||
-            value.state.instanceId != value.id || value.state.systemId != value.id ||
-            value.id != DeriveRetainedRenderId(source.sceneRuntimeId, member) ||
-            !particleIds.insert(value.id).second ||
-            !currentScene.particles.emplace(value.id, value.state).second)
-        {
-            return fail(EcsFrameExtractionResultCode::InvalidBridgeOutput,
-                        RenderExtractionCode::CountMismatch);
-        }
-    }
-
-    currentScene.water.reserve(source.water.size());
-    std::unordered_set<uint64> waterIds;
-    waterIds.reserve(source.water.size());
-    for (const EcsFrozenSceneWaterValue& value : source.water)
-    {
-        const EcsRenderSceneRetirementMember member{
-            .entity = value.sourceEntity,
-            .type = EcsRenderSceneRetainedMemberType::Water};
-        const RenderSceneObjectSourceIdentity expectedObjectSource =
-            MakeObjectSourceIdentity(source.sceneRuntimeId, value.sourceEntity);
-        const RenderFeatureSourceIdentity expectedFeatureSource =
-            MakeFeatureSourceIdentity(source.sceneRuntimeId, value.sourceEntity);
-        if (value.id == 0 || !value.sourceEntity.IsValid() ||
-            value.source != expectedObjectSource ||
-            value.payloadRevision != value.state.header.configurationRevision ||
-            value.state.ValidateChannel(expectedFeatureSource) !=
-                RenderFeatureChannelValidationCode::Valid ||
-            value.state.componentId != value.id || !waterIds.insert(value.id).second ||
-            value.id != DeriveRetainedRenderId(source.sceneRuntimeId, member) ||
-            !currentScene.water.emplace(value.id, value.state).second)
-        {
-            return fail(EcsFrameExtractionResultCode::InvalidBridgeOutput,
-                        RenderExtractionCode::CountMismatch);
-        }
-    }
-
-    currentScene.terrain.reserve(source.terrain.size());
-    std::unordered_set<uint64> terrainIds;
-    terrainIds.reserve(source.terrain.size());
-    for (const EcsFrozenSceneTerrainValue& value : source.terrain)
-    {
-        const EcsRenderSceneRetirementMember member{
-            .entity = value.sourceEntity,
-            .type = EcsRenderSceneRetainedMemberType::Terrain};
-        const RenderSceneObjectSourceIdentity expectedObjectSource =
-            MakeObjectSourceIdentity(source.sceneRuntimeId, value.sourceEntity);
-        const RenderFeatureSourceIdentity expectedFeatureSource =
-            MakeFeatureSourceIdentity(source.sceneRuntimeId, value.sourceEntity);
-        if (value.id == 0 || !value.sourceEntity.IsValid() ||
-            value.source != expectedObjectSource ||
-            value.payloadRevision != value.state.header.configurationRevision ||
-            value.state.ValidateChannel(expectedFeatureSource) !=
-                RenderFeatureChannelValidationCode::Valid ||
-            value.state.componentId != value.id ||
-            value.id != DeriveRetainedRenderId(source.sceneRuntimeId, member) ||
-            !terrainIds.insert(value.id).second ||
-            !currentScene.terrain.emplace(value.id, value.state).second)
-        {
-            return fail(EcsFrameExtractionResultCode::InvalidBridgeOutput,
-                        RenderExtractionCode::CountMismatch);
-        }
-    }
-
-    currentScene.landscape.reserve(source.landscape.size());
-    std::unordered_set<uint64> landscapeIds;
-    landscapeIds.reserve(source.landscape.size());
-    for (const EcsFrozenSceneLandscapeValue& value : source.landscape)
-    {
-        const EcsRenderSceneRetirementMember member{
-            .entity = value.sourceEntity,
-            .type = EcsRenderSceneRetainedMemberType::Landscape};
-        const RenderSceneObjectSourceIdentity expectedObjectSource =
-            MakeObjectSourceIdentity(source.sceneRuntimeId, value.sourceEntity);
-        const RenderFeatureSourceIdentity expectedFeatureSource =
-            MakeFeatureSourceIdentity(source.sceneRuntimeId, value.sourceEntity);
-        if (value.id == 0 || !value.sourceEntity.IsValid() ||
-            value.source != expectedObjectSource ||
-            value.payloadRevision != value.state.header.configurationRevision ||
-            value.state.ValidateChannel(expectedFeatureSource) !=
-                RenderFeatureChannelValidationCode::Valid ||
-            value.state.componentId != value.id ||
-            !value.state.IsStructurallyValid() ||
-            value.id != DeriveRetainedRenderId(source.sceneRuntimeId, member) ||
-            !landscapeIds.insert(value.id).second ||
-            !currentScene.landscape.emplace(value.id, value.state).second)
-        {
-            return fail(EcsFrameExtractionResultCode::InvalidBridgeOutput,
-                        RenderExtractionCode::CountMismatch);
-        }
-    }
-
-    currentScene.vegetation.reserve(source.vegetation.size());
-    std::unordered_set<uint64> vegetationIds;
-    vegetationIds.reserve(source.vegetation.size());
-    for (const EcsFrozenSceneVegetationValue& value : source.vegetation)
-    {
-        const EcsRenderSceneRetirementMember member{
-            .entity = value.sourceEntity,
-            .type = EcsRenderSceneRetainedMemberType::Vegetation};
-        const RenderSceneObjectSourceIdentity expectedObjectSource =
-            MakeObjectSourceIdentity(source.sceneRuntimeId, value.sourceEntity);
-        const RenderFeatureSourceIdentity expectedFeatureSource =
-            MakeFeatureSourceIdentity(source.sceneRuntimeId, value.sourceEntity);
-        if (value.id == 0 || !value.sourceEntity.IsValid() ||
-            value.source != expectedObjectSource ||
-            value.payloadRevision != value.state.header.configurationRevision ||
-            value.state.ValidateChannel(expectedFeatureSource) !=
-                RenderFeatureChannelValidationCode::Valid ||
-            value.state.componentId != value.id ||
-            !value.state.IsStructurallyValid() ||
-            value.id != DeriveRetainedRenderId(source.sceneRuntimeId, member) ||
-            !vegetationIds.insert(value.id).second ||
-            !currentScene.vegetation.emplace(value.id, value.state).second)
-        {
-            return fail(EcsFrameExtractionResultCode::InvalidBridgeOutput,
-                        RenderExtractionCode::CountMismatch);
-        }
-    }
-
-    currentScene.rivers.reserve(source.rivers.size());
-    std::unordered_set<uint64> riversIds;
-    riversIds.reserve(source.rivers.size());
-    for (const EcsFrozenSceneRiverValue& value : source.rivers)
-    {
-        const EcsRenderSceneRetirementMember member{
-            .entity = value.sourceEntity,
-            .type = EcsRenderSceneRetainedMemberType::River};
-        const RenderSceneObjectSourceIdentity expectedObjectSource =
-            MakeObjectSourceIdentity(source.sceneRuntimeId, value.sourceEntity);
-        const RenderFeatureSourceIdentity expectedFeatureSource =
-            MakeFeatureSourceIdentity(source.sceneRuntimeId, value.sourceEntity);
-        if (value.id == 0 || !value.sourceEntity.IsValid() ||
-            value.source != expectedObjectSource ||
-            value.payloadRevision != value.state.header.configurationRevision ||
-            value.state.ValidateChannel(expectedFeatureSource) !=
-                RenderFeatureChannelValidationCode::Valid ||
-            value.state.componentId != value.id ||
-            !value.state.IsStructurallyValid() ||
-            value.id != DeriveRetainedRenderId(source.sceneRuntimeId, member) ||
-            !riversIds.insert(value.id).second ||
-            !currentScene.rivers.emplace(value.id, value.state).second)
-        {
-            return fail(EcsFrameExtractionResultCode::InvalidBridgeOutput,
-                        RenderExtractionCode::CountMismatch);
-        }
-    }
 
     const bool contiguousSourceRevision =
         m_acceptedScene.has_value() &&
@@ -1271,60 +1073,6 @@ EcsFrameExtractionResult EcsFrameExtractor::Extract(
                             RenderExtractionCode::CountMismatch);
             }
         }
-        for (const auto& [id, particle] : currentScene.particles)
-        {
-            (void)id;
-            if (!accumulator.UpsertParticle(particle, true))
-            {
-                return fail(EcsFrameExtractionResultCode::SealFailed,
-                            RenderExtractionCode::CountMismatch);
-            }
-        }
-        for (const auto& [id, water] : currentScene.water)
-        {
-            (void)id;
-            if (!accumulator.UpsertWater(water, true))
-            {
-                return fail(EcsFrameExtractionResultCode::SealFailed,
-                            RenderExtractionCode::CountMismatch);
-            }
-        }
-        for (const auto& [id, terrain] : currentScene.terrain)
-        {
-            (void)id;
-            if (!accumulator.UpsertTerrain(terrain, true))
-            {
-                return fail(EcsFrameExtractionResultCode::SealFailed,
-                            RenderExtractionCode::CountMismatch);
-            }
-        }
-        for (const auto& [id, landscape] : currentScene.landscape)
-        {
-            (void)id;
-            if (!accumulator.UpsertLandscape(landscape, true))
-            {
-                return fail(EcsFrameExtractionResultCode::SealFailed,
-                            RenderExtractionCode::CountMismatch);
-            }
-        }
-        for (const auto& [id, vegetation] : currentScene.vegetation)
-        {
-            (void)id;
-            if (!accumulator.UpsertVegetation(vegetation, true))
-            {
-                return fail(EcsFrameExtractionResultCode::SealFailed,
-                            RenderExtractionCode::CountMismatch);
-            }
-        }
-        for (const auto& [id, rivers] : currentScene.rivers)
-        {
-            (void)id;
-            if (!accumulator.UpsertRiver(rivers, true))
-            {
-                return fail(EcsFrameExtractionResultCode::SealFailed,
-                            RenderExtractionCode::CountMismatch);
-            }
-        }
         if (currentScene.sky.has_value())
             accumulator.UpsertSky(*currentScene.sky);
         if (currentScene.environment.has_value())
@@ -1400,149 +1148,6 @@ EcsFrameExtractionResult EcsFrameExtractor::Extract(
             {
                 if (!accumulator.UpsertProbe(
                         probe, previous == acceptedScene.probes.end()))
-                {
-                    return fail(EcsFrameExtractionResultCode::SealFailed,
-                                RenderExtractionCode::CountMismatch);
-                }
-            }
-        }
-        for (const auto& [id, ignored] : acceptedScene.particles)
-        {
-            (void)ignored;
-            if (!currentScene.particles.contains(id) &&
-                !accumulator.RemoveParticle(id))
-            {
-                return fail(EcsFrameExtractionResultCode::SealFailed,
-                            RenderExtractionCode::CountMismatch);
-            }
-        }
-        for (const auto& [id, particle] : currentScene.particles)
-        {
-            const auto previous = acceptedScene.particles.find(id);
-            if (previous == acceptedScene.particles.end() ||
-                !AreParticleRenderSnapshotItemsEqual(previous->second, particle))
-            {
-                if (!accumulator.UpsertParticle(
-                        particle, previous == acceptedScene.particles.end()))
-                {
-                    return fail(EcsFrameExtractionResultCode::SealFailed,
-                                RenderExtractionCode::CountMismatch);
-                }
-            }
-        }
-        for (const auto& [id, ignored] : acceptedScene.water)
-        {
-            (void)ignored;
-            if (!currentScene.water.contains(id) && !accumulator.RemoveWater(id))
-            {
-                return fail(EcsFrameExtractionResultCode::SealFailed,
-                            RenderExtractionCode::CountMismatch);
-            }
-        }
-        for (const auto& [id, water] : currentScene.water)
-        {
-            const auto previous = acceptedScene.water.find(id);
-            if (previous == acceptedScene.water.end() ||
-                !AreWaterRenderSnapshotItemsEqual(previous->second, water))
-            {
-                if (!accumulator.UpsertWater(
-                        water, previous == acceptedScene.water.end()))
-                {
-                    return fail(EcsFrameExtractionResultCode::SealFailed,
-                                RenderExtractionCode::CountMismatch);
-                }
-            }
-        }
-        for (const auto& [id, ignored] : acceptedScene.terrain)
-        {
-            (void)ignored;
-            if (!currentScene.terrain.contains(id) &&
-                !accumulator.RemoveTerrain(id))
-            {
-                return fail(EcsFrameExtractionResultCode::SealFailed,
-                            RenderExtractionCode::CountMismatch);
-            }
-        }
-        for (const auto& [id, ignored] : acceptedScene.landscape)
-        {
-            (void)ignored;
-            if (!currentScene.landscape.contains(id) &&
-                !accumulator.RemoveLandscape(id))
-            {
-                return fail(EcsFrameExtractionResultCode::SealFailed,
-                            RenderExtractionCode::CountMismatch);
-            }
-        }
-        for (const auto& [id, ignored] : acceptedScene.vegetation)
-        {
-            (void)ignored;
-            if (!currentScene.vegetation.contains(id) &&
-                !accumulator.RemoveVegetation(id))
-            {
-                return fail(EcsFrameExtractionResultCode::SealFailed,
-                            RenderExtractionCode::CountMismatch);
-            }
-        }
-        for (const auto& [id, ignored] : acceptedScene.rivers)
-        {
-            (void)ignored;
-            if (!currentScene.rivers.contains(id) &&
-                !accumulator.RemoveRiver(id))
-            {
-                return fail(EcsFrameExtractionResultCode::SealFailed,
-                            RenderExtractionCode::CountMismatch);
-            }
-        }
-        for (const auto& [id, terrain] : currentScene.terrain)
-        {
-            const auto previous = acceptedScene.terrain.find(id);
-            if (previous == acceptedScene.terrain.end() ||
-                !AreTerrainRenderSnapshotItemsEqual(previous->second, terrain))
-            {
-                if (!accumulator.UpsertTerrain(
-                        terrain, previous == acceptedScene.terrain.end()))
-                {
-                    return fail(EcsFrameExtractionResultCode::SealFailed,
-                                RenderExtractionCode::CountMismatch);
-                }
-            }
-        }
-        for (const auto& [id, landscape] : currentScene.landscape)
-        {
-            const auto previous = acceptedScene.landscape.find(id);
-            if (previous == acceptedScene.landscape.end() ||
-                !AreLandscapeRenderSnapshotItemsEqual(previous->second, landscape))
-            {
-                if (!accumulator.UpsertLandscape(
-                        landscape, previous == acceptedScene.landscape.end()))
-                {
-                    return fail(EcsFrameExtractionResultCode::SealFailed,
-                                RenderExtractionCode::CountMismatch);
-                }
-            }
-        }
-        for (const auto& [id, vegetation] : currentScene.vegetation)
-        {
-            const auto previous = acceptedScene.vegetation.find(id);
-            if (previous == acceptedScene.vegetation.end() ||
-                !AreVegetationRenderSnapshotItemsEqual(previous->second, vegetation))
-            {
-                if (!accumulator.UpsertVegetation(
-                        vegetation, previous == acceptedScene.vegetation.end()))
-                {
-                    return fail(EcsFrameExtractionResultCode::SealFailed,
-                                RenderExtractionCode::CountMismatch);
-                }
-            }
-        }
-        for (const auto& [id, rivers] : currentScene.rivers)
-        {
-            const auto previous = acceptedScene.rivers.find(id);
-            if (previous == acceptedScene.rivers.end() ||
-                !AreRiverRenderSnapshotItemsEqual(previous->second, rivers))
-            {
-                if (!accumulator.UpsertRiver(
-                        rivers, previous == acceptedScene.rivers.end()))
                 {
                     return fail(EcsFrameExtractionResultCode::SealFailed,
                                 RenderExtractionCode::CountMismatch);
@@ -1629,51 +1234,12 @@ EcsFrameExtractionResult EcsFrameExtractor::Extract(
         addExplicitRemoval(EcsRenderSceneRetainedMemberType::Skybox,
                            m_acceptedScene->skySourceId);
     }
-    for (const RenderParticleMutation& mutation : sceneUpdate.particles)
-    {
-        if (mutation.operation == RenderSceneMutationOperation::Remove)
-            addExplicitRemoval(EcsRenderSceneRetainedMemberType::Particle,
-                               mutation.instanceId);
-    }
-    for (const RenderWaterMutation& mutation : sceneUpdate.water)
-    {
-        if (mutation.operation == RenderSceneMutationOperation::Remove)
-            addExplicitRemoval(EcsRenderSceneRetainedMemberType::Water,
-                               mutation.componentId);
-    }
-    for (const RenderTerrainMutation& mutation : sceneUpdate.terrain)
-    {
-        if (mutation.operation == RenderSceneMutationOperation::Remove)
-            addExplicitRemoval(EcsRenderSceneRetainedMemberType::Terrain,
-                               mutation.componentId);
-    }
-    for (const RenderLandscapeMutation& mutation : sceneUpdate.landscape)
-    {
-        if (mutation.operation == RenderSceneMutationOperation::Remove)
-            addExplicitRemoval(EcsRenderSceneRetainedMemberType::Landscape,
-                               mutation.componentId);
-    }
-    for (const RenderVegetationMutation& mutation : sceneUpdate.vegetation)
-    {
-        if (mutation.operation == RenderSceneMutationOperation::Remove)
-            addExplicitRemoval(EcsRenderSceneRetainedMemberType::Vegetation,
-                               mutation.componentId);
-    }
-    for (const RenderRiverMutation& mutation : sceneUpdate.rivers)
-    {
-        if (mutation.operation == RenderSceneMutationOperation::Remove)
-            addExplicitRemoval(EcsRenderSceneRetainedMemberType::River,
-                               mutation.componentId);
-    }
 
     result.diagnostics.code = RenderExtractionCode::Complete;
     result.diagnostics.complete = true;
     result.diagnostics.fullScanCount = 1;
     result.diagnostics.proxyVisitCount = static_cast<uint32>(
-        source.renderProxies.primitives.size() + source.lightValues.size() +
-        source.reflectionProbes.size() + source.particles.size() +
-        source.water.size() + source.terrain.size() + source.landscape.size() +
-        source.vegetation.size() + source.rivers.size());
+        source.renderProxies.primitives.size() + source.lightValues.size() + source.reflectionProbes.size());
     RenderFrameHeaderV5 header;
     header.sequence = input.sequence;
     header.requiredSceneRevision = targetSceneRevision;
@@ -1790,24 +1356,6 @@ EcsFrameExtractor::SubmitRetirementBarrier(EcsRenderSceneRetirementBarrier barri
                 retained = acceptedScene.sky.has_value() &&
                            acceptedScene.skySourceId == renderId;
                 break;
-            case EcsRenderSceneRetainedMemberType::Particle:
-                retained = acceptedScene.particles.contains(renderId);
-                break;
-            case EcsRenderSceneRetainedMemberType::Water:
-                retained = acceptedScene.water.contains(renderId);
-                break;
-            case EcsRenderSceneRetainedMemberType::Terrain:
-                retained = acceptedScene.terrain.contains(renderId);
-                break;
-            case EcsRenderSceneRetainedMemberType::Landscape:
-                retained = acceptedScene.landscape.contains(renderId);
-                break;
-            case EcsRenderSceneRetainedMemberType::Vegetation:
-                retained = acceptedScene.vegetation.contains(renderId);
-                break;
-            case EcsRenderSceneRetainedMemberType::River:
-                retained = acceptedScene.rivers.contains(renderId);
-                break;
             case EcsRenderSceneRetainedMemberType::Probe:
                 retained = acceptedScene.probes.contains(renderId);
                 break;
@@ -1882,18 +1430,6 @@ EcsRenderSceneRetirementResolution EcsFrameExtractor::ResolveLastPublication(
                 case EcsRenderSceneRetainedMemberType::Skybox:
                     return candidateScene.sky.has_value() &&
                            candidateScene.skySourceId == identity.renderId;
-                case EcsRenderSceneRetainedMemberType::Particle:
-                    return candidateScene.particles.contains(identity.renderId);
-                case EcsRenderSceneRetainedMemberType::Water:
-                    return candidateScene.water.contains(identity.renderId);
-                case EcsRenderSceneRetainedMemberType::Terrain:
-                    return candidateScene.terrain.contains(identity.renderId);
-                case EcsRenderSceneRetainedMemberType::Landscape:
-                    return candidateScene.landscape.contains(identity.renderId);
-                case EcsRenderSceneRetainedMemberType::Vegetation:
-                    return candidateScene.vegetation.contains(identity.renderId);
-                case EcsRenderSceneRetainedMemberType::River:
-                    return candidateScene.rivers.contains(identity.renderId);
                 case EcsRenderSceneRetainedMemberType::Probe:
                     return candidateScene.probes.contains(identity.renderId);
                 case EcsRenderSceneRetainedMemberType::Invalid:

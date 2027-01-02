@@ -459,7 +459,7 @@ namespace RVX
      *
      * cumulativeTrackedUploadBytes is a monotonic total from the declared
      * completion-qualified mutation streams. frameTrackedUploadBytes contains
-     * the separately recorded particle and water uploads for this exact frame.
+     * the uploads that are recorded separately for this exact frame.
      * The session combines the safe cumulative delta with the frame value
      * before the slot becomes completion-owned.
      */

@@ -43,11 +43,7 @@ namespace
             (context.deformationResources && context.deformationResources->GetMatrixCount() != 0))
             return false;
 
-        const auto& features = context.renderScene->GetFeatures();
-        if (!features.metadata.complete || features.metadata.skippedProviderCount != 0 ||
-            !features.particles.items.empty() || !features.water.items.empty() || !features.terrain.items.empty() ||
-            !features.landscape.empty() || !features.vegetation.empty() || !features.rivers.empty() ||
-            context.view.modulesMayDraw)
+        if (context.view.modulesMayDraw)
             return false;
         const auto& objects = context.frameSnapshot->scene.GetObjects();
         // Wind moves masked parts of an object that stands still itself.

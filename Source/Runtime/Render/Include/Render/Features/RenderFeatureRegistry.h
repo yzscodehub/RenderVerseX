@@ -26,7 +26,6 @@ namespace RVX
         InvalidRecipeMask,
         InvalidQualityMask,
         InvalidResourceContract,
-        InvalidSnapshotChannel,
         DuplicateResourceContract,
         DuplicateProducer,
         MissingProducer,

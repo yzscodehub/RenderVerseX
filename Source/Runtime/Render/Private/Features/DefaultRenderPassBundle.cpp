@@ -11,7 +11,6 @@
 #include "Render/Passes/RayTracedShadowPass.h"
 #include "Render/Passes/SkyboxPass.h"
 #include "Render/Passes/TransparentPass.h"
-#include "RenderContracts/FeatureRenderSnapshot.h"
 #include "Renderer/RenderPassRegistry.h"
 
 #include <algorithm>

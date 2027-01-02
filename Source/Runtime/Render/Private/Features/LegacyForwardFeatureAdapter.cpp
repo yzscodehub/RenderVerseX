@@ -3,7 +3,6 @@
 #include "Features/DefaultRenderPassBundle.h"
 #include "Features/OpaqueSceneColorPyramidBuilder.h"
 #include "Features/SceneDepthSnapshotBuilder.h"
-#include "RenderContracts/FeatureRenderSnapshot.h"
 
 #include "Render/Material/MaterialSystem.h"
 #include "Render/Passes/CameraVelocityPass.h"
@@ -330,8 +329,8 @@ void LegacyForwardFeatureAdapter::Prepare(const RenderFeatureContext& context)
             "Forward surface-data record context is absent, stale, or mismatched";
     }
 
-    // Individual legacy passes such as ray tracing and particles are optional
-    // compatibility leaves. Their support never changes this feature's own
+    // Individual legacy passes such as ray tracing are optional compatibility
+    // leaves. Their support never changes this feature's own
     // readiness; AddPasses records their skip evidence separately.
     m_readiness.executed = false;
 }

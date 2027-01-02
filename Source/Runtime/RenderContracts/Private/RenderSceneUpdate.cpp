@@ -53,12 +53,6 @@ namespace
         return true;
     }
 
-    bool EqualBounds(const AABB& left, const AABB& right) noexcept
-    {
-        return left.GetMin() == right.GetMin() &&
-               left.GetMax() == right.GetMax();
-    }
-
     template<typename Mutation, typename IdAccessor>
     bool ValidateMutations(const std::vector<Mutation>& mutations,
                            IdAccessor idAccessor)
@@ -351,130 +345,6 @@ bool AreRenderEnvironmentSnapshotsEqual(
            left.intensity == right.intensity;
 }
 
-bool AreParticleRenderSnapshotItemsEqual(
-    const ParticleRenderSnapshotItem& left,
-    const ParticleRenderSnapshotItem& right) noexcept
-{
-    if (left.header != right.header ||
-        left.instanceId != right.instanceId ||
-        left.systemId != right.systemId ||
-        left.systemAssetId != right.systemAssetId ||
-        left.systemName != right.systemName ||
-        !EqualMatrix(left.worldMatrix, right.worldMatrix) ||
-        !EqualBounds(left.worldBounds, right.worldBounds) ||
-        left.position != right.position ||
-        left.renderMode != right.renderMode ||
-        left.blendMode != right.blendMode ||
-        left.simulationBackend != right.simulationBackend ||
-        left.payloadStatus != right.payloadStatus ||
-        left.aliveParticleCount != right.aliveParticleCount ||
-        left.maxParticleCount != right.maxParticleCount ||
-        left.lodLevel != right.lodLevel ||
-        left.normalizedTime != right.normalizedTime ||
-        left.visible != right.visible ||
-        left.simulationSupported != right.simulationSupported ||
-        left.sortingSupported != right.sortingSupported ||
-        left.softParticlesEnabled != right.softParticlesEnabled ||
-        left.softParticleFadeDistance != right.softParticleFadeDistance ||
-        left.effectDescriptor.schemaVersion != right.effectDescriptor.schemaVersion ||
-        left.effectDescriptor.contentHash != right.effectDescriptor.contentHash ||
-        left.unsupportedReason != right.unsupportedReason ||
-        left.renderPayloadReason != right.renderPayloadReason ||
-        left.sortingReason != right.sortingReason ||
-        left.GetParticleCount() != right.GetParticleCount())
-    {
-        return false;
-    }
-    if (left.cpuPacket.schemaVersion != right.cpuPacket.schemaVersion ||
-        left.cpuPacket.simulationTick != right.cpuPacket.simulationTick ||
-        left.cpuPacket.deterministicSeed != right.cpuPacket.deterministicSeed ||
-        left.cpuPacket.deterministicInstanceKey !=
-            right.cpuPacket.deterministicInstanceKey ||
-        left.cpuPacket.effectiveSimulationSeed !=
-            right.cpuPacket.effectiveSimulationSeed ||
-        left.cpuPacket.fixedDeltaSeconds != right.cpuPacket.fixedDeltaSeconds ||
-        left.cpuPacket.effectDescriptorHash != right.cpuPacket.effectDescriptorHash ||
-        left.cpuPacket.lightHint.enabled != right.cpuPacket.lightHint.enabled ||
-        left.cpuPacket.lightHint.sourceParticleId !=
-            right.cpuPacket.lightHint.sourceParticleId ||
-        left.cpuPacket.lightHint.position != right.cpuPacket.lightHint.position ||
-        left.cpuPacket.lightHint.color != right.cpuPacket.lightHint.color ||
-        left.cpuPacket.lightHint.intensityCandela !=
-            right.cpuPacket.lightHint.intensityCandela ||
-        left.cpuPacket.lightHint.rangeMeters != right.cpuPacket.lightHint.rangeMeters ||
-        left.cpuPacket.lightHint.modulation != right.cpuPacket.lightHint.modulation ||
-        left.cpuPacket.particles.size() != right.cpuPacket.particles.size() ||
-        left.cpuPacket.contentHash != right.cpuPacket.contentHash)
-    {
-        return false;
-    }
-    // The producer seals an immutable packet hash once. Scene/update
-    // boundaries compare that identity rather than scanning the particle
-    // vector again; full field/hash validation belongs to publication and the
-    // final Render draw-plan consumer.
-    return true;
-}
-
-bool AreWaterRenderSnapshotItemsEqual(
-    const WaterRenderSnapshotItem& left,
-    const WaterRenderSnapshotItem& right) noexcept
-{
-    return left.header == right.header &&
-           left.componentId == right.componentId &&
-           left.payloadStatus == right.payloadStatus &&
-           left.contentHash == right.contentHash;
-}
-
-bool AreTerrainRenderSnapshotItemsEqual(
-    const TerrainRenderSnapshotItem& left,
-    const TerrainRenderSnapshotItem& right) noexcept
-{
-    return left.header == right.header &&
-           left.componentId == right.componentId &&
-           left.heightmapAssetId == right.heightmapAssetId &&
-           left.materialAssetId == right.materialAssetId &&
-           left.worldPosition == right.worldPosition &&
-           EqualBounds(left.worldBounds, right.worldBounds) &&
-           left.size == right.size && left.lodBias == right.lodBias &&
-           left.patchSize == right.patchSize &&
-           left.maxLODLevels == right.maxLODLevels &&
-           left.castsShadow == right.castsShadow &&
-           left.receivesShadow == right.receivesShadow &&
-           left.collisionEnabled == right.collisionEnabled &&
-           left.hasHeightmap == right.hasHeightmap &&
-           left.heightmapValid == right.heightmapValid &&
-           left.hasMaterial == right.hasMaterial &&
-           left.gpuInitialized == right.gpuInitialized &&
-           left.cpuDataAvailable == right.cpuDataAvailable &&
-           left.renderGpuPathAvailable == right.renderGpuPathAvailable &&
-           left.renderPathReason == right.renderPathReason &&
-           left.heightmapDiagnostic == right.heightmapDiagnostic &&
-           left.materialDiagnostic == right.materialDiagnostic &&
-           left.lodDiagnostic == right.lodDiagnostic;
-}
-
-bool AreLandscapeRenderSnapshotItemsEqual(
-    const LandscapeRenderSnapshotItem& left, const LandscapeRenderSnapshotItem& right) noexcept
-{
-    return left.header == right.header && left.componentId == right.componentId &&
-           left.seed == right.seed && EqualBounds(left.worldBounds, right.worldBounds);
-}
-
-bool AreVegetationRenderSnapshotItemsEqual(
-    const VegetationRenderSnapshotItem& left, const VegetationRenderSnapshotItem& right) noexcept
-{
-    return left.header == right.header && left.componentId == right.componentId &&
-           left.seed == right.seed && left.density == right.density && left.wind == right.wind;
-}
-
-bool AreRiverRenderSnapshotItemsEqual(
-    const RiverRenderSnapshotItem& left, const RiverRenderSnapshotItem& right) noexcept
-{
-    return left.header == right.header && left.componentId == right.componentId &&
-           left.centerline == right.centerline && left.speed == right.speed &&
-           left.tint == right.tint && left.cinematic == right.cinematic;
-}
-
 bool RenderSceneUpdateBatch::IsStructurallyValid() const noexcept
 {
     if (schemaId != RVX_RENDER_SCENE_UPDATE_SCHEMA_ID ||
@@ -497,27 +367,7 @@ bool RenderSceneUpdateBatch::IsStructurallyValid() const noexcept
     const bool uniqueProbes = ValidateMutations(probes, [](const auto& item) {
         return item.probeId;
     });
-    const bool uniqueParticles = ValidateMutations(particles, [](const auto& item) {
-        return item.instanceId;
-    });
-    const bool uniqueWater = ValidateMutations(water, [](const auto& item) {
-        return item.componentId;
-    });
-    const bool uniqueTerrain = ValidateMutations(terrain, [](const auto& item) {
-        return item.componentId;
-    });
-    const bool uniqueLandscape = ValidateMutations(landscape, [](const auto& item) {
-        return item.componentId;
-    });
-    const bool uniqueVegetation = ValidateMutations(vegetation, [](const auto& item) {
-        return item.componentId;
-    });
-    const bool uniqueRiver = ValidateMutations(rivers, [](const auto& item) {
-        return item.componentId;
-    });
-    if (!uniquePrimitives || !uniqueLights || !uniqueDecals ||
-        !uniqueProbes || !uniqueParticles || !uniqueWater || !uniqueTerrain ||
-        !uniqueLandscape || !uniqueVegetation || !uniqueRiver)
+    if (!uniquePrimitives || !uniqueLights || !uniqueDecals || !uniqueProbes)
     {
         return false;
     }
@@ -551,46 +401,6 @@ bool RenderSceneUpdateBatch::IsStructurallyValid() const noexcept
              !mutation.state.source.IsValid()))
             return false;
     }
-    for (const auto& mutation : particles)
-    {
-        if (mutation.operation == RenderSceneMutationOperation::Upsert &&
-            (mutation.state.instanceId != mutation.instanceId ||
-             mutation.state.systemId != mutation.instanceId))
-            return false;
-    }
-    for (const auto& mutation : water)
-    {
-        if (mutation.operation == RenderSceneMutationOperation::Upsert &&
-            mutation.state.componentId != mutation.componentId)
-            return false;
-    }
-    for (const auto& mutation : terrain)
-    {
-        if (mutation.operation == RenderSceneMutationOperation::Upsert &&
-            mutation.state.componentId != mutation.componentId)
-            return false;
-    }
-    for (const auto& mutation : landscape)
-    {
-        if (mutation.operation == RenderSceneMutationOperation::Upsert &&
-            (mutation.state.componentId != mutation.componentId ||
-             !mutation.state.IsStructurallyValid()))
-            return false;
-    }
-    for (const auto& mutation : vegetation)
-    {
-        if (mutation.operation == RenderSceneMutationOperation::Upsert &&
-            (mutation.state.componentId != mutation.componentId ||
-             !mutation.state.IsStructurallyValid()))
-            return false;
-    }
-    for (const auto& mutation : rivers)
-    {
-        if (mutation.operation == RenderSceneMutationOperation::Upsert &&
-            (mutation.state.componentId != mutation.componentId ||
-             !mutation.state.IsStructurallyValid()))
-            return false;
-    }
     if (environment && environment->operation == RenderSceneMutationOperation::Upsert)
     {
         const auto& state = environment->state;
@@ -608,10 +418,8 @@ bool RenderSceneUpdateBatch::IsStructurallyValid() const noexcept
 
 bool RenderSceneUpdateBatch::Empty() const noexcept
 {
-    return primitives.empty() && lights.empty() && decals.empty() &&
-           probes.empty() && !sky.has_value() && !environment.has_value() &&
-           particles.empty() && water.empty() && terrain.empty() &&
-           landscape.empty() && vegetation.empty() && rivers.empty();
+    return primitives.empty() && lights.empty() && decals.empty() && probes.empty() && !sky.has_value() &&
+        !environment.has_value();
 }
 
 void RenderSceneMutationAccumulator::Begin(uint64 baseSceneRevision, bool fullReset)
@@ -629,12 +437,6 @@ void RenderSceneMutationAccumulator::Clear()
     m_lights.clear();
     m_decals.clear();
     m_probes.clear();
-    m_particles.clear();
-    m_water.clear();
-    m_terrain.clear();
-    m_landscape.clear();
-    m_vegetation.clear();
-    m_rivers.clear();
     m_sky.reset();
     m_environment.reset();
 }
@@ -722,36 +524,6 @@ bool RenderSceneMutationAccumulator::RemoveProbe(uint64 id)
 {
     return Remove(m_probes, id);
 }
-bool RenderSceneMutationAccumulator::UpsertParticle(ParticleRenderSnapshotItem state, bool created)
-{
-    return Upsert(m_particles, state.instanceId, std::move(state), created);
-}
-bool RenderSceneMutationAccumulator::RemoveParticle(uint64 id) { return Remove(m_particles, id); }
-bool RenderSceneMutationAccumulator::UpsertWater(WaterRenderSnapshotItem state, bool created)
-{
-    return Upsert(m_water, state.componentId, std::move(state), created);
-}
-bool RenderSceneMutationAccumulator::RemoveWater(uint64 id) { return Remove(m_water, id); }
-bool RenderSceneMutationAccumulator::UpsertTerrain(TerrainRenderSnapshotItem state, bool created)
-{
-    return Upsert(m_terrain, state.componentId, std::move(state), created);
-}
-bool RenderSceneMutationAccumulator::RemoveTerrain(uint64 id) { return Remove(m_terrain, id); }
-bool RenderSceneMutationAccumulator::UpsertLandscape(LandscapeRenderSnapshotItem state, bool created)
-{
-    return Upsert(m_landscape, state.componentId, std::move(state), created);
-}
-bool RenderSceneMutationAccumulator::RemoveLandscape(uint64 id) { return Remove(m_landscape, id); }
-bool RenderSceneMutationAccumulator::UpsertVegetation(VegetationRenderSnapshotItem state, bool created)
-{
-    return Upsert(m_vegetation, state.componentId, std::move(state), created);
-}
-bool RenderSceneMutationAccumulator::RemoveVegetation(uint64 id) { return Remove(m_vegetation, id); }
-bool RenderSceneMutationAccumulator::UpsertRiver(RiverRenderSnapshotItem state, bool created)
-{
-    return Upsert(m_rivers, state.componentId, std::move(state), created);
-}
-bool RenderSceneMutationAccumulator::RemoveRiver(uint64 id) { return Remove(m_rivers, id); }
 
 void RenderSceneMutationAccumulator::UpsertSky(RenderSkySnapshot state)
 {
@@ -788,18 +560,6 @@ RenderSceneUpdateBatch RenderSceneMutationAccumulator::Build(uint64 targetSceneR
         m_decals, [](auto& item) -> uint64& { return item.decalId; });
     batch.probes = BuildMutations<RenderProbeMutation>(
         m_probes, [](auto& item) -> uint64& { return item.probeId; });
-    batch.particles = BuildMutations<RenderParticleMutation>(
-        m_particles, [](auto& item) -> uint64& { return item.instanceId; });
-    batch.water = BuildMutations<RenderWaterMutation>(
-        m_water, [](auto& item) -> uint64& { return item.componentId; });
-    batch.terrain = BuildMutations<RenderTerrainMutation>(
-        m_terrain, [](auto& item) -> uint64& { return item.componentId; });
-    batch.landscape = BuildMutations<RenderLandscapeMutation>(
-        m_landscape, [](auto& item) -> uint64& { return item.componentId; });
-    batch.vegetation = BuildMutations<RenderVegetationMutation>(
-        m_vegetation, [](auto& item) -> uint64& { return item.componentId; });
-    batch.rivers = BuildMutations<RenderRiverMutation>(
-        m_rivers, [](auto& item) -> uint64& { return item.componentId; });
     batch.sky = m_sky;
     batch.environment = m_environment;
     return batch;

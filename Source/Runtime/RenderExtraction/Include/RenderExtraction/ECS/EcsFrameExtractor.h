@@ -190,12 +190,6 @@ namespace RVX
             std::unordered_map<uint64, RenderPrimitiveSnapshot> primitives;
             std::unordered_map<uint64, RenderLightSnapshot> lights;
             std::unordered_map<uint64, RenderProbeSnapshot> probes;
-            std::unordered_map<uint64, ParticleRenderSnapshotItem> particles;
-            std::unordered_map<uint64, WaterRenderSnapshotItem> water;
-            std::unordered_map<uint64, TerrainRenderSnapshotItem> terrain;
-            std::unordered_map<uint64, LandscapeRenderSnapshotItem> landscape;
-            std::unordered_map<uint64, VegetationRenderSnapshotItem> vegetation;
-            std::unordered_map<uint64, RiverRenderSnapshotItem> rivers;
             std::optional<RenderSkySnapshot> sky;
             std::optional<RenderEnvironmentSnapshot> environment;
             uint64 skySourceId = 0;

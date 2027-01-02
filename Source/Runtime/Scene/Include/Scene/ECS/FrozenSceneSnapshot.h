@@ -6,11 +6,7 @@
  */
 
 #include "ECS/Registry.h"
-#include "RenderContracts/NatureRenderSnapshot.h"
-#include "RenderContracts/ParticleRenderSnapshot.h"
 #include "RenderContracts/RenderChannel.h"
-#include "RenderContracts/TerrainRenderSnapshot.h"
-#include "RenderContracts/WaterRenderSnapshot.h"
 #include "Scene/ECS/AnimationFragments.h"
 #include "Scene/ECS/Fragments.h"
 #include "Scene/ECS/RenderFragments.h"
@@ -32,16 +28,10 @@ namespace RVX::SceneECS
         MaterialSlot,
         Light,
         Skybox,
-        Particle,
-        Water,
-        Terrain,
         Decal,
         Probe,
         /** @brief Palette provider identity derived from its mesh source identity. */
         SkinningPalette,
-        Landscape,
-        Vegetation,
-        River,
     };
 
     /**
@@ -161,102 +151,6 @@ namespace RVX::SceneECS
         uint64 visibilityWriteVersion = 0;
     };
 
-    /** @brief Immutable value contribution from one particle feature source. */
-    struct FrozenSceneParticle
-    {
-        FrozenSceneObjectId id;
-        ECS::EntityHandle sourceEntity = ECS::EntityHandle::Invalid();
-        /** @brief Typed envelope; header.source must exactly match sourceEntity. */
-        ParticleRenderSnapshotItem state;
-        /** @brief Compatibility mirror of state.header.configurationRevision. */
-        uint64 payloadRevision = 0;
-
-        [[nodiscard]] const RenderFeatureChannelHeader& GetChannelHeader() const noexcept
-        {
-            return state.header;
-        }
-    };
-
-    /** @brief Immutable value contribution from one water feature source. */
-    struct FrozenSceneWater
-    {
-        FrozenSceneObjectId id;
-        ECS::EntityHandle sourceEntity = ECS::EntityHandle::Invalid();
-        /** @brief Typed envelope; header.source must exactly match sourceEntity. */
-        WaterRenderSnapshotItem state;
-        /** @brief Compatibility mirror of state.header.configurationRevision. */
-        uint64 payloadRevision = 0;
-
-        [[nodiscard]] const RenderFeatureChannelHeader& GetChannelHeader() const noexcept
-        {
-            return state.header;
-        }
-    };
-
-    /** @brief Immutable value contribution from one terrain feature source. */
-    struct FrozenSceneTerrain
-    {
-        FrozenSceneObjectId id;
-        ECS::EntityHandle sourceEntity = ECS::EntityHandle::Invalid();
-        /** @brief Typed envelope; header.source must exactly match sourceEntity. */
-        TerrainRenderSnapshotItem state;
-        /** @brief Compatibility mirror of state.header.configurationRevision. */
-        uint64 payloadRevision = 0;
-
-        [[nodiscard]] const RenderFeatureChannelHeader& GetChannelHeader() const noexcept
-        {
-            return state.header;
-        }
-    };
-
-    /** @brief Immutable value contribution from one landscape feature source. */
-    struct FrozenSceneLandscape
-    {
-        FrozenSceneObjectId id;
-        ECS::EntityHandle sourceEntity = ECS::EntityHandle::Invalid();
-        /** @brief Typed envelope; header.source must exactly match sourceEntity. */
-        LandscapeRenderSnapshotItem state;
-        /** @brief Compatibility mirror of state.header.configurationRevision. */
-        uint64 payloadRevision = 0;
-
-        [[nodiscard]] const RenderFeatureChannelHeader& GetChannelHeader() const noexcept
-        {
-            return state.header;
-        }
-    };
-
-    /** @brief Immutable value contribution from one vegetation feature source. */
-    struct FrozenSceneVegetation
-    {
-        FrozenSceneObjectId id;
-        ECS::EntityHandle sourceEntity = ECS::EntityHandle::Invalid();
-        /** @brief Typed envelope; header.source must exactly match sourceEntity. */
-        VegetationRenderSnapshotItem state;
-        /** @brief Compatibility mirror of state.header.configurationRevision. */
-        uint64 payloadRevision = 0;
-
-        [[nodiscard]] const RenderFeatureChannelHeader& GetChannelHeader() const noexcept
-        {
-            return state.header;
-        }
-    };
-
-    /** @brief Immutable value contribution from one rivers feature source. */
-    struct FrozenSceneRiver
-    {
-        FrozenSceneObjectId id;
-        ECS::EntityHandle sourceEntity = ECS::EntityHandle::Invalid();
-        /** @brief Typed envelope; header.source must exactly match sourceEntity. */
-        RiverRenderSnapshotItem state;
-        /** @brief Compatibility mirror of state.header.configurationRevision. */
-        uint64 payloadRevision = 0;
-
-        [[nodiscard]] const RenderFeatureChannelHeader& GetChannelHeader() const noexcept
-        {
-            return state.header;
-        }
-    };
-
     /**
      * @brief Complete immutable extraction input for one ECS scene boundary.
      *
@@ -274,12 +168,6 @@ namespace RVX::SceneECS
         std::vector<FrozenSceneLight> lights;
         std::vector<FrozenSceneSkybox> skyboxes;
         std::vector<FrozenSceneReflectionProbe> reflectionProbes;
-        std::vector<FrozenSceneParticle> particles;
-        std::vector<FrozenSceneWater> water;
-        std::vector<FrozenSceneTerrain> terrain;
-        std::vector<FrozenSceneLandscape> landscape;
-        std::vector<FrozenSceneVegetation> vegetation;
-        std::vector<FrozenSceneRiver> rivers;
         /** What the modules published. */
         RenderChannelSet channels;
         std::optional<FrozenSceneObjectId> selectedCamera;

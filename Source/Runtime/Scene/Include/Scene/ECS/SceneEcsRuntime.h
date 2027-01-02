@@ -13,7 +13,6 @@
 #include "Scene/ECS/FrozenSceneSnapshot.h"
 #include "Scene/ECS/Fragments.h"
 #include "Scene/ECS/RetirementFragments.h"
-#include "Scene/ECS/SceneFeatureSnapshotStore.h"
 #include "Scene/ECS/SceneRenderChannels.h"
 #include "Scene/ECS/SceneSkinningSnapshotStore.h"
 #include "Scene/ECS/SceneSpatialIndex.h"
@@ -175,19 +174,12 @@ namespace RVX::SceneECS
     namespace Detail
     {
         // One list for fragment admission, pre-existing owners and retirement.
-        // Feature bridges and Render independently retire each frozen feature.
         template<typename Visitor>
         constexpr void VisitCleanupFragments(Visitor&& visit)
         {
             constexpr auto RVX_RENDER_DOMAIN = ToCleanupDomainMask(CleanupDomain::Render);
             visit.template operator()<AnimationSkeletonBinding, SkinnedMeshBinding, Animator, AnimationPoseState>(
                 ToCleanupDomainMask(CleanupDomain::Animation));
-            visit.template operator()<ParticleRuntimeTag>(
-                ToCleanupDomainMask(CleanupDomain::ParticleFeature) | RVX_RENDER_DOMAIN);
-            visit.template operator()<WaterRuntimeTag>(
-                ToCleanupDomainMask(CleanupDomain::WaterFeature) | RVX_RENDER_DOMAIN);
-            visit.template operator()<TerrainRuntimeTag>(
-                ToCleanupDomainMask(CleanupDomain::TerrainFeature) | RVX_RENDER_DOMAIN);
             visit.template operator()<Mesh, Light, Skybox>(RVX_RENDER_DOMAIN);
         }
 
@@ -955,48 +947,6 @@ namespace RVX::SceneECS
         }
         /** @brief Where modules hand their values to the renderer. */
         [[nodiscard]] SceneRenderChannels& GetRenderChannels() { return m_renderChannels; }
-        /** @brief Publish a complete Particle value only from the Feature processor phase. */
-        [[nodiscard]] bool PublishParticleFeatureSnapshot(
-            ECS::EntityHandle entity,
-            ParticleRenderSnapshotItem state,
-            uint64 payloadRevision = 0);
-        /** @brief Publish a complete Water value only from the Feature processor phase. */
-        [[nodiscard]] bool PublishWaterFeatureSnapshot(
-            ECS::EntityHandle entity,
-            WaterRenderSnapshotItem state,
-            uint64 payloadRevision = 0);
-        /** @brief Publish a complete Terrain value only from the Feature processor phase. */
-        [[nodiscard]] bool PublishTerrainFeatureSnapshot(
-            ECS::EntityHandle entity,
-            TerrainRenderSnapshotItem state,
-            uint64 payloadRevision = 0);
-        /** @brief Check whether a live Nature source can start its publication. */
-        [[nodiscard]] bool CanAttachNatureFeaturePublisher(SceneEntityRef source) const;
-        [[nodiscard]] bool PublishLandscapeFeatureSnapshot(
-            ECS::EntityHandle entity,
-            LandscapeRenderSnapshotItem state,
-            uint64 payloadRevision = 0);
-        [[nodiscard]] bool PublishVegetationFeatureSnapshot(
-            ECS::EntityHandle entity,
-            VegetationRenderSnapshotItem state,
-            uint64 payloadRevision = 0);
-        [[nodiscard]] bool PublishRiverFeatureSnapshot(
-            ECS::EntityHandle entity,
-            RiverRenderSnapshotItem state,
-            uint64 payloadRevision = 0);
-        /** @brief Remove every feature value for an exact entity during cleanup. */
-        [[nodiscard]] bool RemoveFeatureSnapshots(ECS::EntityHandle entity);
-        /** @brief Remove only the particle value for an exact entity during cleanup. */
-        [[nodiscard]] bool RemoveParticleFeatureSnapshot(ECS::EntityHandle entity);
-        /** @brief Remove only the water value for an exact entity during cleanup. */
-        [[nodiscard]] bool RemoveWaterFeatureSnapshot(ECS::EntityHandle entity);
-        /** @brief Remove only the terrain value for an exact entity during cleanup. */
-        [[nodiscard]] bool RemoveTerrainFeatureSnapshot(ECS::EntityHandle entity);
-        [[nodiscard]] bool RemoveNatureFeatureSnapshots(ECS::EntityHandle entity);
-        [[nodiscard]] SceneFeatureSnapshotStoreCounts GetFeatureSnapshotCounts() const
-        {
-            return m_featureSnapshotStore.GetCounts();
-        }
         /** @brief Publish one complete skinning palette only from the Feature processor phase. */
         [[nodiscard]] bool PublishSkinningPaletteSnapshot(
             ECS::EntityHandle meshEntity,
@@ -1278,7 +1228,6 @@ namespace RVX::SceneECS
         std::shared_ptr<Detail::SceneCommandSubmissionState> m_commandSubmissionState;
         SceneSnapshotBuilder m_sceneSnapshotBuilder;
         uint64 m_frozenMeshProjectionReuses = 0;
-        SceneFeatureSnapshotStore m_featureSnapshotStore;
         SceneRenderChannels m_renderChannels{m_registry};
         SceneSkinningSnapshotStore m_skinningSnapshotStore;
         std::shared_ptr<const FrozenSceneSnapshot> m_latestFrozenSnapshot;

@@ -398,15 +398,6 @@ rvx_add_gtest(
 )
 
 rvx_add_gtest(
-    NAME EcsFeatureSnapshotValidation
-    LANE unit
-    SOURCES EcsFeatureSnapshotValidation/main.cpp
-    LIBS RVX::RenderExtraction
-    TAGS subsystem.render subsystem.scene subsystem.ecs suite.feature
-    TIMEOUT 30
-)
-
-rvx_add_gtest(
     NAME EcsModelBatchValidation
     LANE unit
     SOURCES EcsModelBatchValidation/main.cpp

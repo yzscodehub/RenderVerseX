@@ -64,7 +64,6 @@ SceneEcsRuntime::SceneEcsRuntime(uint32 cleanupRecordCapacity,
     , m_spatialIndex(m_registry)
     , m_commandSubmissionState(
           std::make_shared<Detail::SceneCommandSubmissionState>(m_registry.GetSceneRuntimeId()))
-    , m_featureSnapshotStore(m_registry.GetSceneRuntimeId())
     , m_skinningSnapshotStore(m_registry.GetSceneRuntimeId())
     , m_cleanupRecordCapacity(std::max(cleanupRecordCapacity, 1u))
 {
@@ -107,11 +106,6 @@ CleanupDomainMask SceneEcsRuntime::InferRequiredCleanupDomains(
             domains |= required;
         }
     });
-    if (m_featureSnapshotStore.ContainsNature(entity))
-    {
-        // Hold the source handle until the Render coordinator confirms removal.
-        domains |= ToCleanupDomainMask(CleanupDomain::Render);
-    }
 
     return domains | m_fragmentOwners.FindDomains(m_registry, entity);
 }
@@ -848,14 +842,9 @@ std::shared_ptr<const FrozenSceneSnapshot> SceneEcsRuntime::FreezeAtPresentation
     }
     try
     {
-        for (const ECS::EntityHandle entity : m_pendingDestroyEntities)
-        {
-            static_cast<void>(m_featureSnapshotStore.RemoveNature({GetSceneRuntimeId(), entity}));
-        }
         auto pending = m_sceneSnapshotBuilder.BuildPending(m_registry, allowReturn);
         auto& frozen = pending.snapshot;
-        if (!m_featureSnapshotStore.FreezeInto(frozen) ||
-            !m_skinningSnapshotStore.FreezeInto(frozen))
+        if (!m_skinningSnapshotStore.FreezeInto(frozen))
         {
             return {};
         }
@@ -871,138 +860,6 @@ std::shared_ptr<const FrozenSceneSnapshot> SceneEcsRuntime::FreezeAtPresentation
     {
         return {};
     }
-}
-
-bool SceneEcsRuntime::PublishParticleFeatureSnapshot(
-    ECS::EntityHandle entity,
-    ParticleRenderSnapshotItem state,
-    uint64 payloadRevision)
-{
-    return IsOwnerThread() &&
-           m_executingProcessorPhase == ECS::ProcessorPhase::Feature &&
-           m_featureSnapshotStore.PublishParticle(
-               m_registry.GetRef(entity), std::move(state), payloadRevision);
-}
-
-bool SceneEcsRuntime::PublishWaterFeatureSnapshot(
-    ECS::EntityHandle entity,
-    WaterRenderSnapshotItem state,
-    uint64 payloadRevision)
-{
-    return IsOwnerThread() &&
-           m_executingProcessorPhase == ECS::ProcessorPhase::Feature &&
-           m_featureSnapshotStore.PublishWater(
-               m_registry.GetRef(entity), std::move(state), payloadRevision);
-}
-
-bool SceneEcsRuntime::PublishTerrainFeatureSnapshot(
-    ECS::EntityHandle entity,
-    TerrainRenderSnapshotItem state,
-    uint64 payloadRevision)
-{
-    return IsOwnerThread() &&
-           m_executingProcessorPhase == ECS::ProcessorPhase::Feature &&
-           m_featureSnapshotStore.PublishTerrain(
-               m_registry.GetRef(entity), std::move(state), payloadRevision);
-}
-
-bool SceneEcsRuntime::CanAttachNatureFeaturePublisher(SceneEntityRef source) const
-{
-    if (!IsProcessorRegistrationSafe() || source.sceneRuntimeId != GetSceneRuntimeId() ||
-        m_registry.TryGet<NatureRuntimeTag>(source.entity) == nullptr)
-    {
-        return false;
-    }
-    const auto* lifecycle = m_registry.TryGet<EntityLifecycleState>(source.entity);
-    return lifecycle != nullptr && lifecycle->phase == EntityLifecyclePhase::Alive &&
-           !m_featureSnapshotStore.ContainsNature(source.entity);
-}
-
-bool SceneEcsRuntime::PublishLandscapeFeatureSnapshot(
-    ECS::EntityHandle entity,
-    LandscapeRenderSnapshotItem state,
-    uint64 payloadRevision)
-{
-    if (!IsOwnerThread() || m_executingProcessorPhase != ECS::ProcessorPhase::Feature ||
-        payloadRevision == 0 || m_registry.TryGet<NatureRuntimeTag>(entity) == nullptr)
-    {
-        return false;
-    }
-    const auto* lifecycle = m_registry.TryGet<EntityLifecycleState>(entity);
-    return lifecycle != nullptr && lifecycle->phase == EntityLifecyclePhase::Alive &&
-           m_featureSnapshotStore.PublishLandscape(
-               m_registry.GetRef(entity), std::move(state), payloadRevision);
-}
-
-bool SceneEcsRuntime::PublishVegetationFeatureSnapshot(
-    ECS::EntityHandle entity,
-    VegetationRenderSnapshotItem state,
-    uint64 payloadRevision)
-{
-    if (!IsOwnerThread() || m_executingProcessorPhase != ECS::ProcessorPhase::Feature ||
-        payloadRevision == 0 || m_registry.TryGet<NatureRuntimeTag>(entity) == nullptr)
-    {
-        return false;
-    }
-    const auto* lifecycle = m_registry.TryGet<EntityLifecycleState>(entity);
-    return lifecycle != nullptr && lifecycle->phase == EntityLifecyclePhase::Alive &&
-           m_featureSnapshotStore.PublishVegetation(
-               m_registry.GetRef(entity), std::move(state), payloadRevision);
-}
-
-bool SceneEcsRuntime::PublishRiverFeatureSnapshot(
-    ECS::EntityHandle entity,
-    RiverRenderSnapshotItem state,
-    uint64 payloadRevision)
-{
-    if (!IsOwnerThread() || m_executingProcessorPhase != ECS::ProcessorPhase::Feature ||
-        payloadRevision == 0 || m_registry.TryGet<NatureRuntimeTag>(entity) == nullptr)
-    {
-        return false;
-    }
-    const auto* lifecycle = m_registry.TryGet<EntityLifecycleState>(entity);
-    return lifecycle != nullptr && lifecycle->phase == EntityLifecyclePhase::Alive &&
-           m_featureSnapshotStore.PublishRiver(
-               m_registry.GetRef(entity), std::move(state), payloadRevision);
-}
-
-bool SceneEcsRuntime::RemoveFeatureSnapshots(ECS::EntityHandle entity)
-{
-    return IsOwnerThread() && entity.IsValid() &&
-           m_executingProcessorPhase == ECS::ProcessorPhase::EndFrameCleanup &&
-           m_featureSnapshotStore.Remove(
-               SceneFeatureSnapshotSource{m_registry.GetSceneRuntimeId(), entity});
-}
-
-bool SceneEcsRuntime::RemoveParticleFeatureSnapshot(ECS::EntityHandle entity)
-{
-    return IsOwnerThread() && entity.IsValid() &&
-           m_executingProcessorPhase == ECS::ProcessorPhase::EndFrameCleanup &&
-           m_featureSnapshotStore.RemoveParticle(
-               SceneFeatureSnapshotSource{m_registry.GetSceneRuntimeId(), entity});
-}
-
-bool SceneEcsRuntime::RemoveWaterFeatureSnapshot(ECS::EntityHandle entity)
-{
-    return IsOwnerThread() && entity.IsValid() &&
-           m_executingProcessorPhase == ECS::ProcessorPhase::EndFrameCleanup &&
-           m_featureSnapshotStore.RemoveWater(
-               SceneFeatureSnapshotSource{m_registry.GetSceneRuntimeId(), entity});
-}
-
-bool SceneEcsRuntime::RemoveNatureFeatureSnapshots(ECS::EntityHandle entity)
-{
-    return IsOwnerThread() && entity.IsValid() &&
-           m_executingProcessorPhase == ECS::ProcessorPhase::EndFrameCleanup &&
-           m_featureSnapshotStore.RemoveNature({GetSceneRuntimeId(), entity});
-}
-
-bool SceneEcsRuntime::RemoveTerrainFeatureSnapshot(ECS::EntityHandle entity)
-{
-    return IsOwnerThread() && entity.IsValid() &&
-           m_executingProcessorPhase == ECS::ProcessorPhase::EndFrameCleanup &&
-           m_featureSnapshotStore.RemoveTerrain(
-               SceneFeatureSnapshotSource{m_registry.GetSceneRuntimeId(), entity});
 }
 
 bool SceneEcsRuntime::PublishSkinningPaletteSnapshot(
@@ -2379,9 +2236,6 @@ uint32 SceneEcsRuntime::PublishPendingDestroyCleanup(CleanupReason reason)
             continue;
         }
 
-        // Feature work can request deferred destruction after the freeze.
-        // Remove those values before the following presentation boundary.
-        static_cast<void>(m_featureSnapshotStore.RemoveNature({GetSceneRuntimeId(), entity}));
         if (requiresAcknowledgement)
         {
             m_cleanupRequiredEntities.push_back(entity);

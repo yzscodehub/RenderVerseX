@@ -53,17 +53,6 @@ struct TestAssetResolver
     return MakeFrozenSceneObjectId(runtimeId, entity, type, slot);
 }
 
-[[nodiscard]] RenderFeatureSourceIdentity MakeFeatureSource(
-    ECS::SceneRuntimeId sceneRuntimeId,
-    ECS::EntityHandle entity)
-{
-    return {
-        .sceneRuntimeId = sceneRuntimeId.GetValue(),
-        .entitySlot = entity.GetIndex(),
-        .entityGeneration = entity.GetGeneration(),
-    };
-}
-
 [[nodiscard]] FrozenSceneMesh MakeMesh(
     ECS::SceneRuntimeId runtimeId,
     uint32 entityIndex,
@@ -193,77 +182,6 @@ void AddReflectionProbe(FrozenSceneSnapshot& snapshot,
     probe.transformSourceRevision = 9;
     probe.visibilityWriteVersion = 10;
     snapshot.reflectionProbes.push_back(std::move(probe));
-}
-
-void AddTypedFeatureSources(FrozenSceneSnapshot& snapshot)
-{
-    const ECS::EntityHandle particleEntity = ECS::EntityHandle::Create(41, 0);
-    FrozenSceneParticle particle;
-    particle.id = MakeId(snapshot.sceneRuntimeId,
-                         particleEntity,
-                         FrozenSceneObjectType::Particle);
-    particle.sourceEntity = particleEntity;
-    particle.payloadRevision = 11;
-    particle.state.header.captureSequence = 1;
-    particle.state.header.configurationRevision = particle.payloadRevision;
-    particle.state.header.source =
-        MakeFeatureSource(snapshot.sceneRuntimeId, particleEntity);
-    snapshot.particles.push_back(std::move(particle));
-
-    const ECS::EntityHandle waterEntity = ECS::EntityHandle::Create(42, 0);
-    FrozenSceneWater water;
-    water.id = MakeId(snapshot.sceneRuntimeId,
-                      waterEntity,
-                      FrozenSceneObjectType::Water);
-    water.sourceEntity = waterEntity;
-    water.payloadRevision = 12;
-    water.state.payloadStatus = WaterRenderSnapshotPayloadStatus::Ready;
-    water.state.componentId = 4201;
-    water.state.surfaceAssetId = {.value = 421};
-    water.state.materialAssetId = {.value = 422};
-    water.state.worldBounds = AABB({-5.8f, -4.5f, -10.8f}, {5.8f, 0.5f, 10.8f});
-    water.state.size = {10.0f, 20.0f};
-    water.state.depth = 4.0f;
-    water.state.gerstnerWaves.waveCount = 1;
-    water.state.gerstnerWaves.waves[0] = {
-        .direction = {1.0f, 0.0f}, .amplitude = 0.5f,
-        .wavelength = 8.0f, .steepness = 0.5f,
-        .speed = 1.0f, .phaseOffsetRadians = 0.0f,
-    };
-    static_cast<void>(CanonicalizeWaterGerstnerWaveSet(water.state.gerstnerWaves));
-    water.state.shallowColor = {0.02f, 0.24f, 0.30f};
-    water.state.deepColor = {0.005f, 0.04f, 0.10f};
-    water.state.foamColor = {0.92f, 0.96f, 1.0f};
-    water.state.absorptionCoefficient = {0.15f, 0.06f, 0.02f};
-    water.state.transparency = 0.72f;
-    water.state.reflectionStrength = 0.65f;
-    water.state.refractionStrength = 0.08f;
-    water.state.roughness = 0.08f;
-    water.state.normalScale = 1.0f;
-    water.state.foamIntensity = 1.0f;
-    water.state.foamCrestThreshold = 0.62f;
-    water.state.reflectionEnabled = true;
-    water.state.refractionEnabled = true;
-    water.state.foamEnabled = true;
-    water.state.contentHash = water.state.ComputeContentHash();
-    water.state.header.captureSequence = 1;
-    water.state.header.configurationRevision = water.payloadRevision;
-    water.state.header.source =
-        MakeFeatureSource(snapshot.sceneRuntimeId, waterEntity);
-    snapshot.water.push_back(std::move(water));
-
-    const ECS::EntityHandle terrainEntity = ECS::EntityHandle::Create(43, 0);
-    FrozenSceneTerrain terrain;
-    terrain.id = MakeId(snapshot.sceneRuntimeId,
-                        terrainEntity,
-                        FrozenSceneObjectType::Terrain);
-    terrain.sourceEntity = terrainEntity;
-    terrain.payloadRevision = 13;
-    terrain.state.header.captureSequence = 1;
-    terrain.state.header.configurationRevision = terrain.payloadRevision;
-    terrain.state.header.source =
-        MakeFeatureSource(snapshot.sceneRuntimeId, terrainEntity);
-    snapshot.terrain.push_back(std::move(terrain));
 }
 
 [[nodiscard]] EcsFrozenSceneBridgeOutput MakeBridgeOutput(
@@ -1484,36 +1402,3 @@ TEST(EcsFrameExtractionValidation, NumericPoisoningFailsClosedForEveryEcsSourceK
                      .IsComplete());
 }
 
-TEST(EcsFrameExtractionValidation,
-     RejectsFeatureChannelHeadersThatDisagreeWithTheirOuterFrozenSource)
-{
-    TestAssetResolver resolver = MakeResolver();
-    const ECS::SceneRuntimeId runtime{181};
-    const auto expectInvalid = [&](const auto& mutate)
-    {
-        FrozenSceneSnapshot snapshot = MakeSnapshot(runtime, 1);
-        AddTypedFeatureSources(snapshot);
-        EcsFrozenSceneBridgeOutput output;
-        ASSERT_TRUE(EcsFrozenSceneBridge{}.Build(snapshot, output));
-        mutate(output);
-
-        EcsFrameExtractor extractor;
-        const EcsFrameExtractionResult result =
-            extractor.Extract(MakeInput(resolver, 1), output);
-        EXPECT_EQ(result.code, EcsFrameExtractionResultCode::InvalidBridgeOutput);
-        EXPECT_EQ(result.frameV5, nullptr);
-    };
-
-    expectInvalid([](EcsFrozenSceneBridgeOutput& output)
-    {
-        output.particles.front().state.header.source.entitySlot++;
-    });
-    expectInvalid([](EcsFrozenSceneBridgeOutput& output)
-    {
-        output.water.front().state.header.schemaVersion++;
-    });
-    expectInvalid([](EcsFrozenSceneBridgeOutput& output)
-    {
-        output.terrain.front().payloadRevision++;
-    });
-}

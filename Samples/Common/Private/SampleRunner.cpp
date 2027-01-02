@@ -940,9 +940,6 @@ namespace
                 services.animationBindingSideTableEntryCount;
             result.resourceAnimationPlaybackSideTableEntryCount =
                 services.resourceAnimationPlaybackSideTableEntryCount;
-            result.particleFeatureSnapshotCount =
-                services.particleFeatureSnapshotCount;
-            result.waterFeatureSnapshotCount = services.waterFeatureSnapshotCount;
             result.trackedModelRequestCount = services.trackedModelRequestCount;
             result.trackedEnvironmentRequestCount =
                 services.trackedEnvironmentRequestCount;

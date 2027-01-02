@@ -715,8 +715,8 @@ namespace RVX
     /**
      * @brief Immutable graph-owned D32 surface shared by special surfaces.
      *
-     * This value is produced after opaque Terrain/Sky work and before Water.
-     * It is late-bound graph state rather than ViewData, so Water and Particle
+     * This value is produced after the opaque objects and the sky. It is
+     * late-bound graph state rather than ViewData, so the surfaces that read it
      * must borrow this exact texture and execution receipt instead of creating
      * their own copies.
      */
@@ -2154,7 +2154,7 @@ namespace RVX
         RayTracingSceneRecordInput rayTracingScene{};
         /** Screen-space AO selected by the typed lighting dependency edge. */
         AmbientOcclusionRecordInput ambientOcclusion{};
-        /** Shared froxel field selected before water/mesh/particle translucency. */
+        /** Shared froxel field selected before translucency. */
         VolumetricLightingRecordInput volumetricLighting{};
         /** Final HDR surface resolved after the frozen frame snapshot. */
         RenderPassLateBoundHdrAttachment lateBoundHdrAttachment{};

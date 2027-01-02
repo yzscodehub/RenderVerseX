@@ -123,8 +123,8 @@ namespace RVX
      * @brief Return the only loader path admitted for a registry entry.
      *
      * Runtime-only entries never fall back to their physical evidence path.
-     * This is deliberately shared by model, environment, animation, and
-     * particle-effect loaders so a new catalog type cannot bypass the policy.
+     * This is deliberately shared by model, environment, and animation loaders
+     * so a new catalog type cannot bypass the policy.
      */
     [[nodiscard]] inline bool TryGetSampleAssetResourcePath(
         const SampleAssetRegistryEntry& entry,

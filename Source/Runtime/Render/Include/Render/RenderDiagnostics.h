@@ -170,21 +170,13 @@ namespace RVX
         RenderSceneMutationOperationSummary lights{};
         RenderSceneMutationOperationSummary decals{};
         RenderSceneMutationOperationSummary probes{};
-        RenderSceneMutationOperationSummary particles{};
-        RenderSceneMutationOperationSummary water{};
-        RenderSceneMutationOperationSummary terrain{};
-        RenderSceneMutationOperationSummary landscape{};
-        RenderSceneMutationOperationSummary vegetation{};
-        RenderSceneMutationOperationSummary rivers{};
         RenderSceneMutationOperationSummary sky{};
         RenderSceneMutationOperationSummary environment{};
 
         [[nodiscard]] bool Empty() const noexcept
         {
-            return primitives.Empty() && lights.Empty() && decals.Empty() &&
-                   probes.Empty() && particles.Empty() && water.Empty() &&
-                   terrain.Empty() && landscape.Empty() && vegetation.Empty() &&
-                   rivers.Empty() && sky.Empty() && environment.Empty();
+            return primitives.Empty() && lights.Empty() && decals.Empty() && probes.Empty() && sky.Empty() &&
+                environment.Empty();
         }
     };
 

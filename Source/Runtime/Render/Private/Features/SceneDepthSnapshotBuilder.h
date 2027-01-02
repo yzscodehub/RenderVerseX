@@ -13,7 +13,7 @@
 
 namespace RVX
 {
-    /** Resolved union of executable Water/Particle/Transmission depth demand. */
+    /** Resolved union of executable depth demand. */
     struct SceneDepthSnapshotDemand
     {
         bool valid = false;

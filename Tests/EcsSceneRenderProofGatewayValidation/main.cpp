@@ -18,10 +18,8 @@ struct Resolver
     std::unordered_map<uint64, RenderResourceHandle> handles;
 };
 
-constexpr uint8 FEATURE_PARTICLE = 1U << 0U;
-constexpr uint8 FEATURE_WATER = 1U << 1U;
-constexpr uint8 FEATURE_TERRAIN = 1U << 2U;
-constexpr uint8 FEATURE_PROBE = 1U << 3U;
+constexpr uint8 FEATURE_LIGHT = 1U << 0U;
+constexpr uint8 FEATURE_PROBE = 1U << 1U;
 
 [[nodiscard]] RenderResourceHandle ResolveAsset(
     void* context, AssetId id, RenderResourceKind) noexcept
@@ -48,58 +46,6 @@ constexpr uint8 FEATURE_PROBE = 1U << 3U;
                                      uint32 slot = 0)
 {
     return MakeFrozenSceneObjectId(runtime, entity, type, slot);
-}
-
-[[nodiscard]] RenderFeatureSourceIdentity FeatureSource(
-    ECS::SceneRuntimeId runtime,
-    ECS::EntityHandle entity)
-{
-    return {
-        .sceneRuntimeId = runtime.GetValue(),
-        .entitySlot = entity.GetIndex(),
-        .entityGeneration = entity.GetGeneration(),
-    };
-}
-
-[[nodiscard]] WaterRenderSnapshotItem MakeReadyWaterSnapshot()
-{
-    WaterRenderSnapshotItem item;
-    item.payloadStatus = WaterRenderSnapshotPayloadStatus::Ready;
-    // The bridge replaces this transport identity with the generation-qualified
-    // RenderScene object id. A non-zero value is nevertheless required while
-    // validating the sealed producer packet.
-    item.componentId = 1;
-    item.surfaceAssetId = {.value = 101};
-    item.materialAssetId = {.value = 201};
-    item.worldBounds = AABB({-5.8f, -4.8f, -5.8f}, {5.8f, 0.8f, 5.8f});
-    item.size = {10.0f, 10.0f};
-    item.depth = 4.0f;
-    item.gerstnerWaves.waveCount = 1;
-    item.gerstnerWaves.waves[0] = {
-        .direction = {1.0f, 0.0f},
-        .amplitude = 0.5f,
-        .wavelength = 8.0f,
-        .steepness = 0.4f,
-        .speed = 1.0f,
-        .phaseOffsetRadians = 0.0f,
-    };
-    EXPECT_TRUE(CanonicalizeWaterGerstnerWaveSet(item.gerstnerWaves));
-    item.shallowColor = {0.02f, 0.24f, 0.30f};
-    item.deepColor = {0.005f, 0.04f, 0.10f};
-    item.foamColor = {0.92f, 0.96f, 1.0f};
-    item.absorptionCoefficient = {0.15f, 0.06f, 0.02f};
-    item.transparency = 0.72f;
-    item.reflectionStrength = 0.65f;
-    item.refractionStrength = 0.08f;
-    item.roughness = 0.08f;
-    item.normalScale = 1.0f;
-    item.foamIntensity = 1.0f;
-    item.foamCrestThreshold = 0.62f;
-    item.reflectionEnabled = true;
-    item.refractionEnabled = true;
-    item.foamEnabled = true;
-    item.contentHash = item.ComputeContentHash();
-    return item;
 }
 
 [[nodiscard]] EcsFrozenSceneBridgeOutput MakeOutput(
@@ -162,45 +108,14 @@ constexpr uint8 FEATURE_PROBE = 1U << 3U;
 
     const ECS::EntityHandle featureEntity = ECS::EntityHandle::Create(
         featureEntityIndex, featureEntityGeneration);
-    // These fixtures re-emit an unchanged feature payload while the enclosing
-    // Scene snapshot revision advances. Preserve the feature's own capture and
-    // configuration revisions so the extraction delta remains a removal-only
-    // update when a sibling feature disappears.
-    constexpr uint64 featureCaptureSequence = 1;
-    constexpr uint64 featureConfigurationRevision = 1;
-    if ((featureMask & FEATURE_PARTICLE) != 0)
+    if ((featureMask & FEATURE_LIGHT) != 0)
     {
-        FrozenSceneParticle particle;
-        particle.id = Id(runtime, featureEntity, FrozenSceneObjectType::Particle);
-        particle.sourceEntity = featureEntity;
-        particle.payloadRevision = featureConfigurationRevision;
-        particle.state.header.captureSequence = featureCaptureSequence;
-        particle.state.header.configurationRevision = particle.payloadRevision;
-        particle.state.header.source = FeatureSource(runtime, featureEntity);
-        snapshot.particles.push_back(std::move(particle));
-    }
-    if ((featureMask & FEATURE_WATER) != 0)
-    {
-        FrozenSceneWater water;
-        water.id = Id(runtime, featureEntity, FrozenSceneObjectType::Water);
-        water.sourceEntity = featureEntity;
-        water.payloadRevision = featureConfigurationRevision;
-        water.state = MakeReadyWaterSnapshot();
-        water.state.header.captureSequence = featureCaptureSequence;
-        water.state.header.configurationRevision = water.payloadRevision;
-        water.state.header.source = FeatureSource(runtime, featureEntity);
-        snapshot.water.push_back(std::move(water));
-    }
-    if ((featureMask & FEATURE_TERRAIN) != 0)
-    {
-        FrozenSceneTerrain terrain;
-        terrain.id = Id(runtime, featureEntity, FrozenSceneObjectType::Terrain);
-        terrain.sourceEntity = featureEntity;
-        terrain.payloadRevision = featureConfigurationRevision;
-        terrain.state.header.captureSequence = featureCaptureSequence;
-        terrain.state.header.configurationRevision = terrain.payloadRevision;
-        terrain.state.header.source = FeatureSource(runtime, featureEntity);
-        snapshot.terrain.push_back(std::move(terrain));
+        FrozenSceneLight light;
+        light.id = Id(runtime, featureEntity, FrozenSceneObjectType::Light);
+        light.sourceEntity = featureEntity;
+        light.source.intensityUnit = LightIntensityUnit::Lux;
+        light.visibility.visible = true;
+        snapshot.lights.push_back(light);
     }
     if ((featureMask & FEATURE_PROBE) != 0)
     {
@@ -394,16 +309,14 @@ TEST(EcsSceneRenderProofGatewayValidation,
     const ECS::SceneRuntimeId runtime{407};
     EcsFrameExtractor extractor;
     EcsSceneRenderProofGateway gateway(extractor);
-    const auto source = MakeOutput(runtime, 1, 77, true, 11,
-                                   FEATURE_PARTICLE | FEATURE_WATER, 11, 3,
-                                   false, 0, 31, 3, 2);
+    const auto source = MakeOutput(runtime, 1, 77, true, 11, FEATURE_LIGHT | FEATURE_PROBE, 11, 3, false, 0, 31, 3, 2);
     auto extraction = extractor.Extract(Input(resolver, 1), source);
     ASSERT_TRUE(extraction.IsComplete());
     ASSERT_EQ(source.primitiveTemporalValues.size(), 2u);
-    ASSERT_EQ(source.water.size(), 1u);
-    ASSERT_EQ(source.particles.size(), 1u);
-    EXPECT_EQ(source.primitiveTemporalValues[0].sourceEntity, source.water[0].sourceEntity);
-    EXPECT_EQ(source.particles[0].sourceEntity, source.water[0].sourceEntity);
+    ASSERT_EQ(source.reflectionProbes.size(), 1u);
+    ASSERT_EQ(source.lightValues.size(), 1u);
+    EXPECT_EQ(source.primitiveTemporalValues[0].sourceEntity, source.reflectionProbes[0].sourceEntity);
+    EXPECT_EQ(source.lightValues[0].sourceEntity, source.reflectionProbes[0].sourceEntity);
 
     auto repeatedProxy = source;
     repeatedProxy.renderProxies.primitives[1].id = repeatedProxy.renderProxies.primitives[0].id;
@@ -435,16 +348,16 @@ TEST(EcsSceneRenderProofGatewayValidation,
     ++wrongGeneration.primitiveTemporalValues[0].source.entityGeneration;
     EXPECT_FALSE(gateway.ObserveExtractionCandidate(wrongGeneration, extraction));
 
-    auto repeatedWater = source;
-    repeatedWater.water.push_back(source.water.front());
-    EXPECT_FALSE(gateway.ObserveExtractionCandidate(repeatedWater, extraction));
+    auto repeatedProbe = source;
+    repeatedProbe.reflectionProbes.push_back(source.reflectionProbes.front());
+    EXPECT_FALSE(gateway.ObserveExtractionCandidate(repeatedProbe, extraction));
 
     // All invalid inputs leave the exact pending extraction available for a
-    // valid source. Mesh, Particle and Water may share the same entity.
+    // valid source. Mesh, Light and Probe may share the same entity.
     ASSERT_TRUE(gateway.ObserveExtractionCandidate(source, extraction));
     const auto resolution = extractor.ResolveLastPublication(EcsFramePublicationDisposition::Accepted);
     ASSERT_TRUE(gateway.ResolveObservedCandidate(EcsFramePublicationDisposition::Accepted, resolution, Progress(1, 1)));
-    const auto entity = source.water.front().sourceEntity;
+    const auto entity = source.reflectionProbes.front().sourceEntity;
     EXPECT_TRUE(gateway.BuildMinimumResidentPresentationReceipt(
         runtime, entity, Versions(entity, 77)).has_value());
 }
@@ -920,12 +833,12 @@ TEST(EcsSceneRenderProofGatewayValidation,
     EXPECT_EQ(EcsSceneAssetRetirementBeginCode::FailedRetained, gateway.BeginRetirement(mixed).code);
     EXPECT_FALSE(gateway.HasOutstandingProofs());
 
-    // The first entity's Mesh is in the full history, but a later Water
+    // The first entity's Mesh is in the full history, but a later Probe
     // attachment on its exact generation cannot be admitted to that history.
     // Its previous Mesh removal must not authorize release of both types.
     static_cast<void>(
         ExtractAndResolve(extractor, gateway, resolver,
-                          MakeOutput(runtime, historyCapacity + 3U, 0, false, 11, FEATURE_WATER, firstEntityIndex, 3),
+                          MakeOutput(runtime, historyCapacity + 3U, 0, false, 11, FEATURE_PROBE, firstEntityIndex, 3),
                           historyCapacity + 3U, EcsFramePublicationDisposition::Accepted,
                           Progress(historyCapacity + 3U, historyCapacity + 3U)));
     static_cast<void>(ExtractAndResolve(
@@ -1047,7 +960,7 @@ TEST(EcsSceneRenderProofGatewayValidation, FeatureRetirementCapturesEveryTypeOnO
     Resolver resolver{{{101, {1, 1}}, {201, {2, 1}}}};
     const ECS::SceneRuntimeId runtime{441};
     const ECS::EntityHandle featureEntity = ECS::EntityHandle::Create(51, 4);
-    constexpr uint8 allFeatures = FEATURE_PARTICLE | FEATURE_WATER | FEATURE_TERRAIN;
+    constexpr uint8 allFeatures = FEATURE_LIGHT | FEATURE_PROBE;
     EcsFrameExtractor extractor;
     EcsSceneRenderProofGateway gateway(extractor);
 
@@ -1058,19 +971,14 @@ TEST(EcsSceneRenderProofGatewayValidation, FeatureRetirementCapturesEveryTypeOnO
         gateway.BeginRetirement(RetirementRequest(runtime, featureEntity));
     ASSERT_TRUE(begin.IsAccepted());
 
-    EcsFrameExtractionResult partiallyRemoved = extractor.Extract(
-        Input(resolver, 2),
-        MakeOutput(runtime, 2, 0, false, 11, FEATURE_WATER));
+    EcsFrameExtractionResult partiallyRemoved =
+        extractor.Extract(Input(resolver, 2), MakeOutput(runtime, 2, 0, false, 11, FEATURE_PROBE));
     ASSERT_TRUE(partiallyRemoved.IsComplete());
-    ASSERT_EQ(partiallyRemoved.sceneUpdate->particles.size(), 1U);
-    EXPECT_EQ(partiallyRemoved.sceneUpdate->particles.front().operation,
-              RenderSceneMutationOperation::Remove);
-    ASSERT_EQ(partiallyRemoved.sceneUpdate->terrain.size(), 1U);
-    EXPECT_EQ(partiallyRemoved.sceneUpdate->terrain.front().operation,
-              RenderSceneMutationOperation::Remove);
-    EXPECT_TRUE(partiallyRemoved.sceneUpdate->water.empty());
-    ASSERT_TRUE(gateway.ObserveExtractionCandidate(
-        MakeOutput(runtime, 2, 0, false, 11, FEATURE_WATER), partiallyRemoved));
+    ASSERT_EQ(partiallyRemoved.sceneUpdate->lights.size(), 1U);
+    EXPECT_EQ(partiallyRemoved.sceneUpdate->lights.front().operation, RenderSceneMutationOperation::Remove);
+    EXPECT_TRUE(partiallyRemoved.sceneUpdate->probes.empty());
+    ASSERT_TRUE(
+        gateway.ObserveExtractionCandidate(MakeOutput(runtime, 2, 0, false, 11, FEATURE_PROBE), partiallyRemoved));
     const EcsRenderSceneRetirementResolution partialResolution =
         extractor.ResolveLastPublication(EcsFramePublicationDisposition::Accepted);
     EXPECT_TRUE(partialResolution.Empty());
@@ -1082,9 +990,8 @@ TEST(EcsSceneRenderProofGatewayValidation, FeatureRetirementCapturesEveryTypeOnO
     const EcsFrozenSceneBridgeOutput removed = MakeOutput(runtime, 3, 0, false);
     EcsFrameExtractionResult finalRemoval = extractor.Extract(Input(resolver, 3), removed);
     ASSERT_TRUE(finalRemoval.IsComplete());
-    ASSERT_EQ(finalRemoval.sceneUpdate->water.size(), 1U);
-    EXPECT_EQ(finalRemoval.sceneUpdate->water.front().operation,
-              RenderSceneMutationOperation::Remove);
+    ASSERT_EQ(finalRemoval.sceneUpdate->probes.size(), 1U);
+    EXPECT_EQ(finalRemoval.sceneUpdate->probes.front().operation, RenderSceneMutationOperation::Remove);
     ASSERT_TRUE(gateway.ObserveExtractionCandidate(removed, finalRemoval));
     const EcsRenderSceneRetirementResolution resolution =
         extractor.ResolveLastPublication(EcsFramePublicationDisposition::Accepted);
@@ -1105,15 +1012,14 @@ TEST(EcsSceneRenderProofGatewayValidation,
     EcsSceneRenderProofGateway gateway(extractor);
 
     static_cast<void>(ExtractAndResolve(extractor, gateway, resolver,
-                                        MakeOutput(runtime, 1, 0, false, 11, FEATURE_PARTICLE), 1,
+                                        MakeOutput(runtime, 1, 0, false, 11, FEATURE_LIGHT), 1,
                                         EcsFramePublicationDisposition::Accepted, Progress(1, 1)));
 
-    EcsRenderSceneRetirementBarrier waterOnlyBarrier;
-    waterOnlyBarrier.correlation = {.value = 991};
-    waterOnlyBarrier.sceneRuntimeId = runtime;
-    waterOnlyBarrier.members = {{.entity = featureEntity,
-                                 .type = EcsRenderSceneRetainedMemberType::Water}};
-    EXPECT_EQ(extractor.SubmitRetirementBarrier(std::move(waterOnlyBarrier)).code,
+    EcsRenderSceneRetirementBarrier probeOnlyBarrier;
+    probeOnlyBarrier.correlation = {.value = 991};
+    probeOnlyBarrier.sceneRuntimeId = runtime;
+    probeOnlyBarrier.members = {{.entity = featureEntity, .type = EcsRenderSceneRetainedMemberType::Probe}};
+    EXPECT_EQ(extractor.SubmitRetirementBarrier(std::move(probeOnlyBarrier)).code,
               EcsRenderSceneRetirementBarrierSubmitCode::NeverPublishedIdentity);
 
     const EcsSceneAssetRetirementBeginReceipt staleGeneration = gateway.BeginRetirement(
@@ -1132,7 +1038,7 @@ TEST(EcsSceneRenderProofGatewayValidation,
     EXPECT_EQ(gateway.QueryRetirementProof(begin.token).state, EcsSceneAssetRetirementProofState::AwaitingGpu);
 
     const EcsRenderSceneRetirementResolution reintroduced =
-        ExtractAndResolve(extractor, gateway, resolver, MakeOutput(runtime, 3, 0, false, 11, FEATURE_PARTICLE), 3,
+        ExtractAndResolve(extractor, gateway, resolver, MakeOutput(runtime, 3, 0, false, 11, FEATURE_LIGHT), 3,
                           EcsFramePublicationDisposition::Accepted, Progress(3, 3));
     EXPECT_TRUE(reintroduced.Empty());
     EXPECT_EQ(gateway.QueryRetirementProof(begin.token).state, EcsSceneAssetRetirementProofState::Failed);
@@ -1149,7 +1055,7 @@ TEST(EcsSceneRenderProofGatewayValidation,
     EcsSceneRenderProofGateway gateway(extractor);
 
     static_cast<void>(ExtractAndResolve(extractor, gateway, resolver,
-                                        MakeOutput(firstRuntime, 1, 0, false, 11, FEATURE_TERRAIN), 1,
+                                        MakeOutput(firstRuntime, 1, 0, false, 11, FEATURE_LIGHT), 1,
                                         EcsFramePublicationDisposition::Accepted, Progress(1, 1)));
     const EcsSceneAssetRetirementBeginReceipt begin =
         gateway.BeginRetirement(RetirementRequest(firstRuntime, featureEntity));

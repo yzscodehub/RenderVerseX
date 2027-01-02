@@ -117,16 +117,15 @@ TEST(EcsCleanupValidation, DestroyBatchInfersEveryBoundSubsystemDomainForTheWhol
     SceneECS::SceneEcsRuntime runtime;
     const ECS::EntityHandle root = runtime.CreateEntity();
     const ECS::EntityHandle simulatedMember = runtime.CreateEntity();
-    const ECS::EntityHandle particleMember = runtime.CreateEntity();
+    const ECS::EntityHandle plainMember = runtime.CreateEntity();
     ASSERT_TRUE(root.IsValid());
     ASSERT_TRUE(simulatedMember.IsValid());
-    ASSERT_TRUE(particleMember.IsValid());
+    ASSERT_TRUE(plainMember.IsValid());
 
     ASSERT_TRUE(runtime.AddFragment<SceneECS::Mesh>(root, {}));
     ASSERT_TRUE(runtime.AddFragment<SceneECS::Animator>(simulatedMember, {}));
-    ASSERT_TRUE(runtime.AddFragment<SceneECS::ParticleRuntimeTag>(particleMember, {}));
 
-    const std::array members{root, simulatedMember, particleMember};
+    const std::array members{root, simulatedMember, plainMember};
     ASSERT_EQ(runtime.RequestDestroyBatch(
                   members,
                   SceneECS::ToCleanupDomainMask(SceneECS::CleanupDomain::Resources)),
@@ -134,7 +133,6 @@ TEST(EcsCleanupValidation, DestroyBatchInfersEveryBoundSubsystemDomainForTheWhol
     ASSERT_EQ(runtime.PublishPendingDestroyCleanup(), members.size());
 
     const SceneECS::CleanupDomainMask expected = SceneECS::ToCleanupDomainMask(SceneECS::CleanupDomain::Animation) |
-        SceneECS::ToCleanupDomainMask(SceneECS::CleanupDomain::ParticleFeature) |
         SceneECS::ToCleanupDomainMask(SceneECS::CleanupDomain::Render) |
         SceneECS::ToCleanupDomainMask(SceneECS::CleanupDomain::Resources);
 
@@ -154,9 +152,7 @@ TEST(EcsCleanupValidation, DestroyBatchInfersEveryBoundSubsystemDomainForTheWhol
     for (const ECS::EntityHandle entity : members)
     {
         EXPECT_TRUE(
-            runtime.AcknowledgeCleanup(entity,
-                                       SceneECS::ToCleanupDomainMask(SceneECS::CleanupDomain::Animation) |
-                                           SceneECS::ToCleanupDomainMask(SceneECS::CleanupDomain::ParticleFeature)));
+            runtime.AcknowledgeCleanup(entity, SceneECS::ToCleanupDomainMask(SceneECS::CleanupDomain::Animation)));
     }
     EXPECT_EQ(runtime.AdvanceRetirements(), members.size());
     EXPECT_EQ(runtime.RecycleRecyclableEntities(), members.size());

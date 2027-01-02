@@ -44,7 +44,6 @@
 #include "Render/Qualification/RenderGraphPassTimingOwner.h"
 #include "Render/Qualification/RenderQualityPerformanceSession.h"
 #include "Render/Visibility/RenderVisibility.h"
-#include "RenderContracts/FeatureRenderSnapshot.h"
 #include "RenderContracts/RenderChannel.h"
 #include "RenderContracts/RenderFeatureFactory.h"
 #include "RenderContracts/RenderProxy.h"
@@ -524,15 +523,6 @@ namespace RVX
         /// Get scene collection path statistics.
         const SceneRenderCollectionStats& GetCollectionStats() const { return m_collectionStats; }
 
-        /// Get render-facing feature extraction statistics.
-        const SceneFeatureExtractionStats& GetFeatureExtractionStats() const { return m_featureExtractionStats; }
-
-        /// Get the most recent render-facing feature snapshot.
-        const RenderFeatureSnapshot& GetFeatureSnapshot() const
-        {
-            return *m_featureSnapshot;
-        }
-
         /// Get render pass chain statistics from the last RenderGraph build.
         const SceneRenderPassChainStats& GetPassChainStats() const { return m_passChainStats; }
 
@@ -1008,14 +998,10 @@ namespace RVX
         bool m_reflectionProbeSubmissionAccepted = false;
         bool m_reflectionProbePresented = false;
         bool m_reflectionProbeAbandoned = false;
-        /** @brief One immutable feature snapshot shared by every view in the frame. */
         std::vector<RenderFeatureFactory> m_moduleFeatures;
         RenderChannelSet m_channels;
-        std::shared_ptr<const RenderFeatureSnapshot> m_featureSnapshot =
-            std::make_shared<const RenderFeatureSnapshot>();
         RenderProxySnapshot m_proxySnapshot;
         SceneRenderCollectionStats m_collectionStats;
-        SceneFeatureExtractionStats m_featureExtractionStats;
         SceneRenderPassChainStats m_passChainStats;
         SceneRenderPostProcessStats m_postProcessStats;
         SceneRendererExternalTargetDesc m_externalRenderTarget;

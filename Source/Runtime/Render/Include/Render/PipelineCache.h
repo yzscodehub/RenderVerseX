@@ -210,7 +210,7 @@ namespace RVX
         {
             return RHIFormat::R8_UNORM;
         }
-        /** Exact independent blend ABI shared by mesh and particle contributors. */
+        /** Exact independent blend ABI shared by all contributors. */
         static RHIBlendState BuildWeightedBlendedOITAccumulationBlendState();
         float GetDepthClearValue() const { return GetDepthClearValue(m_config.reverseZ); }
 
@@ -439,7 +439,7 @@ namespace RVX
         static constexpr uint32 DefaultLitLocalShadowAtlasBinding = MaterialPipelineLayout::DefaultLitLocalShadowAtlasBinding;
         /**
          * Immutable froxel-scattering/transmittance Texture3D SRV.  The
-         * texture is sampled by transparent, water, and particle raster work
+         * texture is sampled by transparent raster work
          * through the existing frame-set linear-clamp sampler at s13.
          */
         static constexpr uint32 DefaultLitFroxelVolumetricLightingBinding = MaterialPipelineLayout::DefaultLitFroxelVolumetricLightingBinding;

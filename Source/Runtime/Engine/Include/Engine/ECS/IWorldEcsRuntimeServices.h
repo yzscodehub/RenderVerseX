@@ -46,10 +46,6 @@ namespace RVX
         uint64 animationRejectedEvaluationCount = 0;
         bool resourceAnimationEvaluatorAvailable = false;
         uint32 resourceAnimationPlaybackSideTableEntryCount = 0;
-        bool featureSnapshotStoreAvailable = false;
-        uint32 particleFeatureSnapshotCount = 0;
-        uint32 waterFeatureSnapshotCount = 0;
-        uint32 featureSnapshotInstanceCount = 0;
 
         uint32 trackedModelRequestCount = 0;
         uint32 trackedEnvironmentRequestCount = 0;

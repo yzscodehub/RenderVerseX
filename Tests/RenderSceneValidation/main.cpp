@@ -637,24 +637,6 @@ namespace
         bool m_registerAssetIds = false;
     };
 
-    ParticleRenderSnapshotItem MakeParticleFeature()
-    {
-        ParticleRenderSnapshotItem particle;
-        particle.instanceId = 7;
-        particle.systemId = 7;
-        particle.header.captureSequence = 1;
-        particle.header.configurationRevision = 1;
-        particle.header.source = {
-            .sceneRuntimeId = 1,
-            .entitySlot = 7,
-            .entityGeneration = 0,
-        };
-        particle.systemAssetId = {.value = 8};
-        particle.systemName = "packet-owned-feature";
-        particle.worldBounds = AABB(Vec3{-1.0f}, Vec3{1.0f});
-        return particle;
-    }
-
     RenderPrimitiveSnapshot MakePrimitive(
         RenderResourceHandle mesh,
         RenderResourceHandle material = {},
@@ -725,7 +707,6 @@ namespace
             EXPECT_TRUE(accumulator.UpsertPrimitive(
                 std::move(primitive), true));
         }
-        EXPECT_TRUE(accumulator.UpsertParticle(MakeParticleFeature(), true));
         accumulator.UpsertSky({});
         accumulator.UpsertEnvironment({});
         EXPECT_TRUE(input.database.Apply(
@@ -1044,8 +1025,6 @@ TEST(RenderSceneValidation, AppliesTransactionallyAndOwnsPacketValues)
     EXPECT_EQ(object.material, material);
     EXPECT_EQ(Vec3(object.worldMatrix[3]), (Vec3{2, 0, 0}));
     EXPECT_EQ(object.skinningMatrices.size(), 1U);
-    EXPECT_EQ(scene.GetFeatures().particles.items[0].systemName,
-              "packet-owned-feature");
     EXPECT_EQ(scene.GetAcceptedHeader().sequence, 10U);
 }
 
@@ -2093,30 +2072,6 @@ TEST(RenderSceneValidation, FrozenPlanProofNeverTransfersToAnEditableCopy)
     EXPECT_EQ(execution.GetDrawPlan(), &original->drawPlan);
 }
 
-TEST(RenderSceneValidation, StaticFramesKeepNaturePublicationAndAdvanceOnlyFrameIdentity)
-{
-    RegistryFixture resources;
-    RenderSceneMutationAccumulator reset;
-    reset.Begin(0, true);
-    VegetationRenderSnapshotItem vegetation;
-    vegetation.componentId = 53;
-    vegetation.header.source = {.sceneRuntimeId = 1, .entitySlot = 2, .entityGeneration = 1};
-    vegetation.header.captureSequence = 1;
-    vegetation.header.configurationRevision = 1;
-    ASSERT_TRUE(reset.UpsertVegetation(vegetation, true));
-    RenderSceneDatabase database;
-    ASSERT_TRUE(database.Apply(reset.Build(1)).IsApplied());
-
-    RenderScene scene;
-    ASSERT_TRUE(ApplyPersistentStaticFrame(scene, database, resources.registry, 1).IsApplied());
-    scene.MarkAcceptedFrameRendered();
-    ASSERT_TRUE(ApplyPersistentStaticFrame(scene, database, resources.registry, 2).IsApplied());
-    ASSERT_EQ(scene.GetFeatures().vegetation.size(), 1U);
-    EXPECT_EQ(scene.GetFeatures().metadata.natureFrameSequence, 2U);
-    EXPECT_EQ(scene.GetFeatures().vegetation.front().header, vegetation.header);
-    EXPECT_EQ(scene.GetFeatures().metadata.sequence, 1U);
-}
-
 TEST(RenderSceneValidation,
      ViewLayerFilteringDoesNotMutateRetainedObjectsOrLights)
 {
@@ -2718,8 +2673,6 @@ TEST(RenderSceneValidation,
               presented.presentedScene.realizationMode);
     EXPECT_EQ(1U,
               presented.presentedScene.mutations.primitives.upsertCount);
-    EXPECT_EQ(1U,
-              presented.presentedScene.mutations.particles.upsertCount);
     EXPECT_EQ(1U, presented.presentedScene.mutations.sky.upsertCount);
     EXPECT_EQ(1U,
               presented.presentedScene.mutations.environment.upsertCount);

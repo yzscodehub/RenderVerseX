@@ -132,7 +132,6 @@ bool SceneRenderer::SetupDefaultRenderFeatures()
         ? RenderContextInternalAccess::GetSubmissionTracker(*m_renderContext)
         : nullptr;
     dependencies.shaderProgramProvider = m_shaderProgramProvider.get();
-    dependencies.featureSnapshot = m_featureSnapshot.get();
     dependencies.moduleFeatures = m_moduleFeatures;
     dependencies.shadowConfig = m_shadowPassConfig;
     dependencies.reverseZ = m_pipelineCache != nullptr &&
@@ -448,15 +447,6 @@ namespace
             default:
                 return RenderHybridRayTracingReflectionRoute::None;
         }
-    }
-
-    [[nodiscard]] const std::shared_ptr<const RenderFeatureChannelRegistry>&
-    GetBuiltinRenderFeatureChannelRegistry()
-    {
-        static const auto registry =
-            std::make_shared<const RenderFeatureChannelRegistry>(
-                CreateBuiltinRenderFeatureChannelRegistry());
-        return registry;
     }
 
     void PopulateSubmissionMeasurement(RenderPolicyDiagnostics& diagnostics)
@@ -1560,7 +1550,6 @@ void SceneRenderer::RefreshFrameDiagnostics(bool renderAttempted,
         diagnostics.transparentPreflightFailed = transparentStats.preflightFailed;
         diagnostics.transparentExecutionFailed = transparentStats.executionFailed;
     }
-    diagnostics.featureExtractionStats = m_featureExtractionStats;
     diagnostics.pointLightCount = m_localLightingStats.pointLightCount;
     diagnostics.spotLightCount = m_localLightingStats.spotLightCount;
     diagnostics.lightConstantsBufferReady = m_localLightingStats.lightConstantsBufferReady;
@@ -2279,10 +2268,6 @@ RenderFrameApplyResult SceneRenderer::FinalizeFrameApply(
         frameSettings.rayTracing.gpuTimingAdjustmentFrameCount;
     ApplyRayTracingBudgetSettings(rayTracingBudget);
 
-    m_featureSnapshot = std::make_shared<const RenderFeatureSnapshot>(
-        m_renderScene.GetFeatures());
-    const RenderFeatureSnapshotMetadata featureMetadata =
-        m_featureSnapshot->GetMetadata();
     m_viewData.modulesMayDraw = m_channels.GetChannelCount() != 0;
     m_viewData.currentWind =
         EvaluateWind(frameSettings.wind, m_renderScene.GetViewFamily().effectTime.simulationSeconds);
@@ -2296,23 +2281,6 @@ RenderFrameApplyResult SceneRenderer::FinalizeFrameApply(
     {
         m_pendingTemporalPresentationState->wind = m_viewData.currentWind;
     }
-    m_featureExtractionStats = {};
-    m_featureExtractionStats.attempted = true;
-    m_featureExtractionStats.usedProviderPath = true;
-    m_featureExtractionStats.requiresLegacyFallback = false;
-    m_featureExtractionStats.snapshotSchemaVersion =
-        featureMetadata.schemaVersion;
-    m_featureExtractionStats.snapshotSequence = featureMetadata.sequence;
-    m_featureExtractionStats.snapshotComplete = featureMetadata.complete;
-    m_featureExtractionStats.providerCount = featureMetadata.providerCount;
-    m_featureExtractionStats.skippedProviderCount =
-        featureMetadata.skippedProviderCount;
-    m_featureExtractionStats.particleItemCount =
-        featureMetadata.particleItemCount;
-    m_featureExtractionStats.waterItemCount =
-        featureMetadata.waterItemCount;
-    m_featureExtractionStats.terrainItemCount =
-        featureMetadata.terrainItemCount;
 
     const RenderEnvironmentSnapshot& environment =
         m_renderScene.GetEnvironment();
@@ -8741,14 +8709,10 @@ void SceneRenderer::BuildRenderGraph()
         // The ordinary reactive and disocclusion tests remain mandatory for
         // animated geometry, changes of view, partial source snapshots and
         // effects whose time-dependent coverage is independent of ECS writes.
-        const auto& features = *m_featureSnapshot;
         postInputs.stationaryRasterCoverage = effectiveTemporalHistory.available && !effectiveTemporalHistory.reset &&
             m_preparedSceneDraws->reusedStaticPreparation && m_viewData.previousViewProjectionValid != 0 &&
             m_viewData.viewProjectionMatrix == m_viewData.previousViewProjectionMatrix &&
-            !m_renderScene.GetSettings().rayTracing.enabled && features.metadata.complete &&
-            features.metadata.skippedProviderCount == 0 && features.particles.items.empty() &&
-            features.water.items.empty() && features.terrain.items.empty() && features.vegetation.empty() &&
-            features.rivers.empty() && !m_viewData.modulesMayDraw && !m_viewData.HasWind() &&
+            !m_renderScene.GetSettings().rayTracing.enabled && !m_viewData.modulesMayDraw && !m_viewData.HasWind() &&
             std::none_of(m_preparedSceneDraws->classification.entries.begin(),
                          m_preparedSceneDraws->classification.entries.end(),
                          [](const auto& item) { return item.skinned; });
@@ -8796,9 +8760,6 @@ void SceneRenderer::BuildRenderGraph()
     featureContext.pipeline = m_renderScene.GetSettings().pipelineRequest;
     featureContext.viewFamily =
         std::make_shared<const RenderViewFamilySnapshot>(acceptedViewFamily);
-    featureContext.snapshotInputs = RenderFeatureSnapshotView(
-        m_featureSnapshot,
-        GetBuiltinRenderFeatureChannelRegistry());
     featureContext.view = std::make_shared<const ViewData>(m_viewData);
     featureContext.channels = m_channels;
     if (featureDevice != nullptr)

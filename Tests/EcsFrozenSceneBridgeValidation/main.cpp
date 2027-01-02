@@ -26,17 +26,6 @@ using namespace RVX::SceneECS;
     return MakeFrozenSceneObjectId(sceneRuntimeId, entity, type, slot);
 }
 
-[[nodiscard]] RenderFeatureSourceIdentity MakeFeatureSource(
-    ECS::SceneRuntimeId sceneRuntimeId,
-    ECS::EntityHandle entity)
-{
-    return {
-        .sceneRuntimeId = sceneRuntimeId.GetValue(),
-        .entitySlot = entity.GetIndex(),
-        .entityGeneration = entity.GetGeneration(),
-    };
-}
-
 [[nodiscard]] RenderSceneObjectSourceIdentity MakeObjectSource(
     ECS::SceneRuntimeId sceneRuntimeId,
     ECS::EntityHandle entity)
@@ -164,77 +153,6 @@ using namespace RVX::SceneECS;
     skybox.source.contributesToLighting = false;
     skybox.skyboxWriteVersion = 53;
     snapshot.skyboxes.push_back(skybox);
-
-    FrozenSceneParticle particle;
-    particle.id = MakeId(snapshot.sceneRuntimeId,
-                         ECS::EntityHandle::Create(7, 11),
-                         FrozenSceneObjectType::Particle);
-    particle.sourceEntity = particle.id.entity;
-    particle.state.instanceId = 701;
-    particle.state.systemId = 702;
-    particle.state.systemAssetId = {.value = 401};
-    particle.payloadRevision = 61;
-    particle.state.header.captureSequence = 1;
-    particle.state.header.configurationRevision = particle.payloadRevision;
-    particle.state.header.source =
-        MakeFeatureSource(snapshot.sceneRuntimeId, particle.sourceEntity);
-    snapshot.particles.push_back(particle);
-
-    FrozenSceneWater water;
-    water.id = MakeId(snapshot.sceneRuntimeId,
-                      ECS::EntityHandle::Create(8, 12),
-                      FrozenSceneObjectType::Water);
-    water.sourceEntity = water.id.entity;
-    water.state.payloadStatus = WaterRenderSnapshotPayloadStatus::Ready;
-    water.state.componentId = 801;
-    water.state.surfaceAssetId = {.value = 501};
-    water.state.materialAssetId = {.value = 502};
-    water.state.worldBounds = AABB({-5.8f, -4.5f, -10.8f}, {5.8f, 0.5f, 10.8f});
-    water.state.size = {10.0f, 20.0f};
-    water.state.depth = 4.0f;
-    water.state.gerstnerWaves.waveCount = 1;
-    water.state.gerstnerWaves.waves[0] = {
-        .direction = {1.0f, 0.0f}, .amplitude = 0.5f,
-        .wavelength = 8.0f, .steepness = 0.5f,
-        .speed = 1.0f, .phaseOffsetRadians = 0.0f,
-    };
-    static_cast<void>(CanonicalizeWaterGerstnerWaveSet(water.state.gerstnerWaves));
-    water.state.shallowColor = {0.02f, 0.24f, 0.30f};
-    water.state.deepColor = {0.005f, 0.04f, 0.10f};
-    water.state.foamColor = {0.92f, 0.96f, 1.0f};
-    water.state.absorptionCoefficient = {0.15f, 0.06f, 0.02f};
-    water.state.transparency = 0.72f;
-    water.state.reflectionStrength = 0.65f;
-    water.state.refractionStrength = 0.08f;
-    water.state.roughness = 0.08f;
-    water.state.normalScale = 1.0f;
-    water.state.foamIntensity = 1.0f;
-    water.state.foamCrestThreshold = 0.62f;
-    water.state.reflectionEnabled = true;
-    water.state.refractionEnabled = true;
-    water.state.foamEnabled = true;
-    water.state.contentHash = water.state.ComputeContentHash();
-    water.payloadRevision = 62;
-    water.state.header.captureSequence = 1;
-    water.state.header.configurationRevision = water.payloadRevision;
-    water.state.header.source =
-        MakeFeatureSource(snapshot.sceneRuntimeId, water.sourceEntity);
-    snapshot.water.push_back(water);
-
-    FrozenSceneTerrain terrain;
-    terrain.id = MakeId(snapshot.sceneRuntimeId,
-                        ECS::EntityHandle::Create(9, 13),
-                        FrozenSceneObjectType::Terrain);
-    terrain.sourceEntity = terrain.id.entity;
-    terrain.state.componentId = 901;
-    terrain.state.heightmapAssetId = {.value = 601};
-    terrain.state.materialAssetId = {.value = 602};
-    terrain.payloadRevision = 63;
-    terrain.state.header.captureSequence = 1;
-    terrain.state.header.configurationRevision = terrain.payloadRevision;
-    terrain.state.header.source =
-        MakeFeatureSource(snapshot.sceneRuntimeId, terrain.sourceEntity);
-    snapshot.terrain.push_back(terrain);
     return snapshot;
 }
 
@@ -414,50 +332,6 @@ TEST(EcsFrozenSceneBridgeValidation, MapsFrozenValuesToOneCommonRenderPayload)
     EXPECT_EQ(skybox.skyboxWriteVersion, 53U);
     EXPECT_FLOAT_EQ(skybox.rotationRadians, 0.7f);
     EXPECT_FALSE(skybox.contributesToLighting);
-
-    ASSERT_EQ(output.particles.size(), 1U);
-    const EcsFrozenSceneParticleValue& particle = output.particles.front();
-    EXPECT_EQ(particle.id,
-              EcsFrozenSceneBridge::DeriveRenderId(snapshot.particles.front().id));
-    EXPECT_EQ(particle.state.instanceId, particle.id);
-    EXPECT_EQ(particle.state.systemId, particle.id);
-    EXPECT_EQ(particle.state.systemAssetId,
-              snapshot.particles.front().state.systemAssetId);
-    EXPECT_EQ(particle.payloadRevision, 61U);
-    EXPECT_EQ(particle.source,
-              MakeObjectSource(snapshot.sceneRuntimeId, particle.sourceEntity));
-    EXPECT_EQ(particle.state.header.source,
-              MakeFeatureSource(snapshot.sceneRuntimeId, particle.sourceEntity));
-
-    ASSERT_EQ(output.water.size(), 1U);
-    const EcsFrozenSceneWaterValue& water = output.water.front();
-    EXPECT_EQ(water.id,
-              EcsFrozenSceneBridge::DeriveRenderId(snapshot.water.front().id));
-    EXPECT_EQ(water.state.componentId, water.id);
-    EXPECT_EQ(water.state.surfaceAssetId,
-              snapshot.water.front().state.surfaceAssetId);
-    EXPECT_EQ(water.state.materialAssetId,
-              snapshot.water.front().state.materialAssetId);
-    EXPECT_EQ(water.payloadRevision, 62U);
-    EXPECT_EQ(water.source,
-              MakeObjectSource(snapshot.sceneRuntimeId, water.sourceEntity));
-    EXPECT_EQ(water.state.header.source,
-              MakeFeatureSource(snapshot.sceneRuntimeId, water.sourceEntity));
-
-    ASSERT_EQ(output.terrain.size(), 1U);
-    const EcsFrozenSceneTerrainValue& terrain = output.terrain.front();
-    EXPECT_EQ(terrain.id,
-              EcsFrozenSceneBridge::DeriveRenderId(snapshot.terrain.front().id));
-    EXPECT_EQ(terrain.state.componentId, terrain.id);
-    EXPECT_EQ(terrain.state.heightmapAssetId,
-              snapshot.terrain.front().state.heightmapAssetId);
-    EXPECT_EQ(terrain.state.materialAssetId,
-              snapshot.terrain.front().state.materialAssetId);
-    EXPECT_EQ(terrain.payloadRevision, 63U);
-    EXPECT_EQ(terrain.source,
-              MakeObjectSource(snapshot.sceneRuntimeId, terrain.sourceEntity));
-    EXPECT_EQ(terrain.state.header.source,
-              MakeFeatureSource(snapshot.sceneRuntimeId, terrain.sourceEntity));
 }
 
 TEST(EcsFrozenSceneBridgeValidation,
@@ -526,63 +400,6 @@ TEST(EcsFrozenSceneBridgeValidation,
     EXPECT_FALSE(output.renderProxies.metadata.complete);
 }
 
-TEST(EcsFrozenSceneBridgeValidation,
-     RejectsEveryFeatureChannelWithMismatchedProvenanceOrSchema)
-{
-    const auto expectReject = [](const auto& mutate)
-    {
-        FrozenSceneSnapshot snapshot = MakeCompleteSnapshot();
-        mutate(snapshot);
-        EcsFrozenSceneBridgeOutput output;
-        EcsFrozenSceneBridgeResult result;
-        EXPECT_FALSE(EcsFrozenSceneBridge{}.Build(snapshot, output, &result));
-        EXPECT_EQ(result.code, EcsFrozenSceneBridgeCode::SourceIdentityMismatch);
-        EXPECT_FALSE(output.renderProxies.metadata.complete);
-    };
-
-    expectReject([](FrozenSceneSnapshot& snapshot)
-    {
-        snapshot.particles.front().state.header.source.entitySlot++;
-    });
-    expectReject([](FrozenSceneSnapshot& snapshot)
-    {
-        snapshot.particles.front().state.header.schemaVersion++;
-    });
-    expectReject([](FrozenSceneSnapshot& snapshot)
-    {
-        snapshot.water.front().state.header.source.entityGeneration++;
-    });
-    expectReject([](FrozenSceneSnapshot& snapshot)
-    {
-        snapshot.water.front().state.header.schemaVersion++;
-    });
-    expectReject([](FrozenSceneSnapshot& snapshot)
-    {
-        snapshot.terrain.front().state.header.source.sceneRuntimeId++;
-    });
-    expectReject([](FrozenSceneSnapshot& snapshot)
-    {
-        snapshot.terrain.front().state.header.schemaVersion++;
-    });
-}
-
-TEST(EcsFrozenSceneBridgeValidation,
-     CanonicalDisabledWaterIsSuppressedBeforeRetainedSceneIdentityAssignment)
-{
-    FrozenSceneSnapshot snapshot = MakeCompleteSnapshot();
-    ASSERT_EQ(snapshot.water.size(), 1U);
-    WaterRenderSnapshotItem disabled;
-    disabled.header = snapshot.water.front().state.header;
-    ASSERT_TRUE(disabled.IsCanonicalDisabled());
-    snapshot.water.front().state = disabled;
-
-    EcsFrozenSceneBridgeOutput output;
-    EcsFrozenSceneBridgeResult result;
-    EXPECT_TRUE(EcsFrozenSceneBridge{}.Build(snapshot, output, &result));
-    EXPECT_TRUE(output.water.empty());
-    EXPECT_TRUE(output.renderProxies.metadata.complete);
-}
-
 TEST(EcsFrozenSceneBridgeValidation, RejectsCameraWithoutExplicitCutRevision)
 {
     FrozenSceneSnapshot snapshot = MakeCompleteSnapshot();
@@ -629,62 +446,6 @@ TEST(EcsFrozenSceneBridgeValidation, IdentitiesAreDeterministicAndGenerationQual
               generationChangedOutput.renderProxies.primitives[0].id.value);
     EXPECT_NE(firstOutput.materialBindings[0].id,
               generationChangedOutput.materialBindings[0].id);
-}
-
-TEST(EcsFrozenSceneBridgeValidation,
-     FeatureRenderIdsAreGenerationQualifiedWhileAssetIdsRemainSourceValues)
-{
-    FrozenSceneSnapshot snapshot = MakeCompleteSnapshot();
-    EcsFrozenSceneBridgeOutput firstOutput;
-    ASSERT_TRUE(EcsFrozenSceneBridge{}.Build(snapshot, firstOutput));
-    ASSERT_EQ(firstOutput.particles.size(), 1U);
-    ASSERT_EQ(firstOutput.water.size(), 1U);
-    ASSERT_EQ(firstOutput.terrain.size(), 1U);
-
-    const uint64 firstParticleId = firstOutput.particles.front().id;
-    const uint64 firstWaterId = firstOutput.water.front().id;
-    const uint64 firstTerrainId = firstOutput.terrain.front().id;
-    const AssetId particleAssetId = firstOutput.particles.front().state.systemAssetId;
-    const AssetId waterSurfaceAssetId = firstOutput.water.front().state.surfaceAssetId;
-    const AssetId waterMaterialAssetId = firstOutput.water.front().state.materialAssetId;
-    const AssetId terrainHeightmapAssetId =
-        firstOutput.terrain.front().state.heightmapAssetId;
-    const AssetId terrainMaterialAssetId =
-        firstOutput.terrain.front().state.materialAssetId;
-
-    snapshot.particles.front().id.entity = ECS::EntityHandle::Create(7, 99);
-    snapshot.particles.front().sourceEntity = snapshot.particles.front().id.entity;
-    snapshot.particles.front().state.header.source = MakeFeatureSource(
-        snapshot.sceneRuntimeId, snapshot.particles.front().sourceEntity);
-    snapshot.water.front().id.entity = ECS::EntityHandle::Create(8, 99);
-    snapshot.water.front().sourceEntity = snapshot.water.front().id.entity;
-    snapshot.water.front().state.header.source = MakeFeatureSource(
-        snapshot.sceneRuntimeId, snapshot.water.front().sourceEntity);
-    snapshot.terrain.front().id.entity = ECS::EntityHandle::Create(9, 99);
-    snapshot.terrain.front().sourceEntity = snapshot.terrain.front().id.entity;
-    snapshot.terrain.front().state.header.source = MakeFeatureSource(
-        snapshot.sceneRuntimeId, snapshot.terrain.front().sourceEntity);
-
-    EcsFrozenSceneBridgeOutput generationChangedOutput;
-    ASSERT_TRUE(EcsFrozenSceneBridge{}.Build(snapshot, generationChangedOutput));
-    ASSERT_EQ(generationChangedOutput.particles.size(), 1U);
-    ASSERT_EQ(generationChangedOutput.water.size(), 1U);
-    ASSERT_EQ(generationChangedOutput.terrain.size(), 1U);
-    EXPECT_NE(generationChangedOutput.particles.front().id, firstParticleId);
-    EXPECT_NE(generationChangedOutput.water.front().id, firstWaterId);
-    EXPECT_NE(generationChangedOutput.terrain.front().id, firstTerrainId);
-    EXPECT_EQ(generationChangedOutput.particles.front().state.systemId,
-              generationChangedOutput.particles.front().id);
-    EXPECT_EQ(generationChangedOutput.particles.front().state.systemAssetId,
-              particleAssetId);
-    EXPECT_EQ(generationChangedOutput.water.front().state.surfaceAssetId,
-              waterSurfaceAssetId);
-    EXPECT_EQ(generationChangedOutput.water.front().state.materialAssetId,
-              waterMaterialAssetId);
-    EXPECT_EQ(generationChangedOutput.terrain.front().state.heightmapAssetId,
-              terrainHeightmapAssetId);
-    EXPECT_EQ(generationChangedOutput.terrain.front().state.materialAssetId,
-              terrainMaterialAssetId);
 }
 
 TEST(EcsFrozenSceneBridgeValidation, DetectsInjectedIdentityCollisionAndFailsClosed)
@@ -790,7 +551,6 @@ TEST(EcsFrozenSceneBridgeValidation, ReturnedSlotStorageCarriesOnlyCurrentVisibl
     EXPECT_TRUE(output.materialBindings.empty());
     EXPECT_TRUE(output.primitiveTemporalValues.empty());
     EXPECT_TRUE(output.cameras.empty());
-    EXPECT_TRUE(output.water.empty());
     snapshot.selectedCamera = snapshot.cameras.front().id;
     EXPECT_TRUE(bridge.Build(snapshot, output));
 }
