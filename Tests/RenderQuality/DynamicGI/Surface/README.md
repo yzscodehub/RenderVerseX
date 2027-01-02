@@ -11,7 +11,7 @@ $runner = "Tests/RenderQuality/DynamicGI/Surface"
 & $py -B "$runner/controlled.py" g4-vulkan --host pair-host --backend vulkan
 ```
 
-宿主产物在 `build/G4/pair-host/result.json`，各次重跑采用新标签。宿主从现有 Release 链接输入私有替换 `DiffuseGI.cpp` 和 `SampleRunner.cpp`，固定 64 帧预滚，实验局部重编译无点灯的普通 GI 程序。对照核对程序、二进制包身份和布局，保留正式着色器目录。测量有额外读回，不能直接拿来计时。完整显示检查未通过时进程返回非零，查看 `build/G4/<标签>/result.json` 中独立的 `linearControl`、`displayMatched` 和 `rawDemandAccepted`。最近一次 [DX12 和 Vulkan 对照](../../../../ArchitectureReview/SurfaceReuse.md) 保留了 Vulkan 的显示拒绝记录。
+宿主产物在 `build/G4/pair-host/result.json`，各次重跑采用新标签。宿主从现有 Release 链接输入私有替换 `DiffuseGI.cpp` 和 `SampleRunner.cpp`，固定 64 帧预滚，实验局部重编译无点灯的普通 GI 程序。对照核对程序、二进制包身份和布局，保留正式着色器目录。测量有额外读回，不能直接拿来计时。完整显示检查未通过时进程返回非零，查看 `build/G4/<标签>/result.json` 中独立的 `linearControl`、`displayMatched` 和 `rawDemandAccepted`。历史 DX12 和 Vulkan 对照中，Vulkan 的显示检查未通过。
 
 仅在模拟 tick 118 和 119 扩展原有 u778 缓冲，64 字节头部、65,536 个 112 字节记录和末尾 4 字节控制字共 7,340,100 字节。原始 48 字节照常解码。每帧还单独读回 29,491,200 字节的 RGBA16F 照度。扩展记录绑定正式帧、模拟时钟、场景、RT 准备、实例和纹理版本及完成令牌。缓冲由既有 RenderGraph 通路清零、写入和复制。原始捕获验证目标呈现帧以及紧邻的上一帧。开启记录后，捕获零样本、溢出和身份不一致都会使这次结果不合格。
 

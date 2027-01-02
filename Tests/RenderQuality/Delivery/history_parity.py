@@ -30,9 +30,7 @@ NO_LOSS = ("transparentSkippedMaterialBindingCount", "transparentSkippedResource
 
 
 def registered_hash(path, ledger, verification_id):
-    features = [f for f in ledger["features"] if f["id"] == "gfx-24"]
-    require(len(features) == 1, "Missing or duplicate gfx-24 feature")
-    evidence = [e for e in features[0]["evidence"] if e["verificationId"] == verification_id]
+    evidence = [e for e in ledger["evidence"] if e["verificationId"] == verification_id]
     require(len(evidence) == 1, f"Expected a single registered {verification_id}")
     record = evidence[0]
     expect(record, result="passed", exitCode=0)
@@ -313,7 +311,7 @@ def verdict(pairs, staged_counts):
 
 def collect(prefix, path, staged_counts=False):
     require(re.fullmatch("[A-Za-z0-9-]+", prefix) and prefix != "delivery01", "Invalid comparison prefix")
-    ledger = parse(checked_bytes(ROOT / "feature_list.json"))
+    ledger = matrix.load_index(ROOT)
     baseline, matrix_hash = registered_matrix(path, ledger)
     build = Path(baseline["build"])
     host = build / "Samples/RenderVerseSamples/Release/RenderVerseSamplesCooked.exe"

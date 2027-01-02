@@ -59,7 +59,7 @@ class PairTests(unittest.TestCase):
                                     expectedArtifact=path.relative_to(pair.scene.ROOT).as_posix())
                         proof = dict(verificationId=run, command=task["command"], result="passed", exitCode=0,
                                      artifact=task["expectedArtifact"], artifactSha256="a"*64)
-                        ledger = dict(features=[dict(id="gfx-24", verification=[task], evidence=[proof])])
+                        ledger = dict(verification=[task], evidence=[proof])
                         with patch.object(pair, "checked_bytes") as read, self.assertRaises(ValueError):
                             pair.read_run(ledger, prefix, role, api, {})
                         read.assert_not_called()
@@ -130,7 +130,7 @@ class PairTests(unittest.TestCase):
         path = pair.LAB/(label+".err")
         proof = dict(verificationId=label, command="x", result="failed", exitCode=1, artifactSha256="a"*64,
                      artifact=path.relative_to(pair.scene.ROOT).as_posix())
-        ledger = dict(features=[dict(id="gfx-24", verification=[task], evidence=[proof])])
+        ledger = dict(verification=[task], evidence=[proof])
         with patch.object(pair, "checked_bytes", return_value=b"abc") as read:
             pair.receipt(ledger,label,"x",path,failed=True)
             read.assert_called_once_with(path,"a"*64)

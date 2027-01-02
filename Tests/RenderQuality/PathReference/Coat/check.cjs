@@ -5,7 +5,7 @@ const {chromium}=require(require.resolve('playwright',{paths:[process.cwd(),
     path.join(require('node:os').homedir(),'.cache/codex-runtimes/codex-primary-runtime/dependencies/node')]}));
 const tag=process.argv[2];
 assert.match(tag,/^[a-z][a-z0-9-]{0,30}$/);
-const file=path.resolve('ArchitectureReview/RoomClearcoat.html');
+const file=path.resolve('build/RoomClearcoat.html');
 const hash=p=>createHash('sha256').update(fs.readFileSync(p)).digest('hex');
 const out=path.resolve('build/Reference',tag);
 const receipt=JSON.parse(fs.readFileSync('build/Reference/coat-display/result.json','utf8'));

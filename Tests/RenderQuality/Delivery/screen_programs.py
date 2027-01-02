@@ -5,7 +5,7 @@ from pathlib import Path
 import re
 import struct
 
-from matrix import checked_bytes, checksum, digest, expect, parse, require
+from matrix import load_index, checked_bytes, checksum, digest, expect, parse, require
 from probe_shader_pair import FIXTURES, ROOT, inspect, load
 
 
@@ -150,7 +150,7 @@ def compare_programs(before,after,variant="screen"):
 def collect(before,after,result,variant="screen"):
     if variant=="adaptive":
         require(before==ADAPTIVE_REFERENCE,"Adaptive comparison requires the gi56seal input archive")
-    ledger = parse(checked_bytes(ROOT/"feature_list.json"))
+    ledger = load_index(ROOT)
     archive,source=load(before,ledger)
     release,target=load(after,ledger)
     host="Samples/RenderVerseSamples/Release/RenderVerseSamplesCooked.exe"

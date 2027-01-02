@@ -26,9 +26,8 @@ PINS = ("reportSha256", "launchSha256", "logSha256", "nativeSha256", "imageSha25
 
 
 def registered(ledger, label, path, command):
-    feature, = (f for f in ledger["features"] if f["id"] == "gfx-24")
-    task, = (t for t in feature["verification"] if t["id"] == label)
-    evidence, = (e for e in feature["evidence"] if e["verificationId"] == label)
+    task, = (t for t in ledger["verification"] if t["id"] == label)
+    evidence, = (e for e in ledger["evidence"] if e["verificationId"] == label)
     relative = path.relative_to(scene.ROOT).as_posix()
     expect(task, command=command, expectedArtifact=relative, required=True)
     expect(evidence, command=command, artifact=relative)
@@ -410,7 +409,7 @@ def coverage(frames):
 def collect(result):
     prefix = result["prefix"]
     require(re.fullmatch("[A-Za-z0-9][A-Za-z0-9-]*", prefix), "Invalid prefix")
-    ledger = parse(checked_bytes(scene.ROOT/"feature_list.json"))
+    ledger = matrix.load_index(scene.ROOT)
     host = product(prefix, ledger)
     hero, pin, refs, cameras = references(prefix, ledger, host)
     result.update(**host, heroSha256=pin, sourceCommit=hero["sourceCommit"], cameras=cameras, catalogs=hero["catalogs"])

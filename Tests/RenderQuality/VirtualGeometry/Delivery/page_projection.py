@@ -354,7 +354,7 @@ def registered_launch(joint, ledger, prefix, nick, role, api, frozen, entry, rec
     joint.expect(checked, schema="RVX.JointSceneLaunch.v1", prefix=prefix, runId=key, role=role, backend=api,
                  scene=SCENES[nick][0], host=frozen["host"], commit=frozen["commit"])
     check_window(checked["frames"], role == "joint")
-    proof, = [p for p in joint.active(ledger)["evidence"] if p["verificationId"] == key]
+    proof, = [p for p in ledger["evidence"] if p["verificationId"] == key]
     pin = joint.checksum(proof["artifactSha256"], key)
     joint.checked_bytes(path, pin)
     return checked, pin
@@ -401,7 +401,7 @@ def collect(joint, ledger, prefix):
             "Missing, overlapping or duplicate capture")
     pins = {}
     for key in ("vg61b-pages", joint.preparation_label(prefix), prefix+"-input-archive", "gallery56d-input-archive"):
-        proof, = [p for p in joint.active(ledger)["evidence"] if p["verificationId"] == key]
+        proof, = [p for p in ledger["evidence"] if p["verificationId"] == key]
         pins[key] = joint.checksum(proof["artifactSha256"], key)
         joint.checked_bytes(joint.ROOT/proof["artifact"], pins[key])
     return dict(product=identity, inputHashes=pins, assets=assets, records=launches, launches=len(launches), frames=24)
@@ -422,12 +422,10 @@ def main():
     fields = ["--prefix", args.prefix, "--output", relative]
     command = (f"& '{Path(sys.executable).as_posix()}' -B -X utf8 "
                "Tests/RenderQuality/VirtualGeometry/Delivery/page_projection.py " + " ".join(fields))
-    ledger_bytes = joint.checked_bytes(joint.ROOT/"feature_list.json")
-    ledger = joint.parse(ledger_bytes)
-    feature = joint.active(ledger)
-    task, = [t for t in feature["verification"] if t["id"] == key]
+    ledger_bytes, ledger = joint.matrix.read_index(joint.ROOT)
+    task, = [t for t in ledger["verification"] if t["id"] == key]
     joint.expect(task, required=True, command=command, expectedArtifact=relative)
-    require(sys.argv[1:] == fields and not any(e["verificationId"] == key for e in feature["evidence"]),
+    require(sys.argv[1:] == fields and not any(e["verificationId"] == key for e in ledger["evidence"]),
             "Unexpected invocation or reused receipt")
     result = dict(schema="RVX.PageProjection.v1", prefix=args.prefix, ledgerSha256=sha(ledger_bytes),
                   passed=False, evidenceComplete=False, errors=[], visualApproval=False,

@@ -76,9 +76,8 @@ $suiteLabel = "suite.gfx24-performance-calibration"
 $evidencePath = Join-Path $buildPath (
     "Tests/Gfx24PerformanceCalibration/Release/" +
     "DX12DeferredHigh/performance.json")
-$pointerPath = Join-Path $repoRoot (
-    ".agent-harness/receipts/" +
-    "RequiredSuite.suite.gfx24-performance-calibration.latest.json")
+$pointerRelativePath = Get-BuildTruthReceiptRelativePath -FileName "RequiredSuite.$suiteLabel.latest.json"
+$pointerPath = Join-Path $repoRoot $pointerRelativePath
 $requiredSuiteReport = Join-Path $buildPath (
     "BuildTruth/RequiredSuite.suite.gfx24-performance-calibration.json")
 $runner = Join-Path $PSScriptRoot "run_required_suite.ps1"
@@ -119,13 +118,47 @@ for ($ordinal = 1; $ordinal -le $RunCount; ++$ordinal)
     }
 
     $report = Get-Content -LiteralPath $evidencePath -Raw | ConvertFrom-Json
+    Assert-BuildTruthExistingPathAncestors -Root $repoRoot -Path $pointerPath
     $pointer = Get-Content -LiteralPath $pointerPath -Raw | ConvertFrom-Json
-    $receiptPath = Resolve-BuildTruthContainedPath -Root $repoRoot -Path ([string]$pointer.immutableReceiptPath)
-    $receipt = Get-Content -LiteralPath $receiptPath -Raw | ConvertFrom-Json
-    if ([string]$report.runId -ne [string]$pointer.runId -or
-        [string]$receipt.runId -ne [string]$report.runId)
+    if ([string]$pointer.schema -cne "RVX.Verification.ImmutableReceiptPointer" -or
+        $pointer.schemaVersion -ne 1 -or
+        [string]$pointer.receiptKind -cne "RequiredSuite" -or
+        [string]$pointer.runId -cnotmatch "^[0-9a-f]{32}$" -or
+        [string]$pointer.immutableReceiptSha256 -cnotmatch "^[0-9a-f]{64}$" -or
+        [string]$report.runId -cne [string]$pointer.runId)
     {
-        throw "Run id mismatch in calibration run $ordinal"
+        throw "Invalid RequiredSuite pointer for calibration run $ordinal"
+    }
+    $receiptRelativePath = Get-BuildTruthReceiptRelativePath -FileName "RequiredSuite.$($pointer.runId).json"
+    if ([string]$pointer.immutableReceiptPath -cne $receiptRelativePath)
+    {
+        throw "Unexpected RequiredSuite receipt path in calibration run $ordinal"
+    }
+    $receiptPath = Resolve-BuildTruthContainedPath -Root $repoRoot -Path $receiptRelativePath
+    Assert-BuildTruthExistingPathAncestors -Root $repoRoot -Path $receiptPath
+    # Use one read for both hashing and parsing so a replacement between them
+    # cannot validate different content.
+    $receiptBytes = [IO.File]::ReadAllBytes($receiptPath)
+    $sha256 = [Security.Cryptography.SHA256]::Create()
+    try
+    {
+        $receiptHash = ([BitConverter]::ToString($sha256.ComputeHash($receiptBytes))).Replace("-", "").ToLowerInvariant()
+    }
+    finally
+    {
+        $sha256.Dispose()
+    }
+    if ($receiptHash -cne [string]$pointer.immutableReceiptSha256)
+    {
+        throw "RequiredSuite receipt hash mismatch in run $ordinal"
+    }
+    $receipt = [Text.Encoding]::UTF8.GetString($receiptBytes) | ConvertFrom-Json
+    if ([string]$receipt.schema -cne "RVX.Verification.RequiredSuiteReceipt" -or
+        $receipt.schemaVersion -ne 3 -or
+        [string]$receipt.runId -cne [string]$report.runId -or
+        [string]$receipt.immutableReceiptPath -cne $receiptRelativePath)
+    {
+        throw "Invalid RequiredSuite receipt for calibration run $ordinal"
     }
     if ([string]$report.sourceCommit -ne [string]$receipt.source.commit -or
         [string]$report.preset -ne $TestPreset)
@@ -139,11 +172,6 @@ for ($ordinal = 1; $ordinal -le $RunCount; ++$ordinal)
     elseif ($sourceCommit -ne [string]$report.sourceCommit)
     {
         throw "Source commit changed between calibration runs"
-    }
-    $receiptHash = (Get-FileHash -LiteralPath $receiptPath -Algorithm SHA256).Hash.ToLowerInvariant()
-    if ($receiptHash -ne ([string]$pointer.immutableReceiptSha256).ToLowerInvariant())
-    {
-        throw "RequiredSuite receipt hash mismatch in run $ordinal"
     }
     $reportHash = (Get-FileHash -LiteralPath $evidencePath -Algorithm SHA256).Hash.ToLowerInvariant()
     $boundArtifact = @($receipt.semanticArtifacts) | Where-Object {
@@ -176,8 +204,7 @@ for ($ordinal = 1; $ordinal -le $RunCount; ++$ordinal)
     New-Item -ItemType Directory -Path $runPath | Out-Null
     Copy-Item -LiteralPath $evidencePath -Destination (
         Join-Path $runPath "performance.json")
-    Copy-Item -LiteralPath $receiptPath -Destination (
-        Join-Path $runPath "required-suite-receipt.json")
+    [IO.File]::WriteAllBytes((Join-Path $runPath "required-suite-receipt.json"), $receiptBytes)
     Copy-Item -LiteralPath $requiredSuiteReport -Destination (
         Join-Path $runPath "required-suite-report.json")
     $runDirectories.Add($runPath)

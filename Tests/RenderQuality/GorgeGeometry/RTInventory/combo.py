@@ -4,6 +4,10 @@ from pathlib import Path
 import re
 import sys
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "Scripts"))
+from render_evidence import load_index
+
+
 import numpy as np
 
 HERE = Path(__file__).resolve().parent
@@ -156,7 +160,7 @@ def main(tag,host,archive):
     try:
         src,exe,shaders,pins = live.inputs(host,location,False,companion=companion,joint=True)
         src.budget = BUDGET
-        feature = next(f for f in read(ROOT/"feature_list.json")["features"] if f["id"]=="gfx-24")
+        feature = load_index(ROOT)
         receipt = next(e for e in feature["evidence"] if e["verificationId"]=="gorge-pack-run")
         require(receipt["result"]=="passed" and ROOT/receipt["artifact"]==native.PACK and
                 digest(native.PACK)==receipt["artifactSha256"], "Unbound offline address proof")

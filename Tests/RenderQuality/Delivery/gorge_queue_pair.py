@@ -8,7 +8,7 @@ import gorge_graphics_control as queue
 import gorge_inputs as inputs
 import gorge_sampling as audit
 import scene_transport as scene
-from matrix import checked_bytes, digest, expect, parse, require
+from matrix import load_index, checked_bytes, digest, expect, parse, require
 from scene_outliers import HOME
 
 
@@ -38,11 +38,10 @@ def read(feature, prefix, arm):
 
 def compare(prefix,report):
     require(re.fullmatch("[A-Za-z0-9-]+",prefix),"Invalid run label")
-    ledger=parse(checked_bytes(scene.ROOT/"feature_list.json"))
-    feature,=[f for f in ledger["features"] if f["id"]=="gfx-24"]
+    ledger=load_index(scene.ROOT)
     controls={}
     for arm in ("shared","both"):
-        report["sources"][arm],controls[arm]=read(feature,prefix,arm)
+        report["sources"][arm],controls[arm]=read(ledger,prefix,arm)
     a,b=controls["shared"],controls["both"]
     require(a["product"]==b["product"],"Changed camera or native assets")
     left,right=a["graphics"],b["graphics"]

@@ -253,9 +253,8 @@ def run(prefix,api,arm,output):
     name = f"{prefix}-graphics-{arm}-{api}"
     root = output.absolute()
     require(root==HOME/name and root.parent.resolve(strict=True)==HOME and not root.exists(),"Expected a new control directory")
-    ledger = parse(checked_bytes(scene.ROOT/"feature_list.json"))
-    feature, = [f for f in ledger["features"] if f["id"]=="gfx-24"]
-    task, = [t for t in feature["verification"] if t["id"]==name]
+    ledger = matrix.load_index(scene.ROOT)
+    task, = [t for t in ledger["verification"] if t["id"]==name]
     expect(task,required=True,expectedArtifact=(root/"receipt.json").relative_to(scene.ROOT).as_posix())
     require(task["command"].endswith(f"gorge_graphics_control.py --prefix {prefix} --backend {api} "
                                      f"--arm {arm} --output build/RVXBatch01/{name}"),"Unexpected registered launch")

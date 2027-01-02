@@ -119,7 +119,7 @@ class OutlierEvidence(unittest.TestCase):
         task = dict(id="test", required=True, expectedArtifact=artifact, command="check")
         evidence = dict(verificationId="test", artifact=artifact, artifactSha256=analysis.digest(b"{}"),
                         command="check", exitCode=0, result="passed")
-        ledger = dict(features=[dict(id="gfx-24", verification=[task], evidence=[evidence])])
+        ledger = dict(verification=[task], evidence=[evidence])
         with patch.object(Path, "resolve", lambda p, **kwargs:p), patch.object(Path,"read_bytes",return_value=b"{}"):
             self.assertEqual(analysis.registered(path, ledger, "test")[0], {})
             for key, value in (("command", "other"), ("artifactSha256", "1"*64), ("result", "failed"),

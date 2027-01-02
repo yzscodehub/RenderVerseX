@@ -19,7 +19,7 @@ BATCH = Path("build/RVXBatch01")
 MATRIX = BATCH / "matrix.json"
 BUILD = Path("build/win_x64_release")
 PREFIX = "delivery01"
-PAGE = Path("ArchitectureReview/RenderingBaseline.html")
+PAGE = Path("build/RenderingBaseline.html")
 TEMPLATE = HERE / "view.html.in"
 SCENES = {"authored-living-room": "灰白客厅", "roadside-station": "北线车间",
           "rainfall-gorge": "雨落峡谷", "bistro-showcase": "暮色餐馆"}
@@ -28,8 +28,7 @@ PROFILES = ("realtime", "cinematic")
 
 
 def registered(raw):
-    ledger = parse(checked_bytes(ROOT / "feature_list.json"))
-    feature, = [f for f in ledger["features"] if f["id"] == "gfx-24"]
+    feature = audit.load_index(ROOT)
     plan, = [v for v in feature["verification"] if v["id"] == "delivery-matrix"]
     entry, = [v for v in feature["evidence"] if v["verificationId"] == plan["id"]]
     expect(plan, expectedArtifact=MATRIX.as_posix(), required=True)

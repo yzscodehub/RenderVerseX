@@ -140,9 +140,8 @@ def compare(a,b):
 
 
 def ledger_entry(ledger, name):
-    feature, = [f for f in ledger["features"] if f["id"] == "gfx-24"]
-    plan, = [p for p in feature["verification"] if p["id"] == name]
-    record, = [e for e in feature["evidence"] if e["verificationId"] == name]
+    plan, = [p for p in ledger["verification"] if p["id"] == name]
+    record, = [e for e in ledger["evidence"] if e["verificationId"] == name]
     expect(record, command=plan["command"])
     return record
 
@@ -238,7 +237,7 @@ def collect(before, after, north):
     # Keep the lexical components, including any symlink, for checked_bytes.
     # Only anchor the relative CLI arguments to the caller's directory.
     before, after, north = (path.absolute() for path in (before, after, north))
-    ledger = parse(checked_bytes(ROOT / "feature_list.json"))
+    ledger = matrix.load_index(ROOT)
     baseline, pin = history.registered_matrix(BATCH / "matrix.json", ledger)
     previous, first_proof = read_report(before, "scene-full-short", ledger, baseline, pin)
     current, second_proof = read_report(after, "scene-storage-short", ledger, baseline, pin)

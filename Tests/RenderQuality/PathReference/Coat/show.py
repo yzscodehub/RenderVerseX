@@ -11,7 +11,7 @@ from compare import LUMA
 from report import png
 
 HERE=Path(__file__).resolve().parent
-OUTPUT=ROOT/"ArchitectureReview/RoomClearcoat.html"
+OUTPUT=ROOT/"build/RoomClearcoat.html"
 
 
 def main(tag):

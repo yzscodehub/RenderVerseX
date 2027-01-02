@@ -13,7 +13,7 @@ import numpy as np
 import scene_page_inputs as pages
 import parent_geometry as parents
 import rt_parts
-from matrix import checked_bytes, digest, expect, parse, require
+from matrix import load_index, checked_bytes, digest, expect, parse, require
 from scene_outliers import registered
 
 
@@ -358,7 +358,7 @@ def build_model(root, item, old, package, asset):
 
 def collect(result, path, root):
     result["pythonSourceSha256"] = dependencies()
-    ledger = parse(checked_bytes(ROOT/"feature_list.json"))
+    ledger = load_index(ROOT)
     doc, pin, original, archive = source(path, ledger)
     result.update(inputPath=pages.relative(INPUT), inputSha256=pin, pagesPath=pages.relative(SOURCE),
                   pagesSha256=doc["inputSha256"], archiveSha256=doc["archiveSha256"],

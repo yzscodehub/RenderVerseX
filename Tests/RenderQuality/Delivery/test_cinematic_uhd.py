@@ -124,7 +124,7 @@ class UHDTests(unittest.TestCase):
         pin = audit.digest(b"{}")
         evidence = dict(verificationId=RUN, result="passed", exitCode=0, command=cmd, artifact=expected,
                         artifactSha256=pin)
-        ledger = dict(features=[dict(id="gfx-24", verification=[task], evidence=[evidence])])
+        ledger = dict(verification=[task], evidence=[evidence])
         with patch.object(audit, "checked_bytes", return_value=b"{}") as read:
             self.assertEqual(audit.registered(ledger, RUN, path, cmd), ({}, pin))
             read.assert_called_once_with(path, pin)

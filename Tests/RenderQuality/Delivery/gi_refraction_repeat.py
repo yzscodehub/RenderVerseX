@@ -8,7 +8,7 @@ import re
 import numpy as np
 
 import gi_post_repeat as post
-from matrix import checked_bytes, checksum, digest, expect, parse, require
+from matrix import load_index, checked_bytes, checksum, digest, expect, parse, require
 import scene_transport as scene
 
 
@@ -247,7 +247,7 @@ def summarize(frames):
 def collect(result):
     prefix = result["prefix"]
     require(re.fullmatch("[A-Za-z0-9][A-Za-z0-9-]*", prefix) and result["count"] == 6, "Expected six runs")
-    ledger = parse(checked_bytes(scene.ROOT/"feature_list.json"))
+    ledger = load_index(scene.ROOT)
     host = post.capture.first.product(prefix, "vulkan", ledger)
     result.update(archiveSha256=host["archiveSha256"], executableSha256=host["executableSha256"])
     data = [read(prefix, i, ledger, host) for i in range(1, 7)]

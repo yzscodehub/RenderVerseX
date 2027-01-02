@@ -10,7 +10,7 @@ import analyze
 from analyze import HOME, ROOT, SEEDS, MODES, bound, destination, digest, require, verify, write_json
 
 HERE = Path(__file__).resolve().parent
-PAGE = ROOT/"ArchitectureReview/RoomHybrid.html"
+PAGE = ROOT/"build/RoomHybrid.html"
 TEMPLATE = HERE/"view.html.in"
 ARMS = (*MODES,"stable")
 FOCUS = ("leftGloss","rightGloss")

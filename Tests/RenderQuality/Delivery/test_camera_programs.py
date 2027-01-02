@@ -113,7 +113,7 @@ class ProgramTests(unittest.TestCase):
                     command=python+f"gi_velocity_repeat.py --prefix a --count 6 --output {path}")
         record = dict(verificationId="a-velocity", result="failed", exitCode=1, command=task["command"],
                       artifact=path, artifactSha256="a"*64)
-        ledger = dict(features=[dict(id="gfx-24", verification=[owner, task], evidence=[record])])
+        ledger = dict(verification=[owner, task], evidence=[record])
         doc = dict(schema="RVX.GorgeVelocityRepeat.v1", prefix="a", count=6, pairFrames=45, backend="vulkan",
                    passed=False, evidenceComplete=True, errors=[], diagnosticOnly=True, visualApproval=False,
                    performanceQualification=False, observations=[{}]*6, comparisons=[dict(passed=False)]*15)

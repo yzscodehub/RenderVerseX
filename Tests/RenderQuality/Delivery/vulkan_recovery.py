@@ -148,7 +148,7 @@ def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--output",type=Path,required=True)
     output = cli.parse_args().output
-    ledger = parse(checked_bytes(scene.ROOT/"feature_list.json"))
+    ledger = matrix.load_index(scene.ROOT)
     result = dict(schema="RVX.VulkanGorgeRecovery.v1",passed=False,evidenceComplete=False,errors=[],
                   performanceQualification=False,visualApproval=False)
     try:

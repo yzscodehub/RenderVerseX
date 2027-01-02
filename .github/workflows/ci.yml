@@ -70,6 +70,15 @@ jobs:
         with:
           name: architecture-linux
           path: build/linux_x64_debug/BuildTruth
+      - name: Upload verification receipts
+        if: ${{ always() && (success() || hashFiles('build/Verification/BuildTruth.*.json', 'build/Verification/RequiredSuite.*.json') != '') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: architecture-linux-verification
+          path: |
+            build/Verification/BuildTruth.*.json
+            build/Verification/RequiredSuite.*.json
+          if-no-files-found: error
 
   windows-debug:
     name: Windows Debug
@@ -126,6 +135,15 @@ jobs:
             build/win_x64_pr_debug/Tests/VisualArtifacts
             build/win_x64_pr_debug/Tests/SampleReports
             build/win_x64_pr_debug/Tests/StartupTimelines
+      - name: Upload verification receipts
+        if: ${{ always() && (success() || hashFiles('build/Verification/BuildTruth.*.json', 'build/Verification/RequiredSuite.*.json') != '') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-truth-windows-debug-verification
+          path: |
+            build/Verification/BuildTruth.*.json
+            build/Verification/RequiredSuite.*.json
+          if-no-files-found: error
 
   linux-debug:
     name: Linux Debug
@@ -199,6 +217,15 @@ jobs:
             build/linux_x64_pr_debug/Tests/VisualArtifacts
             build/linux_x64_pr_debug/Tests/SampleReports
             build/linux_x64_pr_debug/Tests/StartupTimelines
+      - name: Upload verification receipts
+        if: ${{ always() && (success() || hashFiles('build/Verification/BuildTruth.*.json', 'build/Verification/RequiredSuite.*.json') != '') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-truth-linux-debug-verification
+          path: |
+            build/Verification/BuildTruth.*.json
+            build/Verification/RequiredSuite.*.json
+          if-no-files-found: error
 
   linux-tsan:
     name: Linux TSAN
@@ -243,6 +270,15 @@ jobs:
         with:
           name: linux-tsan
           path: build/linux_x64_tsan/BuildTruth
+      - name: Upload verification receipts
+        if: ${{ always() && (success() || hashFiles('build/Verification/BuildTruth.*.json', 'build/Verification/RequiredSuite.*.json') != '') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-tsan-verification
+          path: |
+            build/Verification/BuildTruth.*.json
+            build/Verification/RequiredSuite.*.json
+          if-no-files-found: error
 
   macos-arm64:
     name: macOS ARM64
@@ -299,6 +335,15 @@ jobs:
             build/mac_arm64_pr_debug/Tests/VisualArtifacts
             build/mac_arm64_pr_debug/Tests/SampleReports
             build/mac_arm64_pr_debug/Tests/StartupTimelines
+      - name: Upload verification receipts
+        if: ${{ always() && (success() || hashFiles('build/Verification/BuildTruth.*.json', 'build/Verification/RequiredSuite.*.json') != '') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-truth-macos-arm64-debug-verification
+          path: |
+            build/Verification/BuildTruth.*.json
+            build/Verification/RequiredSuite.*.json
+          if-no-files-found: error
 
   shipping:
     name: Shipping (${{ matrix.platform }})
@@ -385,6 +430,15 @@ jobs:
           path: |
             build/*shipping_release/BuildTruth
             build/*shipping_release/Tests/Shipping/ShippingFixtures
+          if-no-files-found: error
+      - name: Upload verification receipts
+        if: ${{ always() && (success() || hashFiles('build/Verification/BuildTruth.*.json', 'build/Verification/RequiredSuite.*.json') != '') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: shipping-${{ matrix.platform }}-verification
+          path: |
+            build/Verification/BuildTruth.*.json
+            build/Verification/RequiredSuite.*.json
           if-no-files-found: error
 
   raster-correctness:
@@ -490,6 +544,15 @@ jobs:
             ${{ matrix.build_dir }}/BuildTruth
             ${{ matrix.build_dir }}/Tests/Gfx24RasterCorrectness
           if-no-files-found: error
+      - name: Upload verification receipts
+        if: ${{ always() && (success() || hashFiles('build/Verification/BuildTruth.*.json', 'build/Verification/RequiredSuite.*.json') != '') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: gfx24-raster-${{ matrix.platform }}-verification
+          path: |
+            build/Verification/BuildTruth.*.json
+            build/Verification/RequiredSuite.*.json
+          if-no-files-found: error
 
   windows-gfx24-hardware:
     name: Windows DX12 GFX24 Performance and DXR
@@ -572,7 +635,15 @@ jobs:
             build/gfx24_perf_calibration/BuildTruth
             build/win_x64_gfx24_hardware_rt_release/BuildTruth
             build/win_x64_gfx24_hardware_rt_release/Tests/HybridRayTracingValidation/dx12-hybrid-ray-tracing-evidence.json
-            .agent-harness/receipts/RequiredSuite.*.json
+          if-no-files-found: error
+      - name: Upload verification receipts
+        if: ${{ always() && (success() || hashFiles('build/Verification/BuildTruth.*.json', 'build/Verification/RequiredSuite.*.json') != '') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: gfx24-hardware-dx12-verification
+          path: |
+            build/Verification/BuildTruth.*.json
+            build/Verification/RequiredSuite.*.json
           if-no-files-found: error
 
   linux-gfx24-vulkan-rt:
@@ -640,7 +711,15 @@ jobs:
             build/linux_x64_gfx24_hardware_rt_release/BuildTruth
             build/linux_x64_gfx24_hardware_rt_release/Tests/VulkanRayTracingValidation/vulkan-ray-tracing-evidence.json
             build/linux_x64_gfx24_hardware_rt_release/Tests/HybridRayTracingValidation/vulkan-hybrid-ray-tracing-evidence.json
-            .agent-harness/receipts/RequiredSuite.*.json
+          if-no-files-found: error
+      - name: Upload verification receipts
+        if: ${{ always() && (success() || hashFiles('build/Verification/BuildTruth.*.json', 'build/Verification/RequiredSuite.*.json') != '') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: gfx24-hardware-vulkan-verification
+          path: |
+            build/Verification/BuildTruth.*.json
+            build/Verification/RequiredSuite.*.json
           if-no-files-found: error
 
   raster-cross-backend:

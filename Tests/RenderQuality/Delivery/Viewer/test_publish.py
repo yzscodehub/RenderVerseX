@@ -13,7 +13,6 @@ import publish as p
 
 def fixture(root):
     (root / p.BATCH).mkdir(parents=True)
-    (root / p.PAGE).parent.mkdir()
     path = root / "synthetic.ppm"
     path.write_bytes(p.audit.HEADER + b"\x0a\x20\x00\x00\xff\x80" * (2560 * 720))
     sha = p.digest(path.read_bytes())
@@ -41,8 +40,9 @@ def fixture(root):
                 expectedArtifact=p.MATRIX.as_posix(), required=True)
     entry = dict(verificationId=plan["id"], command=plan["command"], artifact=plan["expectedArtifact"],
                  result="passed", exitCode=0, artifactSha256=p.digest(raw))
-    feature = dict(id="gfx-24", verification=[plan], evidence=[entry])
-    (root / "feature_list.json").write_text(json.dumps(dict(features=[feature])), encoding="utf-8")
+    feature = dict(schema="RVX.RenderEvidence", schemaVersion=1, verification=[plan], evidence=[entry])
+    (root / "build/Verification").mkdir(parents=True)
+    (root / "build/Verification/RenderEvidence.json").write_text(json.dumps(feature), encoding="utf-8")
     return data
 
 
@@ -67,12 +67,12 @@ class ViewerTest(unittest.TestCase):
                 p.verified(p.MATRIX)
 
     def test_evidence_is_mandatory(self):
-        ledger = self.root / "feature_list.json"
+        ledger = self.root / "build/Verification/RenderEvidence.json"
         original = p.parse(ledger.read_bytes())
         for mismatch in (dict(exitCode=1), dict(command="other"), dict(result="failed"),
                          dict(artifact="elsewhere"), dict(artifactSha256="f"*64), dict(verificationId="other")):
             changed = deepcopy(original)
-            changed["features"][0]["evidence"][0].update(mismatch)
+            changed["evidence"][0].update(mismatch)
             ledger.write_text(json.dumps(changed), encoding="utf-8")
             with self.subTest(mismatch=mismatch), self.assertRaises(ValueError):
                 p.verified(p.MATRIX)

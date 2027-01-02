@@ -266,7 +266,7 @@ def main():
                   performanceQualification=False, visualApproval=False, jointGeometry=False, queueMode="GraphicsOnly",
                   evidenceComplete=False, passed=False, errors=[])
     try:
-        collect(report, parse(checked_bytes(scene.ROOT/"feature_list.json")))
+        collect(report, matrix.load_index(scene.ROOT))
     except ERRORS as exc:
         report["errors"].append(f"{type(exc).__name__}: {exc}")
     matrix.write_output(args.output, report)

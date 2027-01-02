@@ -94,7 +94,7 @@ class Retry(unittest.TestCase):
 
     def ledger(self):
         report.evidence.receipts.cache_clear()
-        write(self.root/"feature_list.json",dict(features=[dict(id="gfx-24",evidence=self.records+self.receipts)]))
+        write(self.root/"build/Verification/RenderEvidence.json",dict(schema="RVX.RenderEvidence",schemaVersion=1,verification=[],evidence=self.records+self.receipts))
 
     def replace_result(self,index,**changes):
         path=self.root/self.records[index]["artifact"]

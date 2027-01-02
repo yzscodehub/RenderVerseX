@@ -8,7 +8,7 @@ const {chromium} = require(require.resolve('playwright', {paths: [process.cwd(),
   path.join(require('node:os').homedir(),'.cache/codex-runtimes/codex-primary-runtime/dependencies/node')]}));
 const tag=process.argv[2];
 assert.ok(tag && /^[a-z][a-z0-9-]{0,30}$/.test(tag));
-const entry=path.resolve('ArchitectureReview/RoomRetrace.html');
+const entry=path.resolve('build/RoomRetrace.html');
 const root=path.resolve('build/G3',tag);
 const sha=file=>createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 const result=path.resolve('build/G3/contact-proof/result.json');

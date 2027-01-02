@@ -12,7 +12,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
-# Follow init.ps1 on Windows hosts where the first pwsh shim starts 5.1.
+# Some Windows pwsh shims start Windows PowerShell 5.1.
 if ($PSVersionTable.PSVersion.Major -lt 7) {
     $forward = @('-NoProfile','-File',$PSCommandPath,'-RunId',$RunId,'-Backend',$Backend,
                  '-Lights',$Lights,'-Samples',"$Samples",'-Seed',"$Seed")

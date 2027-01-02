@@ -5,7 +5,7 @@ from pathlib import Path
 import re
 
 import gorge_sampling as audit
-from matrix import checked_bytes, expect, parse, require, uint
+from matrix import load_index, checked_bytes, expect, parse, require, uint
 import scene_transport as scene
 
 
@@ -175,7 +175,7 @@ def pair_inputs(replays):
 
 
 def collect(result):
-    ledger = parse(checked_bytes(scene.ROOT/"feature_list.json"))
+    ledger = load_index(scene.ROOT)
     product = result["product"] = audit.product()
     seed = uint(product["fixedTime"],"deterministicSeed",bits=32,minimum=1)
     runs,replays = result["observations"],result["replays"]

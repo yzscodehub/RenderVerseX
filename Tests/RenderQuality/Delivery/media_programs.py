@@ -155,7 +155,7 @@ def allowed_delta(before, after, old_reflections, new_reflections):
 def bound_index(ledger, label):
     name = label+"-input-archive"
     index = LAB/(label+"-inputs/index.json")
-    item, = (row for row in display.joint_reader().active(ledger)["verification"] if row["id"]==name)
+    item, = (row for row in ledger["verification"] if row["id"]==name)
     expect(item, required=True, expectedArtifact=index.relative_to(scene.ROOT).as_posix(),
            command=(f"& '{Path(sys.executable).as_posix()}' -B -X utf8 Tests/RenderQuality/Delivery/transport_cost.py "
                     f"--prefix {label} --archive --output build/RVXBatch01/{label}-inputs/index.json"))
@@ -188,7 +188,7 @@ def check(ledger):
 def final_reference(ledger, inventories):
     joint = display.joint_reader()
     path = LAB/(LABEL+".json")
-    item, = (row for row in joint.active(ledger)["verification"] if row["id"]==LABEL)
+    item, = (row for row in ledger["verification"] if row["id"]==LABEL)
     expect(item, command=COMMAND, expectedArtifact=path.relative_to(scene.ROOT).as_posix(), required=True)
     require(set(inventories)==set(APIS), "Both installed programs are required")
     proof = joint.load_evidence(ledger,LABEL,path)
@@ -224,7 +224,7 @@ def main():
     args = cli.parse_args()
     require(args.output.absolute()==LAB/(LABEL+".json"), "Unregistered output")
     try:
-        report = check(parse(checked_bytes(scene.ROOT/"feature_list.json")))
+        report = check(matrix.load_index(scene.ROOT))
     except (OSError, ValueError, KeyError, IndexError, TypeError, RuntimeError, OverflowError, struct.error) as exc:
         report = dict(passed=False,evidenceComplete=False,errors=[f"{type(exc).__name__}: {exc}"])
     matrix.write_output(args.output,report)

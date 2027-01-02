@@ -10,12 +10,12 @@ import numpy as np
 from PIL import Image
 
 import gorge_sampling as audit
-from matrix import checked_bytes, digest, expect, parse, require
+from matrix import load_index, checked_bytes, digest, expect, parse, require
 from scene_transport import APIS, ROOT
 
 
 HOME = ROOT/"build/RVXBatch01"
-OUTPUT = ROOT/"ArchitectureReview/SceneSampling.html"
+OUTPUT = ROOT/"build/SceneSampling.html"
 SIZE = (2560,1440)
 DISPLAY = ("full","alpha","shared","both")
 PAIRS = (("full","shared"),("alpha","both"),("full","alpha"),("shared","both"))
@@ -159,10 +159,9 @@ def main():
     require(HOME.resolve(strict=True) == HOME and args.output.absolute() == OUTPUT and
             OUTPUT.parent.resolve(strict=True) == OUTPUT.parent, "Unexpected viewer path")
     require(not folder.exists() and not OUTPUT.exists(), "Viewer already exists")
-    ledger = parse(checked_bytes(ROOT/"feature_list.json"))
-    feature, = (f for f in ledger["features"] if f["id"] == "gfx-24")
+    ledger = load_index(ROOT)
     pins, captures, pngs = {}, {}, {}
-    observations = {api:collect(prefix,api,feature,ledger,pins,captures,pngs) for api in APIS}
+    observations = {api:collect(prefix,api,ledger,ledger,pins,captures,pngs) for api in APIS}
     require(len(pngs) == 24 and len(captures) == 36 and len(pins) == 14,"Incomplete export")
     manifest = dict(schema="RVX.GorgeViewer.v1",width=SIZE[0],height=SIZE[1],prefix=prefix,
                     reports=pins,captures=captures)

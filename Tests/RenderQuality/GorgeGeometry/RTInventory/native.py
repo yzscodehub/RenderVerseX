@@ -5,6 +5,11 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "Scripts"))
+from render_evidence import load_index
+
 import re
 import subprocess
 
@@ -246,7 +251,7 @@ def main(tag,host,view):
             set(build["objects"])=={Path(x[0]).stem for x in builder.SOURCES},"Wrong private host")
     commit=gorge.revision()
     shaders,library=shader_inputs(True)
-    ledger=next(v for v in read(ROOT/"feature_list.json")["features"] if v["id"]=="gfx-24")
+    ledger = load_index(ROOT)
     anchor=next(v for v in ledger["evidence"] if v["verificationId"]=="gorge-pack-run")
     require(anchor["result"]=="passed" and ROOT/anchor["artifact"]==PACK and
             digest(PACK)==anchor["artifactSha256"],"Changed offline address plan")

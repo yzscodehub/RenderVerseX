@@ -92,8 +92,7 @@ def pilot_row(study, item, sample):
 def pilot(run, name, api, ledger, context):
     root, stem = scene.CAPTURES / run, name + "-deferred"
     study, pin = audit.registered(root / "study.json", ledger, run)
-    feature, = (f for f in ledger["features"] if f["id"] == "gfx-24")
-    task, = (v for v in feature["verification"] if v["id"] == run)
+    task, = (v for v in ledger["verification"] if v["id"] == run)
     expect(task, command=f"& ./Samples/RenderVerseSamples/Tools/CaptureRealScenes.ps1 -RunId {run} "
            f"-BuildDir build/win_x64_release -Preset win_x64_release -Configuration Release -Backend {api} "
            f"-Scenes {name} -ShowcaseProfile realtime -Pipelines deferred -RenderPath direct -View hero "
@@ -153,7 +152,7 @@ def pilot(run, name, api, ledger, context):
 def collect(result):
     prefix, api = result["prefix"], result["backend"]
     require(re.fullmatch("[A-Za-z0-9][A-Za-z0-9-]*", prefix), "Invalid capture prefix")
-    ledger = parse(checked_bytes(scene.ROOT / "feature_list.json"))
+    ledger = matrix.load_index(scene.ROOT)
     context = result["product"] = gather.first.product(prefix, api, ledger)
     runs = result["observations"]
     for tag, name in [*PILOTS.items(), ("window", audit.NAME)]:

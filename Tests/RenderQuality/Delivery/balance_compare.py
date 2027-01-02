@@ -14,7 +14,7 @@ import gi_density_reference as density
 import gi_energy as energy
 import gi_stages as stages
 import gorge_sampling as audit
-from matrix import checked_bytes, expect, parse, require
+from matrix import load_index, checked_bytes, expect, parse, require
 import scene_transport as scene
 import screen_programs as programs
 import station_repeat as repeat
@@ -103,7 +103,7 @@ def sensitivity(prefix, name, ledger, product, left, right, comparable):
 
 
 def collect(result):
-    ledger = parse(checked_bytes(scene.ROOT/"feature_list.json"))
+    ledger = load_index(scene.ROOT)
     require(result["before"] != result["after"], "Identical audit prefixes")
     left, right = (strata.reproduce(result[k], ledger) for k in ("before", "after"))
     a, b = result["inputs"] = [left[0], right[0]]

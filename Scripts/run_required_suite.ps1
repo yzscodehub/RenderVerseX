@@ -235,9 +235,9 @@ function Publish-RequiredSuiteImmutableReceipt
             "Scripts/BuildTruth/ValidationProcessEnvironment.psm1",
             "Scripts/BuildTruth/BuildTruthV3.psm1"
         )
-    $receiptPath = ".agent-harness/receipts/RequiredSuite.$RunId.json"
+    $receiptPath = Get-BuildTruthReceiptRelativePath -FileName "RequiredSuite.$RunId.json"
     $receipt = [ordered]@{
-        schema = "RVX.AgentHarness.RequiredSuiteReceipt"
+        schema = "RVX.Verification.RequiredSuiteReceipt"
         schemaVersion = 3
         runId = $RunId
         immutableReceiptPath = $receiptPath
@@ -307,6 +307,7 @@ $null = Resolve-BuildTruthContainedPath `
     -AllowMissing
 
 $suiteToken = Get-RequiredSuiteToken -Label $RequiredLabel
+Assert-BuildTruthBuildPathOutsideReceiptDirectory -RepositoryRoot $repoRoot -BuildPath $buildPath
 if ([string]::IsNullOrWhiteSpace($suiteToken))
 {
     throw "RequiredLabel does not produce a valid report token"
@@ -641,6 +642,11 @@ try
         -Name "working-diff-hygiene" `
         -FailureCategory "DiffHygiene" `
         -Action { git -c "safe.directory=$gitSafeDirectory" -C $repoRoot diff --check }
+    Invoke-RequiredSuiteNativeCommand `
+        -Commands $commands `
+        -Name "staged-diff-hygiene" `
+        -FailureCategory "DiffHygiene" `
+        -Action { git -c "safe.directory=$gitSafeDirectory" -C $repoRoot diff --cached --check }
 
     $status = "passed"
 }

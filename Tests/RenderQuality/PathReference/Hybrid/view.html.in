@@ -44,7 +44,7 @@ select,button{font-size:13px;padding:6px}.pair select{max-width:38vw}.readouts d
 aside{gap:5px}aside nav{order:3;flex-basis:100%;justify-content:center}.guide:before{width:28px;height:28px;line-height:26px}}
 </style>
 <main>
-<header><span class="brand">RENDERVERSEX　 /　 P1.2</span><nav><a href="RoomReference.html">同源参考</a>　<a href="RoomHybrid.md">实验记录</a></nav></header>
+<header><span class="brand">RENDERVERSEX　 /　 P1.2</span><nav><a href="../Tests/RenderQuality/PathReference/run.py">同源参考脚本</a>　<a href="../Tests/RenderQuality/PathReference/Hybrid/publish.py">报告生成脚本</a></nav></header>
 <div class="head"><h1>客厅 · 混合反射</h1><nav>
 <select aria-label="后端" id="api"><option value="dx">DX12</option><option value="vk">Vulkan</option></select>
 <select aria-label="种子" id="seed"><option>2603</option><option>2617</option></select>

@@ -6,7 +6,7 @@ import re
 
 import gorge_retrace
 import pack_equivalence as optical
-from matrix import checked_bytes, digest, expect, parse, require, uint
+from matrix import load_index, checked_bytes, digest, expect, parse, require, uint
 import scene_transport as scene
 
 
@@ -29,13 +29,12 @@ def labels(prefix):
 
 def registered(ledger, prefix, api):
     require(re.fullmatch("[A-Za-z0-9][A-Za-z0-9-]*", prefix) and api in scene.APIS, "Invalid study label")
-    feature, = (f for f in ledger["features"] if f["id"] == "gfx-24")
     label = f"{prefix}-compare-{api}"
     proof = f"{prefix}-proof-{api}"
     path = f"build/RVXBatch01/{label}.json"
-    task, = (v for v in feature["verification"] if v["id"] == label)
-    owner, = (v for v in feature["verification"] if v["id"] == proof)
-    record, = (v for v in feature["evidence"] if v["verificationId"] == label)
+    task, = (v for v in ledger["verification"] if v["id"] == label)
+    owner, = (v for v in ledger["verification"] if v["id"] == proof)
+    record, = (v for v in ledger["evidence"] if v["verificationId"] == label)
     interpreter = re.match(r"^& '[^']+' -B -X utf8 ", owner["command"])
     require(interpreter, "Missing registered interpreter")
     python = interpreter[0]+"Tests/RenderQuality/Delivery/"
@@ -201,7 +200,7 @@ def summarize(shots):
 
 
 def collect(result):
-    ledger = parse(checked_bytes(scene.ROOT/"feature_list.json"))
+    ledger = load_index(scene.ROOT)
     prefix, api = result["prefix"], result["backend"]
     report, receipt = replay(ledger, prefix, api)
     result.update(optical=receipt, opticalSummary=report["summary"], isolation=report["isolation"])

@@ -15,7 +15,7 @@ import gi_cold_control as cold
 import gi_density_reference as density
 import gi_energy as energy
 import gorge_sampling as audit
-from matrix import checked_bytes, digest, expect, parse, require
+from matrix import load_index, checked_bytes, digest, expect, parse, require
 import probe_strata
 import scene_transport as scene
 import station_repeat as repeat
@@ -125,10 +125,9 @@ def compare_arm(name, arm, old, new):
 
 def replay_density(ledger, left, right, label=AFTER+"-density"):
     require(re.fullmatch(re.escape(AFTER)+r"-density(?:-r[1-9][0-9]*)?", label), "Invalid density replay identity")
-    feature, = (f for f in ledger["features"] if f["id"] == "gfx-24")
     path = f"build/RVXBatch01/{label}.json"
-    task, = (v for v in feature["verification"] if v["id"] == label)
-    record, = (v for v in feature["evidence"] if v["verificationId"] == label)
+    task, = (v for v in ledger["verification"] if v["id"] == label)
+    record, = (v for v in ledger["evidence"] if v["verificationId"] == label)
     expect(task, required=True, expectedArtifact=path)
     require(task["command"].endswith(f" Tests/RenderQuality/Delivery/gi_density_reference.py --before {BEFORE} "
             f"--after {AFTER} --output {path}"), "Wrong density command")
@@ -179,7 +178,7 @@ def compare_shot(name, left, right, dense, isolation):
 
 def collect(result):
     expect(result, before=BEFORE, after=AFTER, backend="dx12")
-    ledger = parse(checked_bytes(scene.ROOT/"feature_list.json"))
+    ledger = load_index(scene.ROOT)
     left, right = (strata.reproduce(p, ledger) for p in (BEFORE,AFTER))
     a,b = result["inputs"] = [left[0], right[0]]
     archives = [cold.programs.load(p,ledger) for p in (BEFORE,AFTER)]

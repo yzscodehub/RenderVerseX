@@ -397,7 +397,7 @@ def collect(result):
 def _collect(result, cases):
     prefix = result["prefix"]
     require(re.fullmatch("[A-Za-z0-9][A-Za-z0-9-]*", prefix), "Invalid benchmark prefix")
-    ledger = parse(checked_bytes(scene.ROOT/"feature_list.json"))
+    ledger = matrix.load_index(scene.ROOT)
     host = uhd.product(prefix, ledger)
     import gallery_identity as identity
     baseline, pin = identity.selected(ledger,prefix)

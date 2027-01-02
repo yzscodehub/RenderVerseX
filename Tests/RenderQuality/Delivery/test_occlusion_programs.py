@@ -114,7 +114,7 @@ class Programs(unittest.TestCase):
                     command=python+f"gi_velocity_repeat.py --prefix a --count 6 --output {path}")
         record = dict(verificationId=task["id"], command=task["command"], artifact=path,
                       artifactSha256="a"*64, result="failed", exitCode=1)
-        ledger = dict(features=[dict(id="gfx-24", verification=[owner, task], evidence=[record])])
+        ledger = dict(verification=[owner, task], evidence=[record])
         doc = dict(schema="RVX.GorgeVelocityRepeat.v1", prefix="a", backend="vulkan", count=6, pairFrames=45,
                    errors=[], passed=False, diagnosticOnly=True, evidenceComplete=True, visualApproval=False,
                    performanceQualification=False, observations=[{}]*6, comparisons=[dict(passed=False)]*15)
@@ -189,8 +189,8 @@ class Bilateral(unittest.TestCase):
         dest = "build/RVXBatch01/horizon56c-programs.json"
         command = py+f"occlusion_programs.py --before {old} --after {new} --step bilateral --output {dest}"
         owner = dict(id=new+"-programs", required=True, expectedArtifact=dest, command=command)
-        feature = dict(id="gfx-24", verification=[owner], evidence=[])
-        ledger = dict(features=[feature])
+        feature = dict(verification=[owner], evidence=[])
+        ledger = feature
         for prefix in (old, new):
             path = f"build/RVXBatch01/{prefix}-velocity.json"
             task = dict(id=prefix+"-velocity", required=True, expectedArtifact=path,

@@ -1,6 +1,11 @@
 """Compare complete GPU rebasing against reuse of completed immutable packed buffers."""
 import argparse
 from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "Scripts"))
+from render_evidence import load_index
+
 import re
 
 import combo
@@ -60,7 +65,7 @@ def setup(host,archive):
     require(all(p.resolve(strict=True)==p for p in (location,companion,HOME/host)),"Redirected joint inputs")
     src,exe,shaders,pins=live.inputs(host,location,False,companion=companion,joint=True)
     src.budget=BUDGET
-    feature=next(f for f in read(ROOT/"feature_list.json")["features"] if f["id"]=="gfx-24")
+    feature = load_index(ROOT)
     proof=next(e for e in feature["evidence"] if e["verificationId"]=="gorge-pack-run")
     require(proof["result"]=="passed" and ROOT/proof["artifact"]==native.PACK and
             digest(native.PACK)==proof["artifactSha256"],"Missing validated address source")

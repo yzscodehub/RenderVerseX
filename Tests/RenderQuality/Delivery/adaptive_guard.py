@@ -11,7 +11,7 @@ import adaptive_capture as capture
 import adaptive_pairs as pairs
 import gorge_first_hit as first
 import gorge_sampling as audit
-from matrix import checked_bytes, digest, expect, parse, require
+from matrix import load_index, checked_bytes, digest, expect, parse, require
 import scene_transport as scene
 import screen_programs as programs
 
@@ -250,7 +250,7 @@ def collect(result):
     prefixes = [result[tag] for tag in VERSIONS]
     require(prefixes[0] != prefixes[1] and all(re.fullmatch("[A-Za-z0-9][A-Za-z0-9-]*", p) for p in prefixes),
             "Need two distinct registered archives")
-    ledger = parse(checked_bytes(scene.ROOT / "feature_list.json"))
+    ledger = load_index(scene.ROOT)
     package = result["programs"] = packages(prefixes, ledger)
     for api in scene.APIS:
         group = result["backends"][api] = dict(shots={}, evidenceComplete=False, passed=False)

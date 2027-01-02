@@ -84,7 +84,7 @@ class Sampling(unittest.TestCase):
             task = dict(id=run,required=True,command=command,expectedArtifact=artifact)
             receipt = dict(verificationId=run,command=command,artifact=artifact,result="passed",exitCode=0,
                            artifactSha256=audit.digest(path.read_bytes()))
-            ledger = dict(features=[dict(id="gfx-24",verification=[task],evidence=[receipt])])
+            ledger = dict(verification=[task],evidence=[receipt])
             with patch.object(audit.scene,"CAPTURES",root), patch.object(audit.scene,"ROOT",root), \
                     patch.object(audit.history,"ROOT",root):
                 def read():

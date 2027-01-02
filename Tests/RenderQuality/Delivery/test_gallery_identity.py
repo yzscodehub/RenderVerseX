@@ -82,7 +82,7 @@ class GalleryIdentity(unittest.TestCase):
     def test_mismatched_proof_command_cannot_open_a_file(self):
         item = dict(id="label",required=True,command="command",expectedArtifact="build/id.json")
         proof = dict(verificationId="label",command="another",artifact=item["expectedArtifact"],result="passed",exitCode=0)
-        ledger = dict(features=[dict(id="gfx-24",verification=[item],evidence=[proof])])
+        ledger = dict(verification=[item],evidence=[proof])
         with patch.object(identity,"checked_bytes") as read:
             with self.assertRaises(ValueError):
                 identity.locked(ledger,"label",identity.scene.ROOT/item["expectedArtifact"],"command")

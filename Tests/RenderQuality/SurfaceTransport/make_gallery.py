@@ -6,6 +6,11 @@ from io import BytesIO
 import json
 import math
 from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "Scripts"))
+from render_evidence import load_index
+
 import xml.etree.ElementTree as ET
 
 import numpy as np
@@ -49,8 +54,7 @@ class Archive:
     def __init__(self, root):
         self.root = root.absolute()
         require(self.root.resolve(strict=True) == self.root == ROOT / "build/RVXBatch01", "Unexpected evidence root")
-        ledger = json.loads((ROOT / "feature_list.json").read_bytes())
-        feature, = [f for f in ledger["features"] if f["id"] == "gfx-24"]
+        feature = load_index(ROOT)
         self.entries = feature["evidence"]
         self.plans = feature["verification"]
         self.pins = {}

@@ -13,7 +13,7 @@ from scene_outliers import HOME, registered
 
 def collect(prefix):
     require(re.fullmatch(r"[A-Za-z0-9-]+", prefix) and prefix != "clip04", "Expected a new capture prefix")
-    ledger = parse(checked_bytes(scene.ROOT / "feature_list.json"))
+    ledger = matrix.load_index(scene.ROOT)
     baseline, base_pin = history.registered_matrix(HOME / "matrix.json", ledger)
     old, old_pin = registered(HOME / "clip04-parity.json", ledger, "clip04-parity")
     expect(old, schema="RVX.ProjectionParity.v1", prefix="clip04", passed=True, baselineSha256=base_pin,

@@ -438,9 +438,8 @@ def finish(report):
 
 def collect(prefix, report):
     require(re.fullmatch("[A-Za-z0-9][A-Za-z0-9-]*", prefix), "Invalid prefix")
-    ledger = parse(checked_bytes(scene.ROOT/"feature_list.json"))
-    feature, = (f for f in ledger["features"] if f["id"] == "gfx-24")
-    archive, info = recording.archive(prefix, ledger, feature)
+    ledger = matrix.load_index(scene.ROOT)
+    archive, info = recording.archive(prefix, ledger, ledger)
     expect(info, verification=prefix+"-input-archive")
     report["archive"] = info
     try:
@@ -462,7 +461,7 @@ def collect(prefix, report):
         for key, arm in MOTION.items():
             label = f"{prefix}-motion-{key}-{name}"
             try:
-                entry, work[key], interval = read_motion(feature, label, name, arm, archive, info)
+                entry, work[key], interval = read_motion(ledger, label, name, arm, archive, info)
                 pair[key] = entry
                 accept(entry, work[key], interval, "dx12")
                 report["intervalCount"] += entry["intervalCount"]
@@ -485,7 +484,7 @@ def collect(prefix, report):
         expect(product, archiveSha256=info["indexSha256"], executableSha256=info["programSha256"])
         for arm in PROFILE:
             try:
-                entry, work[arm], interval = read_profile(prefix, api, arm, product, ledger, feature)
+                entry, work[arm], interval = read_profile(prefix, api, arm, product, ledger, ledger)
                 group[arm] = entry
                 accept(entry, work[arm], interval, api)
                 report["profileFrameCount"] += len(work[arm])
@@ -497,7 +496,7 @@ def collect(prefix, report):
                 comparisons[left+"-to-"+right] = compare_profiles(group[left], group[right], work[left], work[right])
     matrix.validate_intervals(intervals)
     require(len(commits) == 1 and all(len(values) == 1 for values in devices.values()), "Mixed builds or devices")
-    require(recording.archive(prefix, ledger, feature)[1] == info, "Archive changed during audit")
+    require(recording.archive(prefix, ledger, ledger)[1] == info, "Archive changed during audit")
     finish(report)
 
 

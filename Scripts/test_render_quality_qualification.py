@@ -671,7 +671,7 @@ def write_performance_baseline_record(
             "runId": run["runId"],
             "immutableReceiptPath": (
                 ".agent-harness/receipts/"
-                f"RequiredSuite.receipt-{ordinal}.json"
+                f"RequiredSuite.{run['runId']}.json"
             ),
             "source": {
                 "commit": report["sourceCommit"],
@@ -764,7 +764,7 @@ def write_calibration_run(
     root.mkdir(parents=True, exist_ok=True)
     report_path = write_performance(root / "performance.json")
     report = json.loads(report_path.read_text())
-    report["runId"] = f"calibration-{ordinal}"
+    report["runId"] = f"{ordinal:032x}"
     report["preset"] = (
         "win_x64_gfx24_performance_calibration_release_run"
     )
@@ -782,12 +782,12 @@ def write_calibration_run(
     report_sha = hashlib.sha256(report_path.read_bytes()).hexdigest()
     receipt_path = root / "required-suite-receipt.json"
     write_json(receipt_path, {
-        "schema": "RVX.AgentHarness.RequiredSuiteReceipt",
+        "schema": "RVX.Verification.RequiredSuiteReceipt",
         "schemaVersion": 3,
         "runId": report["runId"],
         "immutableReceiptPath": (
-            ".agent-harness/receipts/"
-            f"RequiredSuite.calibration-{ordinal}.json"
+            "build/Verification/"
+            f"RequiredSuite.{report['runId']}.json"
         ),
         "source": {
             "commit": report["sourceCommit"],
@@ -2601,6 +2601,29 @@ class RenderQualityPerformanceBaselineTests(unittest.TestCase):
                 0,
                 approved_verified.stdout + approved_verified.stderr,
             )
+
+    def test_calibration_rejects_retired_or_mismatched_receipt_identities(self) -> None:
+        for schema, path in (
+            ("RVX.AgentHarness.RequiredSuiteReceipt",
+             ".agent-harness/receipts/RequiredSuite.{runId}.json"),
+            ("RVX.Verification.RequiredSuiteReceipt",
+             ".agent-harness/receipts/RequiredSuite.{runId}.json"),
+            ("RVX.Verification.RequiredSuiteReceipt",
+             "build/Verification/RequiredSuite.00000000000000000000000000000002.json"),
+        ):
+            with self.subTest(schema=schema, path=path), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                run = write_calibration_run(root, ordinal=1, graphics_ms=6.0)
+                report_path = run / "performance.json"
+                receipt_path = run / "required-suite-receipt.json"
+                receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+                receipt["schema"] = schema
+                receipt["immutableReceiptPath"] = path.format(runId=receipt["runId"])
+                write_json(receipt_path, receipt)
+                with self.assertRaises(performance_baseline.BaselineContractError):
+                    performance_baseline._validate_receipt(
+                        receipt_path, report_path, json.loads(report_path.read_text(encoding="utf-8"))
+                    )
 
     def test_wrong_run_count_and_budget_violation_fail_closed(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

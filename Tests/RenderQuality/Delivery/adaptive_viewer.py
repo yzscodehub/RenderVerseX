@@ -152,13 +152,12 @@ def main():
     output = HOME / (prefix+"-viewer")
     require(HOME.resolve(strict=True) == HOME and args.output.absolute() == output and not output.exists(),
             "Expected a new local viewer directory")
-    ledger = parse(checked_bytes(scene.ROOT / "feature_list.json"))
-    feature, = (f for f in ledger["features"] if f["id"] == "gfx-24")
+    ledger = matrix.load_index(scene.ROOT)
     manifest = dict(schema="RVX.AdaptiveViewer.v1", prefix=prefix, width=2560, height=1440,
                     visualApproval=False, performanceQualification=False, reports={}, frames={})
     reports = {}
     for api in scene.APIS:
-        reports[api], manifest["reports"][api] = read_report(prefix, api, feature, ledger)
+        reports[api], manifest["reports"][api] = read_report(prefix, api, ledger, ledger)
     identities = {(doc["product"]["archiveSha256"], doc["product"]["executableSha256"], state["sourceCommit"])
                   for doc in reports.values() for shot in doc["shots"].values() for state in shot["observations"].values()}
     require(len(identities) == 1, "Mixed builds or input archives")
@@ -169,7 +168,7 @@ def main():
         for api, report in reports.items():
             for shot in capture.SHOTS:
                 export_shot(folder, prefix, api, shot, report, ledger, manifest["frames"])
-            require(read_report(prefix, api, feature, ledger)[1] == manifest["reports"][api], "Changed report")
+            require(read_report(prefix, api, ledger, ledger)[1] == manifest["reports"][api], "Changed report")
         require(len(manifest["frames"]) == 30 and len(list(folder.glob("*.js"))) == 150, "Incomplete viewer")
         packed = json.dumps(manifest, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf8")
         write_file(folder / "catalog.js", b"window.RVX_ADAPTIVE=" + packed + b";\n")

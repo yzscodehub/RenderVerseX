@@ -16,7 +16,7 @@ from stage_lab import products, read, require, sha
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Delivery"))
 from history_parity import check_assets, rgb_difference
-from matrix import HEADER, check_log, expect, uint
+from matrix import load_index, HEADER, check_log, expect, uint
 
 
 def verify_evidence(path, feature):
@@ -275,7 +275,7 @@ def glass_regions(fixture, dx, vk):
 
 def check(v2,v3):
     records, results, images = {}, [], {}
-    feature, = [f for f in read(lab.ROOT/"feature_list.json")["features"] if f["id"] == "gfx-24"]
+    feature = load_index(lab.ROOT)
     for arm, folder in (("v2",v2.resolve(strict=True)),("v3",v3.resolve(strict=True))):
         verify_evidence(folder/"stage.json", feature)
         record, viewer = verify_stage(folder,arm)

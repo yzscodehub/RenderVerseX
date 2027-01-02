@@ -6,7 +6,7 @@ const {createHash} = require('node:crypto');
 const {pathToFileURL} = require('node:url');
 const {chromium} = require('playwright');
 
-const source = path.resolve('ArchitectureReview/SceneLighting.html');
+const source = path.resolve('build/SceneLighting.html');
 const out = path.resolve(process.argv[2]);
 const root = path.resolve('build/RVXBatch01');
 const assets = path.join(root, 'scene-light-gallery');

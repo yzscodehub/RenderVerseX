@@ -256,16 +256,15 @@ def compare(before,after,left,right):
 
 def collect(prefix,report):
     require(re.fullmatch("[A-Za-z0-9][A-Za-z0-9-]*",prefix),"Invalid study prefix")
-    ledger = parse(checked_bytes(scene.ROOT/"feature_list.json"))
-    feature, = [f for f in ledger["features"] if f["id"]=="gfx-24"]
+    ledger = matrix.load_index(scene.ROOT)
     workloads,intervals = {},{}
     for generation,archive_name in (("before","sample05x"),("after",prefix)):
-        root,info = archive(archive_name,ledger,feature)
+        root,info = archive(archive_name,ledger,ledger)
         report["generations"][generation] = info
         for name in SCENES:
             label = f"{prefix}-{generation}-{name}"
             try:
-                entry,work,interval = read_run(ledger,feature,label,name,root,info)
+                entry,work,interval = read_run(ledger,ledger,label,name,root,info)
                 report["runs"][label] = entry
                 workloads[label] = work
                 intervals[label] = interval

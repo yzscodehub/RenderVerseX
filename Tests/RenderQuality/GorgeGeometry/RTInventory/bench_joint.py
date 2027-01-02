@@ -1,6 +1,11 @@
 """DX12 Gorge benchmark. Five conditions in forward and reverse order."""
 import argparse
 from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "Scripts"))
+from render_evidence import load_index
+
 import re
 
 import retention
@@ -59,7 +64,7 @@ def setup(host,archive,proof,commit,result):
     for path in (Path(__file__),Path(combo.__file__),Path(retention.__file__),Path(combo.native.__file__)):
         path = path.resolve()
         pins.setdefault(path,digest(path))
-    ledger = next(f for f in read(ROOT/"feature_list.json")["features"] if f["id"]=="gfx-24")
+    ledger = load_index(ROOT)
     plan = receipt(ledger["evidence"],"gorge-pack-run",pins)
     require(plan["schema"]==combo.native.ASSET_SCHEMA and plan["passed"],"Invalid packed source")
     shared = {p:v for p,v in pins.items() if p in (location,companion,live.STOCK,combo.native.PACK)

@@ -182,7 +182,7 @@ class GeometryEvidenceTests(unittest.TestCase):
         executable=Path(sys.executable).as_posix()
         command=f"& '{executable}' -B -X utf8 Tests/RenderQuality/VirtualGeometry/Delivery/joint_run.py "+" ".join(fields)
         spec=dict(id=key,required=True,command=command,expectedArtifact=fields[-1])
-        db={"features":[dict(id="gfx-24",verification=[spec])]}
+        db=dict(verification=[spec])
         self.assertEqual(j.registered_task(db,"vg64a","prepare",actual=fields),key)
         for k in ("214","239","gallery56d"):
             with self.assertRaises(ValueError):

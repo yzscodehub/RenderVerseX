@@ -11,7 +11,7 @@ import filter_compare
 import gi_energy
 import gi_stages
 import gorge_sampling as audit
-from matrix import checked_bytes, digest, expect, parse, require
+from matrix import load_index, checked_bytes, digest, expect, parse, require
 from repeat_viewer import read_report
 import scene_transport as scene
 
@@ -71,7 +71,7 @@ def shot_data(name, shot, reference):
 
 
 def evidence():
-    ledger = parse(checked_bytes(scene.ROOT / "feature_list.json"))
+    ledger = load_index(scene.ROOT)
     pins, values, refs = {}, [], {}
     host = None
     for prefix, name, text in GROUPS:

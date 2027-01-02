@@ -285,8 +285,7 @@ def capture(response, ledger, product, nick, api, view):
     receipt_path = response.LAB / (tag + ".json")
     # replay checks task, command, resolved path, hash and exact report identity.
     # It also permits a registered, complete sample whose ACES check failed.
-    feature, = (f for f in ledger["features"] if f["id"] == "gfx-24")
-    proof, = (p for p in feature["evidence"] if p["verificationId"] == tag)
+    proof, = (p for p in ledger["evidence"] if p["verificationId"] == tag)
     receipt_hash = matrix.checksum(proof["artifactSha256"], tag)
     state = response.replay(ledger, PREFIX, nick, "reference", api, product)
     name = SCENES[nick]
@@ -322,8 +321,7 @@ def collect(prefix, blender):
 
     require(prefix == PREFIX and response.NAMES == SCENES, "Unexpected source generation or scene set")
     view, provenance = load_view(blender)
-    raw = matrix.checked_bytes(response.scene.ROOT/"feature_list.json")
-    ledger = matrix.parse(raw)
+    raw, ledger = matrix.read_index(response.scene.ROOT)
     product = response.product(ledger, prefix, live=False)
     rows = [capture(response, ledger, product, nick, api, view) for api in APIS for nick in SCENES]
     require(len({(row["backend"], row["scene"]) for row in rows}) == 8, "Incomplete display matrix")

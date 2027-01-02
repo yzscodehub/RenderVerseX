@@ -527,24 +527,23 @@ def seal_controls(result, complete, study=PACK):
 
 
 def collect(result):
-    ledger = parse(checked_bytes(scene.ROOT/"feature_list.json"))
-    feature, = (f for f in ledger["features"] if f["id"] == "gfx-24")
-    new_cohort = extended_cohort(feature)
-    restart = result["prefix"] == VIS.prefix and visibility_restarted(feature)
+    ledger = matrix.load_index(scene.ROOT)
+    new_cohort = extended_cohort(ledger)
+    restart = result["prefix"] == VIS.prefix and visibility_restarted(ledger)
     plan = schedule(result["prefix"],new_cohort=new_cohort,repeat_visibility=restart)
     result["launchPrefix"] = campaign_name(result["prefix"],new_cohort,restart)
     result["bistroProfileReadyFrames"] = 10000 if new_cohort else 2400
     study = configuration(result["prefix"])
     rounds = study.rounds
     if study.certificate:
-        result["visibilityHostBuild"] = host_build(feature)
+        result["visibilityHostBuild"] = host_build(ledger)
         result["visibilityScope"] = ("Three independent hosts. The optical certificate identifies the echoed tag "
             "and arm for its own frames only. The timed qualification build emits no certificate log or optical "
             "planes. Neither its SHA nor successful final counters establish which timed frames echoed GVS2.")
     products = {}
     for api in scene.APIS:
         products[api], result["archives"][api] = inputs(ledger,api,study)
-        result["optical"][api] = read_optical(feature,api,study)
+        result["optical"][api] = read_optical(ledger,api,study)
     work, intervals, devices, commits = {}, {}, {}, set()
     for role, mode, api, name, label in plan:
         key = f"{mode}-{name}-{api}"
@@ -552,11 +551,11 @@ def collect(result):
         product = products[api][rounds[role]]
         try:
             group["receipts"][role] = registered_timing(
-                feature,label,name,api,mode,study,new_cohort=new_cohort,repeat_visibility=restart)
+                ledger,label,name,api,mode,study,new_cohort=new_cohort,repeat_visibility=restart)
             if mode == "profile":
-                entry, rows, interval = profile(feature,label,name,api,product)
+                entry, rows, interval = profile(ledger,label,name,api,product)
             else:
-                entry, rows, interval = motion(feature,label,name,product)
+                entry, rows, interval = motion(ledger,label,name,product)
             require(entry["sourceCommit"] == result["optical"][api]["sourceCommit"], "Different optical source commit")
             entry.update(archive=rounds[role],archiveSha256=product["archiveSha256"],
                          measuredIntervalUtc=[t.isoformat() for t in interval])

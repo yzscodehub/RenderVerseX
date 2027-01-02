@@ -1,11 +1,13 @@
 """Rebuild a matched C7 control from the same Release link, then replay both arms after a driver change."""
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
+import xml.etree.ElementTree as ET
 
 import audit_velocity as audit
 import stock_color
@@ -66,8 +68,7 @@ def dlls():
 
 
 def current_fingerprint():
-    # Use the exact product inventory and mutable-control-plane exclusions
-    # used to issue the Architecture receipt. The Windows shim may be PS 5.
+    # Use the same source inventory as RequiredSuite. The Windows shim may be PS 5.
     shell = Path(os.environ["LOCALAPPDATA"])/"Microsoft/WindowsApps/pwsh.exe"
     command = """$ErrorActionPreference = 'Stop'
     Import-Module ./Scripts/BuildTruth/BuildTruthV3.psm1 -DisableNameChecking
@@ -80,27 +81,106 @@ def current_fingerprint():
 
 
 def require_snapshot(proof):
-    expected = proof["source"]["productFingerprint"]
+    source = proof["source"]
+    expected = source["fingerprintBefore"]
     actual = current_fingerprint()
-    require(all(expected[k] == actual[k] for k in ("digest", "algorithm", "fileCount")),
+    require(expected == source["fingerprintAfter"] == actual,
             "Current source differs from the Architecture receipt")
 
 
-def build(tag, folder, receipt):
-    require(receipt and re.fullmatch("[0-9a-f]{32}", receipt), "An Architecture receipt is required")
-    architecture = ROOT/f".agent-harness/receipts/Architecture.{receipt}.json"
-    proof = read(architecture)
-    commit = revision()
-    require(proof["runId"] == receipt and proof["source"]["sourceCommit"] == commit and
-            proof["request"]["preset"] == "win_x64_release" and proof["request"]["configuration"] == "Release" and
-            proof["request"]["buildDir"] == TREE.relative_to(ROOT).as_posix() and
-            proof["junit"]["outcome"]["testCaseCount"] == proof["selectedTestCount"] > 0 and
-            all(count == 0 for k, count in proof["junit"]["outcome"].items() if k != "testCaseCount"),
-            "Wrong Release build receipt")
+def read_architecture_artifact(evidence, path):
+    require(evidence.get("path") == path.relative_to(ROOT).as_posix(),
+            f"Invalid Architecture artifact identity: {path.name}")
+    require(path.resolve(strict=True) == path, f"Noncanonical Architecture artifact path: {path.name}")
+    raw = path.read_bytes()
+    require(evidence.get("sha256") == hashlib.sha256(raw).hexdigest(), f"Input changed: {path}")
+    return raw
+
+
+def validate_architecture_artifacts(proof, label):
+    report_path = TREE / "BuildTruth" / f"RequiredSuite.{label}.json"
+    junit_path = report_path.with_name(f"JUnit.{label}.xml")
+    report = json.loads(read_architecture_artifact(proof["report"], report_path))
+    junit_bytes = read_architecture_artifact(proof["junit"], junit_path)
+    source = proof["source"]
+    request = proof["request"]
+    expected = dict(
+        schema="RVX.RequiredSuite.Report", schemaVersion=1, status="passed", runId=proof["runId"],
+        sourceCommit=source["commit"], sourceFingerprintBefore=source["fingerprintBefore"],
+        sourceFingerprintAfter=source["fingerprintAfter"], selectedTests=proof["selectedTests"],
+        junitSha256=proof["junit"]["sha256"], failure=None, failureCategory=None)
+    expected.update({key: request[key] for key in (
+        "baseRef", "configurePreset", "buildPreset", "testPreset", "configuration",
+        "buildTargets", "requiredLabel", "expectedTestCount")})
+    require(all(key in report and report[key] == value for key, value in expected.items())
+            and Path(report["buildDir"]) == TREE and Path(report["junitPath"]) == junit_path,
+            "Architecture report differs from the passed Release suite receipt")
+    junit_evidence = proof["junit"]
+    require(Path(report["junit"]["path"]) == junit_path
+            and report["junit"]["sha256"] == junit_evidence["sha256"]
+            and report["junit"]["outcome"] == junit_evidence["outcome"],
+            "Architecture report has different JUnit evidence")
+
+    junit = ET.fromstring(junit_bytes)
+    cases = list(junit.iter("testcase"))
+    names = [case.get("name", "") for case in cases]
+    invalid_marks = {"failure", "error", "skipped"}
+    require(junit.tag in ("testsuite", "testsuites") and sorted(names) == sorted(proof["selectedTests"])
+            and all(not ({node.tag for node in case} & invalid_marks) and case.get("status") == "run"
+                    and any(label in item.get("value", "").split(";")
+                            for item in case.findall("properties/property[@name='cmake_labels']"))
+                    for case in cases)
+            and all(node.get(field, "0") == "0" for node in junit.iter()
+                    for field in ("failures", "errors", "disabled", "skipped")),
+            "Architecture JUnit contains a different selection or unsuccessful tests")
+
+
+def read_architecture_receipt(receipt, commit):
+    require(receipt and re.fullmatch("[0-9a-f]{32}", receipt), "An Architecture RequiredSuite run id is required")
+    relative = f"build/Verification/RequiredSuite.{receipt}.json"
+    architecture = ROOT / relative
+    require(architecture.resolve(strict=True) == architecture, "Noncanonical Architecture receipt path")
+    raw = architecture.read_bytes()
+    proof = json.loads(raw)
+    request = proof["request"]
+    label = "lane.architecture"
+    preset = "win_x64_release"
+    build_dir = TREE.relative_to(ROOT).as_posix()
+    required_request = dict(configurePreset=preset, buildPreset=preset, testPreset=preset + "_architecture",
+                            buildDir=build_dir, configuration="Release", buildTargets=["RVXValidationArchitecture"],
+                            requiredLabel=label)
+    require(proof.get("schema") == "RVX.Verification.RequiredSuiteReceipt" and proof.get("schemaVersion") == 3
+            and proof.get("immutableReceiptPath") == relative and proof.get("runId") == receipt
+            and proof.get("requiredLabel") == label and proof["source"].get("commit") == commit
+            and all(request.get(k) == v for k, v in required_request.items()),
+            "Wrong Release Architecture RequiredSuite receipt")
+
+    selected = proof["selectedTests"]
+    outcome = proof["junit"]["outcome"]
+    zero_fields = ("failureCount", "errorCount", "skippedCount", "notRunCount", "disabledSuiteCount")
+    require(isinstance(selected, list), "Invalid Architecture test selection")
+    count = len(selected)
+    expected_count = request["expectedTestCount"]
+    require(count > 0
+            and all(isinstance(name, str) and name for name in selected) and len(set(selected)) == count
+            and (expected_count is None or (type(expected_count) is int and expected_count == count))
+            and type(outcome.get("testCaseCount")) is int and outcome["testCaseCount"] == count
+            and all(type(outcome.get(k)) is int and outcome[k] == 0 for k in zero_fields),
+            "Incomplete or unsuccessful Architecture test evidence")
+
+    validate_architecture_artifacts(proof, label)
     require_snapshot(proof)
+    # Subsequent runs replace the reports. Keep the immutable receipt as the pair pin.
+    return proof["source"]["fingerprintBefore"]["digest"], {architecture: hashlib.sha256(raw).hexdigest()}
+
+
+def build(tag, folder, receipt):
+    commit = revision()
+    source_digest, receipt_pins = read_architecture_receipt(receipt, commit)
     folder.mkdir(exist_ok=False)
     shared = dlls()
-    sources = {p:digest(p) for p in [architecture, STOCK, VELOCITY, *HERE.glob("*.py"), HERE/"VelocityReadback.h"]}
+    sources = {**receipt_pins,
+               **{p:digest(p) for p in [STOCK, VELOCITY, *HERE.glob("*.py"), HERE/"VelocityReadback.h"]}}
     _, shaders = measurement.shader_inputs(True)
     sources.update(shaders)
     verify_pins(sources)
@@ -130,7 +210,7 @@ def build(tag, folder, receipt):
         directory = HOME/pair_name(tag, arm)
         exe = directory/STOCK.name
         identity = dict(stock=str(STOCK), imageSHA256=digest(exe), dlls=shared, sourceCommit=commit,
-                        sourceDigest=proof["source"]["productFingerprint"]["digest"], architectureReceipt=receipt,
+                        sourceDigest=source_digest, architectureReceipt=receipt,
                         overlay=unpooled["objects"]["ObjectVelocityPass"]["generatedSHA256"] if arm == "off" else None,
                         recordingCache=arm == "on")
         write(directory/"identity.json", identity)
@@ -138,7 +218,8 @@ def build(tag, folder, receipt):
         sources.update(bound)
     verify_pins(sources)
     require(revision() == commit and shared == dlls(), "Release inputs drifted")
-    require_snapshot(proof)
+    checked_digest, checked_pins = read_architecture_receipt(receipt, commit)
+    require(checked_digest == source_digest and checked_pins == receipt_pins, "Release Architecture evidence drifted")
     return dict(schema=SCHEMA, tag=tag, stock=sources[STOCK], receipt=receipt, commit=commit,
                 controlOverlay=unpooled["objects"]["ObjectVelocityPass"]["generatedSHA256"],
                 pins={str(p):h for p, h in sources.items()})
@@ -300,5 +381,5 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("tag")
     parser.add_argument("phase", choices=("build", "motion", "colors", "trace", "abba", "audit"))
-    parser.add_argument("--receipt")
+    parser.add_argument("--receipt", help="Release lane.architecture RequiredSuite run id for the build phase")
     main(**vars(parser.parse_args()))

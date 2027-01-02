@@ -2,6 +2,11 @@
 import argparse
 import importlib.util
 from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "Scripts"))
+from render_evidence import load_index
+
 import re
 import numpy as np
 
@@ -132,7 +137,7 @@ def audit_retry(original,tag,doc,pins):
     path=HOME/original/"result.json"
     require(path.resolve(strict=True)==path,"Redirected original measurement")
     pins[path]=digest(path)
-    feature,=[f for f in read(evidence.ROOT/"feature_list.json")["features"] if f["id"]=="gfx-24"]
+    feature = load_index(evidence.ROOT)
 
     def receipt(label,status):
         result=HOME/label/"result.json"

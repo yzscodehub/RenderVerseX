@@ -486,7 +486,7 @@ class SceneBudgetTests(unittest.TestCase):
                 row["timings"]["coverage"] = audit.coverage(timing(False)[3])
                 cases.append((row, intervals[i]))
             inventory = [Path("summary.json"), *(Path(r["artifacts"]) for r in s["runs"])]
-            with patch.object(audit, "product", return_value=host), patch.object(audit, "checked_bytes", return_value=b"{}"), \
+            with patch.object(audit, "product", return_value=host), patch.object(audit.matrix, "load_index", return_value={}), \
                  patch.object(audit.history, "registered_matrix", return_value=({"sourceCommit": "a"*40}, "pin")), \
                  patch.object(gallery_identity, "selected", return_value=(current, "pin")) as select, \
                  patch.object(audit.history, "registered_hash", return_value="d"*64) as receipt, \

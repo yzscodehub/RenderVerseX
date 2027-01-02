@@ -224,9 +224,8 @@ def compare(control, trial, left, right):
 
 def collect(prefix, report):
     require(re.fullmatch("[A-Za-z0-9][A-Za-z0-9-]*", prefix), "Invalid prefix")
-    ledger = parse(checked_bytes(scene.ROOT/"feature_list.json"))
-    feature, = (f for f in ledger["features"] if f["id"] == "gfx-24")
-    archive, info = recording.archive(prefix, ledger, feature)
+    ledger = matrix.load_index(scene.ROOT)
+    archive, info = recording.archive(prefix, ledger, ledger)
     expect(info, verification=prefix+"-input-archive")
     report["archive"] = info
     intervals = []
@@ -236,7 +235,7 @@ def collect(prefix, report):
         for arm in FLAGS:
             label = f"{prefix}-motion-{arm}-{name}"
             try:
-                entry, work[arm], interval = read_run(feature, label, name, arm, archive, info)
+                entry, work[arm], interval = read_run(ledger, label, name, arm, archive, info)
                 pair[arm] = entry
                 intervals.append(interval)
                 report["intervalCount"] += entry["intervalCount"]

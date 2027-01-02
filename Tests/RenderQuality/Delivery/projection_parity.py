@@ -19,8 +19,7 @@ HOME = ROOT / "build/RVXBatch01"
 
 
 def registered_python(ledger, label, path, arguments):
-    task, = [v for f in ledger["features"] if f["id"] == "gfx-24"
-             for v in f["verification"] if v["id"] == label]
+    task, = [v for v in ledger["verification"] if v["id"] == label]
     require(re.fullmatch(r"& '[^']+/python\.exe' -B -X utf8 Tests/RenderQuality/" + re.escape(arguments),
                          task["command"]), "Unexpected registered command: " + label)
     return budget_parity.registered(path, ledger, label, task["command"])
@@ -227,7 +226,7 @@ def compare(before, after):
 
 def collect(prefix, path, staged_counts):
     require(re.fullmatch("[a-zA-Z0-9-]+",prefix) and prefix != "delivery01", "Invalid prefix")
-    ledger = parse(checked_bytes(ROOT / "feature_list.json"))
+    ledger = matrix.load_index(ROOT)
     baseline, matrix_hash = history.registered_matrix(path,ledger)
     registered_python(ledger,"delivery-matrix",path.absolute(),
                       "Delivery/matrix.py --build build/win_x64_release --prefix delivery01 --output build/RVXBatch01/matrix.json")

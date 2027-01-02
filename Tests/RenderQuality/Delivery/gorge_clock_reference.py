@@ -34,10 +34,9 @@ def now():
 
 def context(prefix, api):
     timing.schedule(prefix,api)
-    ledger = parse(checked_bytes(scene.ROOT/"feature_list.json"))
-    feature, = [f for f in ledger["features"] if f["id"] == "gfx-24"]
-    gate,pin,_ = timing.optical_gate(prefix,api,ledger,feature)
-    return ledger,feature,gate,pin
+    ledger = matrix.load_index(scene.ROOT)
+    gate,pin,_ = timing.optical_gate(prefix,api,ledger,ledger)
+    return ledger,ledger,gate,pin
 
 
 def control_id(prefix, api, arm):

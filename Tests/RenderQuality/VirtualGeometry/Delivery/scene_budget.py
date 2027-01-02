@@ -146,9 +146,8 @@ def product(prefix, ledger):
 
 
 def registered(ledger, label, requested):
-    feature, = (f for f in ledger["features"] if f["id"] == "gfx-24")
-    task, = (t for t in feature["verification"] if t["id"] == label)
-    evidence, = (e for e in feature["evidence"] if e["verificationId"] == label)
+    task, = (t for t in ledger["verification"] if t["id"] == label)
+    evidence, = (e for e in ledger["evidence"] if e["verificationId"] == label)
     path = ROOT/label/"summary.json"
     expected = path.relative_to(scene.ROOT).as_posix()
     expect(task, required=True, command=requested, expectedArtifact=expected)
@@ -725,7 +724,7 @@ def summarize(records, intervals, cases=CASES):
 def collect(result, cases=CASES):
     prefix = result["prefix"]
     require(re.fullmatch("[a-z][a-z0-9-]{1,44}", prefix), "Invalid benchmark prefix")
-    ledger = parse(checked_bytes(scene.ROOT/"feature_list.json"))
+    ledger = matrix.load_index(scene.ROOT)
     host = product(prefix, ledger)
     baseline, pin = history.registered_matrix(uhd.BATCH/"matrix.json", ledger)
     # The legacy motion observations bind the old manifest. Only the new

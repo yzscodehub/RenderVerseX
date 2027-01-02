@@ -7,6 +7,10 @@ import shutil
 import subprocess
 import sys
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[5] / "Scripts"))
+from render_evidence import load_index
+
+
 HERE=Path(__file__).resolve().parent
 sys.path.insert(0,str(HERE.parent))
 import bench_joint as bench
@@ -156,7 +160,7 @@ def main(tag,host,cook,archive,mode,proof=None):
             src,exe,stock,pins,location=bench.setup(host,archive,"journal-route",commit,result)
         else:
             src,exe,stock,pins,location=retention.setup(host,archive)
-        entries=next(r["evidence"] for r in read(ROOT/"feature_list.json")["features"] if r["id"]=="gfx-24")
+        entries = load_index(ROOT)["evidence"]
         recipe=bench.receipt(entries,cook,pins)
         candidate=HOME/cook/"Shaders"
         require(candidate.resolve(strict=True)==candidate and recipe["passed"] and

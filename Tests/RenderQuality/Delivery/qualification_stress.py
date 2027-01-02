@@ -205,7 +205,7 @@ def main():
     output = args.output.absolute()
     label, _ = CAMPAIGNS[args.prefix]
     require(output == LAB / (label + ".json"), "Unexpected stress report location")
-    result = collect(parse(checked_bytes(scene.ROOT / "feature_list.json")), args.prefix)
+    result = collect(matrix.load_index(scene.ROOT), args.prefix)
     matrix.write_output(output, result)
     print(result["errors"] or dict(evidenceComplete=result["evidenceComplete"], passed=result["passed"]))
     return 0 if result["passed"] else 1

@@ -10,7 +10,7 @@ const tag=process.argv[2];
 assert.match(tag,/^[a-z][a-z0-9-]{0,32}$/);
 const root=path.resolve('build/N0',tag);
 const source=path.resolve('build/N0/joint-display/result.json');
-const entry=path.resolve('ArchitectureReview/GorgeJoint.html');
+const entry=path.resolve('build/GorgeJoint.html');
 const hash=file=>createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 const receipt=JSON.parse(fs.readFileSync(source,'utf8'));
 assert.ok(receipt.passed&&receipt.html===hash(entry));

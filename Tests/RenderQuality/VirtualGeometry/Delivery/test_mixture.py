@@ -112,7 +112,7 @@ class MixedTests(unittest.TestCase):
         self.assertEqual(audit.location("joint", "vulkan", prefix=prefix)[1], audit.scene.CAPTURES/key)
         self.assertEqual(audit.task(None, None, prefix=prefix)[0], "mixed09b-compare")
         task = dict(id=key, command=cmd, required=True, expectedArtifact=relative)
-        ledger = dict(features=[dict(id="gfx-24", verification=[task])])
+        ledger = dict(verification=[task])
         self.assertEqual(audit.registered(ledger, "joint", "vulkan", prefix=prefix),
                          (key, audit.scene.ROOT/relative))
         task["command"] = audit.task("joint", "vulkan")[3]
@@ -128,7 +128,7 @@ class MixedTests(unittest.TestCase):
         self.assertEqual(args[:2],["--prefix","joint09c"])
         self.assertEqual(audit.location("joint","vulkan",prefix=prefix)[1],audit.scene.CAPTURES/key)
         task = dict(id=key,command=cmd,required=True,expectedArtifact=relative)
-        ledger = dict(features=[dict(id="gfx-24",verification=[task])])
+        ledger = dict(verification=[task])
         self.assertEqual(audit.registered(ledger,"joint","vulkan",prefix=prefix),(key,audit.scene.ROOT/relative))
         task["command"] = audit.task("joint","vulkan",prefix="joint09b")[3]
         with self.assertRaises(ValueError):

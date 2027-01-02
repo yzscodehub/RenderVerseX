@@ -2074,6 +2074,40 @@ TEST_F(RenderHonestyValidationFixture, RVXCookCliWritesManifestForTextureDirecto
 #endif
 }
 
+TEST_F(RenderHonestyValidationFixture, RVXCookCliNonRecursiveSkipsNestedInvalidInput)
+{
+#ifndef RVX_COOK_EXECUTABLE_PATH
+    GTEST_SKIP() << "RVXCook executable path was not provided by CMake";
+#else
+    const fs::path dir = MakeTempDir("rvx_cook_cli_recursion");
+    const fs::path source = dir / "Source";
+    const fs::path cooked = dir / "Cooked";
+    fs::create_directories(cooked);
+    WriteBlockAlignedTestTga(source / "Top.tga", {
+        255, 32, 16, 255, 32, 255, 16, 255,
+        32, 16, 255, 255, 255, 255, 255, 255
+    });
+    WriteTextFile(source / "Nested" / "Broken.tga", "invalid image");
+
+    const std::string command =
+        QuoteCommandArgument(fs::path(RVX_COOK_EXECUTABLE_PATH)) +
+        " --source " + QuoteCommandArgument(source) +
+        " --output " + QuoteCommandArgument(cooked) + " --fail-on-errors";
+    ASSERT_EQ(std::system(WrapSystemCommand(command + " --non-recursive").c_str()), 0);
+    ASSERT_TRUE(fs::exists(cooked / "Top.rva"));
+    const fs::path manifest = cooked / "CookManifest.rvxmanifest";
+    ASSERT_TRUE(fs::exists(manifest));
+    const std::string first = ReadBinaryFile(manifest);
+    EXPECT_NE(first.find("entryCount=1"), std::string::npos);
+    EXPECT_EQ(first.find("Broken.tga"), std::string::npos);
+
+    // With recursive discovery, a failed import must not replace the published cook.
+    EXPECT_NE(std::system(WrapSystemCommand(command).c_str()), 0);
+    EXPECT_EQ(ReadBinaryFile(manifest), first);
+    fs::remove_all(dir);
+#endif
+}
+
 TEST_F(RenderHonestyValidationFixture, RVXCookCliAppliesTextureCompressionProfileRules)
 {
 #ifndef RVX_COOK_EXECUTABLE_PATH
@@ -2104,6 +2138,7 @@ TEST_F(RenderHonestyValidationFixture, RVXCookCliAppliesTextureCompressionProfil
     WriteTextFile(profilePath,
                   "RVX_COOK_PROFILE_V1\n"
                   "texture.compression=none\n"
+                  "texture.compression[Textures/F*.tga]=bc1\n"
                   "texture.compression[Textures/Foliage.tga]=bc3\n"
                   "texture.compression[Textures/Hero.tga]=bc7\n");
 

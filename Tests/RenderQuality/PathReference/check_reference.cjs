@@ -10,7 +10,7 @@ const {chromium} = require(require.resolve('playwright', {paths:[process.cwd(),
 const tag = process.argv[2];
 assert.match(tag, /^[a-z][a-z0-9-]{0,40}$/);
 const dir = path.resolve('build/Reference', tag);
-const entry = path.resolve('ArchitectureReview/RoomReference.html');
+const entry = path.resolve('build/RoomReference.html');
 const url = pathToFileURL(entry).href;
 const hash = file => createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 const keys = ['ssr','cpu','ray','diffuse','glossy','glass','error'];
@@ -36,7 +36,7 @@ async function inspect(browser, width) {
   for(const term of ['Golden','Wig42','ErfanMo77','CC BY 3.0',data.spp+' spp','深度 '+data.depth])
     assert.ok(text.includes(term), term);
   const links = await page.locator('a').evaluateAll(all => all.map(a => a.href));
-  for(const required of ['RoomReference.md','VirtualGeometryGI.md',data.evidence])
+  for(const required of ['../Tests/RenderQuality/PathReference/run.py','../Docs/build-truth.md#render-evidence',data.evidence])
     assert.ok(links.includes(local(required)), required);
   for(const href of links) assert.ok(fs.statSync(fileURLToPath(href)).isFile(), href);
   const capture = async name => {

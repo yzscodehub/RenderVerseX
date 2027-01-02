@@ -20,7 +20,7 @@ def density_run(prefix, shot, spp, ledger, product):
     name = capture.SHOTS[shot]
     root = scene.CAPTURES/key
     study, pin = audit.registered(root/"study.json", ledger, key)
-    task, = (v for f in ledger["features"] if f["id"] == "gfx-24" for v in f["verification"] if v["id"] == key)
+    task, = (v for v in ledger["verification"] if v["id"] == key)
     expect(task, command=f"& ./Samples/RenderVerseSamples/Tools/CaptureRealScenes.ps1 -RunId {key} "
            "-BuildDir build/win_x64_release -Preset win_x64_release -Configuration Release -Backend dx12 "
            f"-Scenes {name} -ShowcaseProfile realtime -Pipelines deferred -RenderPath direct "
@@ -123,7 +123,7 @@ def collect(result):
     before, after = result["before"], result["after"]
     require(before != after and all(re.fullmatch("[A-Za-z0-9][A-Za-z0-9-]*", p) for p in (before, after)),
             "Invalid variant pair")
-    ledger = parse(checked_bytes(scene.ROOT/"feature_list.json"))
+    ledger = matrix.load_index(scene.ROOT)
     host = {p: capture.first.product(p, "dx12", ledger) for p in (before, after)}
     require(host[before]["executableSha256"] == host[after]["executableSha256"], "Different executables")
     result["archives"] = {p: host[p]["archiveSha256"] for p in (before, after)}

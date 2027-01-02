@@ -10,7 +10,7 @@ import gorge_first_hit as first
 import gorge_gather as gather
 from gorge_inputs import display_delta
 import gorge_sampling as audit
-from matrix import checked_bytes, checksum, digest, expect, parse, require
+from matrix import load_index, checked_bytes, checksum, digest, expect, parse, require
 import probe_shader_pair as programs
 import radiance_capture as radiance
 import scene_transport as scene
@@ -248,7 +248,7 @@ def main():
             prefixes = (args.before, args.after)
             require(args.before != args.after and all(re.fullmatch("[A-Za-z0-9-]+", p) for p in prefixes),
                     "Need distinct registered inputs")
-            ledger = parse(checked_bytes(scene.ROOT / "feature_list.json"))
+            ledger = load_index(scene.ROOT)
             products = [first.product(p, args.backend, ledger) for p in prefixes]
             result["archives"] = [p["archiveSha256"] for p in products]
             if args.verify_original:

@@ -399,9 +399,8 @@ def factorial(rounds):
 
 def collect(prefix, api, report):
     plan = schedule(prefix,api)
-    ledger = parse(checked_bytes(scene.ROOT/"feature_list.json"))
-    feature, = [f for f in ledger["features"] if f["id"] == "gfx-24"]
-    audit,pin,when = optical_gate(prefix,api,ledger,feature)
+    ledger = matrix.load_index(scene.ROOT)
+    audit,pin,when = optical_gate(prefix,api,ledger,ledger)
     context = audit["product"]
     reference = audit["observations"]["full"]
     report.update(opticalSha256=pin,opticalRecordedAt=when.isoformat(),product=context,
@@ -412,7 +411,7 @@ def collect(prefix, api, report):
     control = None
     for n,arm,label in plan:
         try:
-            row, work = read_round(feature,api,n,arm,label,context,audit["observations"][arm])
+            row, work = read_round(ledger,api,n,arm,label,context,audit["observations"][arm])
             if control is None:
                 control = work
             delta = workload_changes(control,work)

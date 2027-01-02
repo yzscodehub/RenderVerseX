@@ -612,13 +612,13 @@ def command(argv):
 
 
 def registered(ledger,key,argv,*,fresh):
-    spec, = (v for v in joint.active(ledger)["verification"] if v["id"]==key)
+    spec, = (v for v in ledger["verification"] if v["id"]==key)
     path = LAB/(key+".json")
     expect(spec,command=command(argv),required=True,expectedArtifact=path.relative_to(BASE).as_posix())
     require(BASE/argv[-1]==path,"Wrong output")
     if fresh:
         require(sys.argv[1:]==argv and not path.exists() and path.parent.resolve(strict=True)==LAB and
-                not any(v["verificationId"]==key for v in joint.active(ledger)["evidence"]),
+                not any(v["verificationId"]==key for v in ledger["evidence"]),
                 "Run invocation or existing evidence conflict")
     return path
 
@@ -726,7 +726,7 @@ def main():
     cli.add_argument("--compare",action="store_true")
     cli.add_argument("--output",type=Path,required=True)
     opts = cli.parse_args()
-    ledger = parse(checked_bytes(BASE/"feature_list.json"))
+    ledger = matrix.load_index(BASE)
     require(Path.cwd()==BASE and re.fullmatch("ship09[a-z0-9]+",opts.batch),"Wrong task root or batch")
     batch,tag,profile,api = opts.batch,opts.tag,opts.profile,opts.backend
     site,pin,source = opts.package,opts.manifest_sha256,opts.make_id

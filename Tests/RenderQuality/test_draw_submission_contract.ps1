@@ -1,7 +1,6 @@
 # Exercise only the pure evidence checks. Never execute the native host or create a study directory.
 if ($PSVersionTable.PSVersion.Major -lt 7) {
-    # The first pwsh on PATH may redirect to Windows PowerShell. Use the
-    # same version probe as init.ps1 before parsing the comparison code.
+    # Check the actual major version before parsing the comparison code.
     foreach ($exe in @(Get-Command pwsh -CommandType Application -All -ErrorAction SilentlyContinue |
                        Select-Object -ExpandProperty Source -Unique)) {
         $major = & $exe -NoProfile -NonInteractive -Command '[Console]::Write($PSVersionTable.PSVersion.Major)' 2>$null

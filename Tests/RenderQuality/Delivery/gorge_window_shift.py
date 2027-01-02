@@ -11,7 +11,7 @@ import adaptive_capture as capture
 import adaptive_pairs
 import gi_ao_repeat as ao
 import gi_velocity_repeat as velocity
-from matrix import checked_bytes, expect, parse, require, uint
+from matrix import load_index, checked_bytes, expect, parse, require, uint
 import occlusion_programs as occlusion
 import scene_transport as scene
 import station_repeat as repeat
@@ -210,7 +210,7 @@ def collect(result):
     before, after = result["before"], result["after"]
     require(before != after and all(re.fullmatch("[A-Za-z0-9][A-Za-z0-9-]*", k) for k in (before, after)),
             "Expected two distinct capture prefixes")
-    ledger = parse(checked_bytes(scene.ROOT/"feature_list.json"))
+    ledger = load_index(scene.ROOT)
     hosts = {k:capture.first.product(k, "vulkan", ledger) for k in (before, after)}
     check_archives(*(repeat.archive_files(h) for h in hosts.values()))
     result.update(archiveSha256={k:v["archiveSha256"] for k, v in hosts.items()},

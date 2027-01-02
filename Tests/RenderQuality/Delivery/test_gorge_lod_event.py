@@ -52,7 +52,7 @@ class GorgeEventTests(unittest.TestCase):
             task = dict(id=run, command=command, required=True, expectedArtifact=artifact)
             record = dict(verificationId=run, command=command, artifact=artifact, result="passed",
                           exitCode=0, artifactSha256=event.digest(path.read_bytes()))
-            ledger = dict(features=[dict(id="gfx-24", verification=[task], evidence=[record])])
+            ledger = dict(verification=[task], evidence=[record])
             with patch.object(event.scene, "CAPTURES", root), patch.object(event.scene, "ROOT", root), \
                     patch.object(event.history, "ROOT", root):
                 self.assertEqual(event.study_for("dx12", ledger), (folder, study, record["artifactSha256"]))
@@ -61,7 +61,7 @@ class GorgeEventTests(unittest.TestCase):
                         event.study_for("dx12", ledger)
                 with patch.dict(task, command="other"), patch.dict(record, command="other"), self.assertRaises(ValueError):
                     event.study_for("dx12", ledger)
-                with patch.dict(ledger["features"][0], evidence=[record, record]), self.assertRaises(ValueError):
+                with patch.dict(ledger, evidence=[record, record]), self.assertRaises(ValueError):
                     event.study_for("dx12", ledger)
                 path.write_text("{}", encoding="utf8")
                 with self.assertRaises(ValueError):

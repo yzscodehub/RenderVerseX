@@ -42,7 +42,7 @@ class GorgeRevisit(unittest.TestCase):
             self.assertTrue(key.endswith("-gorge-lod-"+mode+"-vulkan"))
             self.assertEqual(key,revisit.lab.paths(f"{batch}-{i}","gorge-lod",mode,"vulkan")[0])
             plan = dict(id=key,command=cmd,required=True,expectedArtifact=out)
-            ledger = dict(features=[dict(id="gfx-24",verification=[plan])])
+            ledger = dict(verification=[plan])
             self.assertEqual(revisit.bind(ledger,batch,i,fresh=False),(key,revisit.ROOT/out))
             plan["command"] = cmd+" --override"
             with self.assertRaises(ValueError):

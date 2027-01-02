@@ -7,7 +7,9 @@ const tag=process.argv[2],hash=p=>createHash("sha256").update(fs.readFileSync(p)
 assert.match(tag,/^spec-[a-z0-9-]{1,31}$/);
 const root=path.resolve("build/Reference",tag),receiptFile=path.resolve("build/Reference/spec-visuals/result.json");
 const receipt=JSON.parse(fs.readFileSync(receiptFile,"utf8"));
-const ledger=JSON.parse(fs.readFileSync("feature_list.json","utf8")).features.find(v=>v.id==="gfx-24");
+const ledger = JSON.parse(fs.readFileSync("build/Verification/RenderEvidence.json","utf8"));
+assert.equal(ledger.schema, "RVX.RenderEvidence");
+assert.equal(ledger.schemaVersion, 1);
 assert.ok(ledger.evidence.some(e=>e.verificationId==="spec-visuals"&&e.result==="passed"&&e.artifactSha256===hash(receiptFile)));
 assert.ok(receipt.passed&&Object.keys(receipt.images).length===196);
 fs.mkdirSync(root);
@@ -16,7 +18,7 @@ fs.mkdirSync(root);
  const result={passed:false,script:hash(__filename),source:hash(receiptFile),views:[]};
  try{
   for(const reset of [true,false]){
-   const stem=reset?"RoomRecovery":"RoomSpecular",file=path.resolve("ArchitectureReview",stem+".html");
+   const stem=reset?"RoomRecovery":"RoomSpecular",file=path.resolve("build",stem+".html");
    assert.equal(hash(file),receipt.pages[path.basename(file)]);
    for(const width of [1440,390,320]){
     const page=await browser.newPage({viewport:{width,height:width===1440?1000:860},deviceScaleFactor:1});

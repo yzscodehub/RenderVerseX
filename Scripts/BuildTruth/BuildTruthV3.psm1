@@ -1,13 +1,6 @@
 Set-StrictMode -Version Latest
 
-$script:BuildTruthMutableControlPlanePaths = @(
-    "feature_list.json",
-    "progress.md",
-    "session-handoff.md"
-)
-$script:BuildTruthMutableControlPlanePrefixes = @(
-    ".agent-harness/receipts/"
-)
+$script:BuildTruthReceiptDirectory = "build/Verification"
 
 function New-BuildTruthFailure
 {
@@ -170,26 +163,7 @@ function Get-BuildTruthWorkingSourceFingerprint
     {
         Throw-BuildTruthFailure -Category "SourceFingerprint" -Message "Git returned invalid UTF-8 paths"
     }
-    $comparison = Get-BuildTruthPathStringComparison
-    $productPaths = @($paths | Where-Object {
-        $relativePath = ([string]$_).Replace("\", "/")
-        foreach ($mutablePath in $script:BuildTruthMutableControlPlanePaths)
-        {
-            if ([string]::Equals($relativePath, $mutablePath, $comparison))
-            {
-                return $false
-            }
-        }
-        foreach ($mutablePrefix in $script:BuildTruthMutableControlPlanePrefixes)
-        {
-            if ($relativePath.StartsWith($mutablePrefix, $comparison))
-            {
-                return $false
-            }
-        }
-        return $true
-    })
-    return Get-BuildTruthPathFingerprint -Root $Root -RelativePaths $productPaths
+    return Get-BuildTruthPathFingerprint -Root $Root -RelativePaths $paths
 }
 
 function Get-BuildTruthCTestInventory
@@ -1278,6 +1252,58 @@ function Assert-BuildTruthRunnerDigest
     }
 }
 
+function Get-BuildTruthReceiptRelativePath
+{
+    param([Parameter(Mandatory)][string]$FileName)
+
+    if ($FileName -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9_.-]*\.json\z')
+    {
+        Throw-BuildTruthFailure -Category "ReceiptPath" -Message (
+            "Receipt file name is unsafe: $FileName")
+    }
+    return "$script:BuildTruthReceiptDirectory/$FileName"
+}
+
+function Assert-BuildTruthBuildPathOutsideReceiptDirectory
+{
+    param(
+        [Parameter(Mandatory)][string]$RepositoryRoot,
+        [Parameter(Mandatory)][string]$BuildPath
+    )
+
+    $receiptDirectory = Join-Path $RepositoryRoot $script:BuildTruthReceiptDirectory
+    if ((Test-BuildTruthPathContained -Root $receiptDirectory -Candidate $BuildPath -AllowRoot) -or
+        (Test-BuildTruthPathContained -Root $BuildPath -Candidate $receiptDirectory -AllowRoot))
+    {
+        Throw-BuildTruthFailure -Category "ReceiptPath" -Message (
+            "Build directory '$BuildPath' overlaps the verification receipt directory '$receiptDirectory'")
+    }
+}
+
+function Assert-BuildTruthImmutableReceiptIdentity
+{
+    param(
+        [Parameter(Mandatory)][string]$ReceiptKind,
+        [Parameter(Mandatory)][string]$RunId,
+        [Parameter(Mandatory)][string]$RelativePath,
+        [Parameter(Mandatory)][object]$Value
+    )
+
+    $expectedSchema = "RVX.Verification.${ReceiptKind}Receipt"
+    $receiptSchema = Get-BuildTruthObjectPropertyValue -Value $Value -Name "schema"
+    $receiptSchemaVersion = Get-BuildTruthObjectPropertyValue -Value $Value -Name "schemaVersion"
+    $receiptRunId = Get-BuildTruthObjectPropertyValue -Value $Value -Name "runId"
+    $receiptIdentityPath = Get-BuildTruthObjectPropertyValue -Value $Value -Name "immutableReceiptPath"
+    if ($receiptSchema -cne $expectedSchema -or
+        $receiptSchemaVersion -notin @(2, 3) -or
+        $receiptRunId -cne $RunId -or
+        $receiptIdentityPath -cne $RelativePath)
+    {
+        Throw-BuildTruthFailure -Category "ReceiptSchema" -Message (
+            "$ReceiptKind receipt does not match its immutable schema identity")
+    }
+}
+
 function Write-BuildTruthImmutableReceipt
 {
     param(
@@ -1293,7 +1319,7 @@ function Write-BuildTruthImmutableReceipt
         Throw-BuildTruthFailure -Category "ReceiptStatus" -Message (
             "A $ReceiptKind receipt cannot be written for status '$Status'")
     }
-    if ($RunId -notmatch "^[0-9a-f]{32}$")
+    if ($RunId -cnotmatch '\A[0-9a-f]{32}\z')
     {
         Throw-BuildTruthFailure -Category "ReceiptSchema" -Message (
             "Receipt runId must be a 32-character lowercase hexadecimal value")
@@ -1302,9 +1328,9 @@ function Write-BuildTruthImmutableReceipt
     $repositoryPath = [IO.Path]::GetFullPath($RepositoryRoot).TrimEnd(
         [IO.Path]::DirectorySeparatorChar,
         [IO.Path]::AltDirectorySeparatorChar)
-    $receiptDirectory = [IO.Path]::GetFullPath((Join-Path $repositoryPath ".agent-harness/receipts"))
-    $relativeReceiptPath = ".agent-harness/receipts/$ReceiptKind.$RunId.json"
+    $relativeReceiptPath = Get-BuildTruthReceiptRelativePath -FileName "$ReceiptKind.$RunId.json"
     $receiptPath = [IO.Path]::GetFullPath((Join-Path $repositoryPath $relativeReceiptPath))
+    $receiptDirectory = Split-Path -Parent $receiptPath
     if (-not (Test-BuildTruthPathContained `
         -Root $repositoryPath `
         -Candidate $receiptPath))
@@ -1313,32 +1339,8 @@ function Write-BuildTruthImmutableReceipt
             "Receipt destination escapes the repository: $receiptPath")
     }
 
-    $expectedSchema = if ($ReceiptKind -eq "BuildTruth")
-    {
-        "RVX.AgentHarness.BuildTruthReceipt"
-    }
-    else
-    {
-        "RVX.AgentHarness.RequiredSuiteReceipt"
-    }
-    $receiptSchema = Get-BuildTruthObjectPropertyValue -Value $Value -Name "schema"
-    $receiptSchemaVersion = Get-BuildTruthObjectPropertyValue -Value $Value -Name "schemaVersion"
-    $receiptRunId = Get-BuildTruthObjectPropertyValue -Value $Value -Name "runId"
-    $receiptIdentityPath = Get-BuildTruthObjectPropertyValue `
-        -Value $Value `
-        -Name "immutableReceiptPath"
-    if ($null -eq $receiptSchema -or
-        $receiptSchema -ne $expectedSchema -or
-        $null -eq $receiptSchemaVersion -or
-        $receiptSchemaVersion -notin @(2, 3) -or
-        $null -eq $receiptRunId -or
-        $receiptRunId -ne $RunId -or
-        $null -eq $receiptIdentityPath -or
-        $receiptIdentityPath -ne $relativeReceiptPath)
-    {
-        Throw-BuildTruthFailure -Category "ReceiptSchema" -Message (
-            "$ReceiptKind receipt does not match its immutable schema identity")
-    }
+    Assert-BuildTruthImmutableReceiptIdentity -ReceiptKind $ReceiptKind -RunId $RunId `
+        -RelativePath $relativeReceiptPath -Value $Value
 
     # Validate all existing ancestors before creating anything beneath the
     # repository. Repeat after creation to reject a raced-in link/reparse
@@ -1416,18 +1418,25 @@ function Write-BuildTruthReceiptPointer
         [Parameter(Mandatory)][string]$ImmutableReceiptSha256
     )
 
-    if ($PointerFileName -notmatch "^[A-Za-z0-9][A-Za-z0-9_.-]*\.json$")
+    $expectedPointerPattern = "\A$([regex]::Escape($ReceiptKind))(?:\.[A-Za-z0-9][A-Za-z0-9_.-]*)?\.latest\.json\z"
+    if ($PointerFileName -cnotmatch $expectedPointerPattern)
     {
         Throw-BuildTruthFailure -Category "ReceiptPath" -Message (
             "Receipt pointer file name is unsafe: $PointerFileName")
     }
-    if ($RunId -notmatch "^[0-9a-f]{32}$" -or
-        $ImmutableReceiptSha256 -notmatch "^[0-9a-f]{64}$")
+    if ($RunId -cnotmatch '\A[0-9a-f]{32}\z' -or
+        $ImmutableReceiptSha256 -cnotmatch '\A[0-9a-f]{64}\z')
     {
         Throw-BuildTruthFailure -Category "ReceiptSchema" -Message (
             "Receipt pointer has an invalid immutable receipt identity")
     }
 
+    $expectedReceiptPath = Get-BuildTruthReceiptRelativePath -FileName "$ReceiptKind.$RunId.json"
+    if ($ImmutableReceiptPath -cne $expectedReceiptPath)
+    {
+        Throw-BuildTruthFailure -Category "ReceiptSchema" -Message (
+            "Receipt pointer target must match its kind and run id: $expectedReceiptPath")
+    }
     $receiptEvidence = Get-BuildTruthReceiptFileEvidence `
         -RepositoryRoot $RepositoryRoot `
         -Path $ImmutableReceiptPath
@@ -1436,12 +1445,28 @@ function Write-BuildTruthReceiptPointer
         Throw-BuildTruthFailure -Category "ReceiptTampered" -Message (
             "Immutable receipt changed before its pointer could be written")
     }
+    try
+    {
+        $receipt = Get-Content -LiteralPath (Join-Path $RepositoryRoot $expectedReceiptPath) -Raw |
+            ConvertFrom-Json -AsHashtable
+    }
+    catch
+    {
+        Throw-BuildTruthFailure -Category "ReceiptSchema" -Message "Invalid immutable receipt JSON: $expectedReceiptPath"
+    }
+    if ($receipt -isnot [Collections.IDictionary])
+    {
+        Throw-BuildTruthFailure -Category "ReceiptSchema" -Message "Invalid immutable receipt object: $expectedReceiptPath"
+    }
+    Assert-BuildTruthImmutableReceiptIdentity -ReceiptKind $ReceiptKind -RunId $RunId `
+        -RelativePath $expectedReceiptPath -Value $receipt
 
     $repositoryPath = [IO.Path]::GetFullPath($RepositoryRoot).TrimEnd(
         [IO.Path]::DirectorySeparatorChar,
         [IO.Path]::AltDirectorySeparatorChar)
-    $receiptDirectory = [IO.Path]::GetFullPath((Join-Path $repositoryPath ".agent-harness/receipts"))
-    $pointerPath = [IO.Path]::GetFullPath((Join-Path $receiptDirectory $PointerFileName))
+    $relativePointerPath = Get-BuildTruthReceiptRelativePath -FileName $PointerFileName
+    $receiptDirectory = [IO.Path]::GetFullPath((Join-Path $repositoryPath $script:BuildTruthReceiptDirectory))
+    $pointerPath = [IO.Path]::GetFullPath((Join-Path $repositoryPath $relativePointerPath))
     if (-not (Test-BuildTruthPathContained `
         -Root $receiptDirectory `
         -Candidate $pointerPath))
@@ -1454,7 +1479,7 @@ function Write-BuildTruthReceiptPointer
     New-Item -ItemType Directory -Force -Path $receiptDirectory | Out-Null
     Assert-BuildTruthExistingPathAncestors -Root $repositoryPath -Path $receiptDirectory
     $pointer = [ordered]@{
-        schema = "RVX.AgentHarness.ImmutableReceiptPointer"
+        schema = "RVX.Verification.ImmutableReceiptPointer"
         schemaVersion = 1
         receiptKind = $ReceiptKind
         updatedAtUtc = (Get-Date).ToUniversalTime().ToString("o")
@@ -1550,13 +1575,14 @@ function Write-BuildTruthReceiptPointer
     # never leave a pointer that advances to a receipt the runner reports as
     # failed. The returned digest is over exactly the published byte sequence.
     return [ordered]@{
-        path = ".agent-harness/receipts/" + $PointerFileName
+        path = $relativePointerPath
         sha256 = $pointerSha256
         size = $bytes.Length
     }
 }
 
 Export-ModuleMember -Function @(
+    "Assert-BuildTruthBuildPathOutsideReceiptDirectory",
     "Assert-BuildTruthExistingPathAncestors",
     "Assert-BuildTruthRunnerDigest",
     "Assert-BuildTruthInventoryLanes",
@@ -1575,6 +1601,7 @@ Export-ModuleMember -Function @(
     "Get-BuildTruthPathStringComparison",
     "Get-BuildTruthReceiptRunnerPaths",
     "Get-BuildTruthReceiptFileEvidence",
+    "Get-BuildTruthReceiptRelativePath",
     "Get-BuildTruthRepositoryRelativePath",
     "Get-BuildTruthRunnerDigest",
     "Get-BuildTruthTestLabels",

@@ -16,9 +16,8 @@ FILES = {"launch.json", "sample.json", "assessment.json", "frames.json", "stdout
 def pin_summary(ledger, path, label):
     # Performance exit 1 is acceptable only when the entire job is present,
     # individual budget results agree with raw counters and no other errors exist.
-    feature, = (f for f in ledger["features"] if f["id"] == "gfx-24")
-    task, = (t for t in feature["verification"] if t["id"] == label)
-    evidence, = (e for e in feature["evidence"] if e["verificationId"] == label)
+    task, = (t for t in ledger["verification"] if t["id"] == label)
+    evidence, = (e for e in ledger["evidence"] if e["verificationId"] == label)
     relative = path.relative_to(scene.ROOT).as_posix()
     expect(task, expectedArtifact=relative, required=True)
     expect(evidence, command=task["command"], artifact=relative)
@@ -243,7 +242,7 @@ def archive(prefix, output):
     require(re.fullmatch("[A-Za-z0-9-]+", prefix) and not root.exists(), "Archive already exists")
     recovery_before = None
     if prefix == "gallery56d":
-        ledger = parse(checked_bytes(scene.ROOT / "feature_list.json"))
+        ledger = matrix.load_index(scene.ROOT)
         prior_label = "gallery56c-input-archive"
         prior_root = replay_root("gallery56c", prior_label, ledger)
         prior_index = prior_root/"index.json"
@@ -287,7 +286,7 @@ def replay_root(prefix, label, ledger):
 
 def collect(prefix, replay=None):
     require(re.fullmatch("[A-Za-z0-9-]+", prefix), "Invalid cost prefix")
-    ledger = parse(checked_bytes(scene.ROOT / "feature_list.json"))
+    ledger = matrix.load_index(scene.ROOT)
     material = replay_root(prefix, replay, ledger)
     def source_file(path):
         return material / path.relative_to(scene.BUILD)

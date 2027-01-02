@@ -8,7 +8,7 @@ import numpy as np
 
 import adaptive_capture as capture
 import adaptive_map as tiles
-from matrix import checked_bytes, parse, require
+from matrix import load_index, checked_bytes, parse, require
 from station_repeat import independent
 
 
@@ -147,7 +147,7 @@ def compare(seed, count=tiles.TILES):
 def collect(result):
     prefix = result["prefix"]
     require(re.fullmatch("[A-Za-z0-9][A-Za-z0-9-]*", prefix), "Invalid prefix")
-    ledger = parse(checked_bytes(capture.scene.ROOT/"feature_list.json"))
+    ledger = load_index(capture.scene.ROOT)
     product = capture.first.product(prefix, "dx12", ledger)
     result.update(archiveSha256=product["archiveSha256"], executableSha256=product["executableSha256"])
     shots = result["shots"]

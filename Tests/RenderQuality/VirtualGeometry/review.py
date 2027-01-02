@@ -14,7 +14,7 @@ from stage import ROOT, digest
 
 BUILD = ROOT/"build"
 HERE = Path(__file__).resolve().parent
-OUT = ROOT/"ArchitectureReview/VirtualGeometryGI.html"
+OUT = ROOT/"build/VirtualGeometryGI.html"
 
 
 def read(path):
@@ -613,8 +613,11 @@ def data():
 
 
 if __name__ == "__main__":
+    if OUT.parent.resolve(strict=True) != OUT.parent:
+        raise ValueError("Redirected report directory")
     text = (HERE/"review.template.html").read_text(encoding="utf-8")
     encoded = json.dumps(data(), ensure_ascii=False, separators=(",", ":"), allow_nan=False)
     assert text.count("{{MEASUREMENTS}}") == 1
-    OUT.write_text(text.replace("{{MEASUREMENTS}}", encoded), encoding="utf-8", newline="\n")
+    with OUT.open("x", encoding="utf-8", newline="\n") as stream:
+        stream.write(text.replace("{{MEASUREMENTS}}", encoded))
     print(OUT, digest(OUT))

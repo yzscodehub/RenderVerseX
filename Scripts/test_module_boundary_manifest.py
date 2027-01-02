@@ -32,6 +32,29 @@ class ModuleBoundaryManifestTests(unittest.TestCase):
             result = run_checker(root, manifest, inventory)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_production_domain_matches_module_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            manifest, inventory = write_fixture(root)
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+            entry = next(module for module in data["modules"] if module["id"] == "Render")
+            for domain, path, expected in (
+                ("runtime", "Source/Developer/FakeRender", "runtime must be beneath Source/Runtime/"),
+                ("runtime", "Source/RuntimeExtra/FakeRender", "runtime must be beneath Source/Runtime/"),
+                ("runtime", "Source/runtime/FakeRender", "runtime must be beneath Source/Runtime/"),
+                ("developer", "Source/Programs/FakeRender", "developer must be beneath Source/Developer/"),
+                ("programs", "Source/Runtime/FakeRender", "programs must be beneath Source/Programs/"),
+                ("samples", "Source/Runtime/FakeRender", "reserved Source directory for domain samples"),
+            ):
+                with self.subTest(domain=domain, path=path):
+                    (root / path).mkdir(parents=True, exist_ok=True)
+                    entry["path"] = path
+                    entry["domain"] = domain
+                    manifest.write_text(json.dumps(data), encoding="utf-8")
+                    result = run_checker(root, manifest, inventory)
+                    self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                    self.assertIn(expected, result.stderr)
+
     def test_non_deferred_module_without_active_or_disabled_target_fails_closed(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

@@ -33,7 +33,7 @@ dl{margin:17px 0 9px}dl div{border-top:1px solid var(--line);padding:11px 0}dt{f
 @media(max-width:680px){body{font-size:14px}main{width:92%}header{gap:10px;padding:13px 0}nav{gap:10px}#view{display:grid;width:100%;grid-template-columns:repeat(5,1fr)}#view button{padding:6px 2px;font-size:13px}.bar button{padding:5px 4px;font-size:12px}.stamp{font-size:11px}.note{grid-template-columns:1fr;gap:13px}.tag{font-size:11px;top:6px;left:6px;padding:3px 5px}#right{right:6px}.grip:after{width:30px;height:30px;font:19px/30px var(--mono)}dl{grid-template-columns:1fr 1fr;gap:5px 15px}dl div:last-child{grid-column:1/-1}dd{font-size:22px}figcaption,footer{font-size:12px}footer{gap:8px}h1{font-size:31px}.heading{padding-bottom:13px}}
 </style>
 <main>
-<header><div class="brand">RenderVerseX</div><nav><a href="VirtualGeometryGI.html#zones">几何流送</a><a href="RoomRetrace.html">室内反射</a><a href="VirtualGeometryGI.md">总计划</a></nav></header>
+<header><div class="brand">RenderVerseX</div><nav><a href="VirtualGeometryGI.html#zones">几何流送</a><a href="RoomRetrace.html">室内反射</a></nav></header>
 <section class="heading"><div><div class="eyebrow">RAINFALL GORGE　/　DX12</div><h1>峡谷里的几何与光</h1><p>同一视角，分别开启主视图几何流送与间接漫反射。拖动分隔线检查实际渲染结果。</p></div>
 <div class="menu" id="view" role="group" aria-label="选择机位或漫游帧"><button value="hero">主视角</button><button value="forest">林地</button><button value="898">898</button><button value="899">899</button><button value="900">900</button></div></section>
 <div class="bar"><div class="menu" id="pair" role="group" aria-label="比较模式"><button value="both">流送下切换 GI</button><button value="lighting">原几何切换 GI</button><button value="stream">GI 下切换流送</button><button value="geometry">关 GI 切换流送</button></div><span class="stamp">RTX 4070 TI　·　2560 × 1440　·　HIGH</span></div>
@@ -47,7 +47,7 @@ dl{margin:17px 0 9px}dl div{border-top:1px solid var(--line);padding:11px 0}dt{f
 <div><dt id="labelA"></dt><dd id="valueA"></dd></div><div><dt id="labelB"></dt><dd id="valueB"></dd></div><div><dt id="labelC"></dt><dd id="valueC"></dd></div>
 </dl><a id="evidence">运行证据 ↗</a></aside></section>
 <section class="note"><p><b>几何流送验证什么</b>主视图只对指定岩石裁剪索引。漫游窗口的 3 帧在两种光照下均无颜色、深度、材质、运动或级联阴影差异。光追遮挡继续使用完整场景。</p><p><b>光照验证什么</b>环境和发光表面对间接漫反射的影响。每像素 1 样本，直接太阳光与方向阴影保留。图像变化不能证明物理精度、风动与地形着色一致或帧率提高。</p></section>
-<footer><span>隔离程序测量　·　正式样例保持原设置</span><a href="GorgeRT.md">光追资源表</a><a href="GorgeJoint.md">方法与性能结论 ↗</a></footer>
+<footer><span>隔离程序测量　·　正式样例保持原设置</span></footer>
 </main>
 <script>
 const dataset={{GALLERY}};

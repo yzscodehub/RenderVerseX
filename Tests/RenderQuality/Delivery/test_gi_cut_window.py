@@ -46,7 +46,7 @@ class CameraWindowTests(unittest.TestCase):
             self.assertEqual(command.startswith(f"$env:RVX_CUT_RUN_ID='{run}'; "), arm == REUSE)
             self.assertIn("-SceneGISamples 1 -CaptureWindow 16 -SceneGIMask alpha", command)
             entry = dict(verificationId=run, command=command, exitCode=0, result="passed")
-            ledger = dict(features=[dict(id="gfx-24", verification=[dict(id=run, command=command)], evidence=[entry])])
+            ledger = dict(verification=[dict(id=run, command=command)], evidence=[entry])
             cut.registered_command(ledger, run, command)
             with patch.dict(entry, command=command.replace("Window 16", "Window 3")), self.assertRaises(ValueError):
                 cut.registered_command(ledger, run, command)

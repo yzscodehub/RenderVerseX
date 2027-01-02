@@ -1,8 +1,11 @@
 """CPU measurement guardrails. No GPU or device creation."""
+import json
 from pathlib import Path
+import re
 import tempfile
 import unittest
 from unittest.mock import patch
+from urllib.parse import urlsplit
 
 import numpy as np
 
@@ -22,6 +25,46 @@ def fixture():
 
 
 class FilmTests(unittest.TestCase):
+    def test_primary_and_fallback_viewer_links_resolve(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            home = root / "build/Reference"
+            home.mkdir(parents=True)
+            page = root / "build/RoomReference.html"
+            evidence = home / "verified/result.json"
+            doc = dict(passed=True, schema="RVX.PathReference.Comparison.v1", pairedSPP=256,
+                       regionSPP=1024, depth=9, regions=dict.fromkeys(report.NAMES),
+                       capture="archive", pins={})
+            evidence.parent.mkdir()
+            evidence.write_text("{}", encoding="utf8")
+
+            def write_images(folder, *_):
+                (folder / "cpu.png").touch()
+                for i in range(12):
+                    (folder / f"layer{i}.pfm").touch()
+                return []
+
+            with patch.multiple(report, ROOT=root, HOME=home, PAGE=page), \
+                 patch.object(report, "destination", side_effect=lambda tag: home / tag), \
+                 patch.object(report, "bound", side_effect=[doc, {}, doc, {}]), \
+                 patch.object(report, "SEEDS", ()), patch.object(report, "verify"), \
+                 patch.object(report, "publish", side_effect=write_images):
+                report.main("first", "verified")
+                original = page.read_bytes()
+                report.main("second", "verified")
+            self.assertEqual(page.read_bytes(), original)
+            for target, tag in ((page, "first"), (home / "second/preview.html", "second")):
+                text = target.read_text(encoding="utf8")
+                payload = re.search(r'id="reference"[^>]*>(.+?)</script>', text, re.S)
+                self.assertIsNotNone(payload)
+                data = json.loads(payload.group(1))
+                self.assertEqual((target.parent / data["images"]["cpu"]).resolve(), home / tag / "images/cpu.png")
+                self.assertEqual((target.parent / data["evidence"]).resolve(), evidence)
+                for link in ("Tests/RenderQuality/PathReference/run.py", "Docs/build-truth.md"):
+                    with self.subTest(target=target.name, link=link):
+                        url, = (href for href in re.findall(r'href="([^"]+)"', text) if link in href)
+                        self.assertEqual((target.parent / urlsplit(url).path).resolve(), root / link)
+
     def test_hdr_io(self):
         self.assertEqual(run.FILM.itemsize,80)
         with tempfile.TemporaryDirectory() as parent:

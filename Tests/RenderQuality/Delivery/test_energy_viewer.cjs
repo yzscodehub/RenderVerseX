@@ -6,7 +6,7 @@ const {createHash} = require('node:crypto');
 const {pathToFileURL} = require('node:url');
 const {chromium} = require('playwright');
 
-const source = path.resolve('ArchitectureReview/SceneEnergy.html');
+const source = path.resolve('build/SceneEnergy.html');
 const url = pathToFileURL(source).href;
 const output = path.resolve(process.argv[2]);
 const raw = fs.readFileSync(source);
@@ -16,7 +16,9 @@ const names = ['hero-room', 'hero-bistro'];
 
 function verifyData() {
     const reports = {};
-    const ledger = JSON.parse(fs.readFileSync('feature_list.json')).features.find(x=>x.id === 'gfx-24');
+    const ledger = JSON.parse(fs.readFileSync('build/Verification/RenderEvidence.json'));
+    assert.equal(ledger.schema, "RVX.RenderEvidence");
+    assert.equal(ledger.schemaVersion, 1);
     for (const [key,pin] of Object.entries(evidence.pins)) {
         const receipt = ledger.evidence.find(r=>r.verificationId === key);
         const bytes = fs.readFileSync(path.resolve('build/RVXBatch01',key+'.json'));

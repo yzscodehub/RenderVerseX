@@ -48,8 +48,7 @@ def selected_runs(prefix, api, overrides):
 def study_for(run, api, arm, ledger):
     root = scene.CAPTURES / run
     study, pin = registered(root/"study.json",ledger,run)
-    feature, = (f for f in ledger["features"] if f["id"] == "gfx-24")
-    task, = (v for v in feature["verification"] if v["id"] == run)
+    task, = (v for v in ledger["verification"] if v["id"] == run)
     expect(task,command=f"& ./Samples/RenderVerseSamples/Tools/CaptureRealScenes.ps1 -RunId {run} "
            f"-BuildDir build/win_x64_release -Preset win_x64_release -Configuration Release -Backend {api} "
            "-Scenes rainfall-gorge -ShowcaseProfile realtime -Pipelines deferred -RenderPath direct "
@@ -285,7 +284,7 @@ def compare(left, right, runs):
 
 
 def collect(result):
-    ledger = parse(checked_bytes(scene.ROOT/"feature_list.json"))
+    ledger = matrix.load_index(scene.ROOT)
     context = result["product"] = product()
     runs = result["observations"]
     for arm,run in result["selection"].items():

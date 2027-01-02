@@ -45,14 +45,13 @@ def verify_request(ledger, case, *, fresh):
     path = BASE/(name+".json")
     target = path.relative_to(scene.ROOT).as_posix()
     args = ["--prefix",PREFIX,*args,"--output",target]
-    feature, = (r for r in ledger["features"] if r["id"]=="gfx-24")
-    task, = (t for t in feature["verification"] if t["id"]==name)
+    task, = (t for t in ledger["verification"] if t["id"]==name)
     command = (f"& '{Path(sys.executable).as_posix()}' -B -X utf8 Tests/RenderQuality/Delivery/media_response.py "+
                " ".join(args))
     expect(task,command=command,required=True,expectedArtifact=target)
     if fresh:
         require(sys.argv[1:]==args and not path.exists() and path.parent.resolve(strict=True)==BASE and
-                not any(t["verificationId"]==name for t in feature["evidence"]), "Occupied or foreign run")
+                not any(t["verificationId"]==name for t in ledger["evidence"]), "Occupied or foreign run")
     return name, path, command
 
 
@@ -132,8 +131,7 @@ def observe(case,host):
 
 def load_case(ledger, case, host):
     key,path,cmd = verify_request(ledger,case,fresh=False)
-    feature, = (f for f in ledger["features"] if f["id"]=="gfx-24")
-    entry, = (row for row in feature["evidence"] if row["verificationId"]==key)
+    entry, = (row for row in ledger["evidence"] if row["verificationId"]==key)
     expect(entry,command=cmd,artifact=path.relative_to(scene.ROOT).as_posix())
     raw = checked_bytes(path,entry["artifactSha256"])
     report = parse(raw)
@@ -251,7 +249,7 @@ def main():
     selection = (args.scene,args.mode,args.backend)
     require(all((v is None)==args.compare for v in selection) and Path.cwd()==scene.ROOT,"Mixed medium study")
     case = None if args.compare else selection
-    ledger = parse(checked_bytes(scene.ROOT/"feature_list.json"))
+    ledger = matrix.load_index(scene.ROOT)
     key,path,_ = verify_request(ledger,case,fresh=True)
     report = dict(schema="RVX.MediumStudy.v1" if args.compare else "RVX.MediumLaunch.v1",prefix=PREFIX,
                   evidenceComplete=False,passed=False,errors=[],diagnosticOnly=True,

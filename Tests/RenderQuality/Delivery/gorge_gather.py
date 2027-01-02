@@ -23,8 +23,7 @@ ORDER = ("DiffuseGICounterClear", "DiffuseGIProbePlan8", "RayTracedDiffuseGI", "
 def study_for(run, api, arm, ledger):
     root = scene.CAPTURES / run
     study, pin = audit.registered(root / "study.json", ledger, run)
-    feature, = (f for f in ledger["features"] if f["id"] == "gfx-24")
-    task, = (v for v in feature["verification"] if v["id"] == run)
+    task, = (v for v in ledger["verification"] if v["id"] == run)
     expect(task, command=f"& ./Samples/RenderVerseSamples/Tools/CaptureRealScenes.ps1 -RunId {run} "
            f"-BuildDir build/win_x64_release -Preset win_x64_release -Configuration Release -Backend {api} "
            "-Scenes rainfall-gorge -ShowcaseProfile realtime -Pipelines deferred -RenderPath direct "
@@ -212,7 +211,7 @@ def compare(control, gather):
 def collect(result):
     prefix, api = result["prefix"], result["backend"]
     require(re.fullmatch("[A-Za-z0-9][A-Za-z0-9-]*", prefix), "Invalid capture prefix")
-    ledger = parse(checked_bytes(scene.ROOT / "feature_list.json"))
+    ledger = matrix.load_index(scene.ROOT)
     context = result["product"] = first.product(prefix, api, ledger)
     runs = result["observations"]
     for arm in FLAGS:

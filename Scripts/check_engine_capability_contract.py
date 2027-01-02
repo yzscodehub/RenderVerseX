@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 import argparse
-import fnmatch
 import json
 import re
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from architecture_gate_common import resolve_repo_root, run_gate
@@ -501,8 +500,9 @@ def validate_documentation(
             path = resolve_contract_path(root, raw_path, f"{class_name}[{index}]", failures)
             if path is None or not path.is_dir():
                 failures.append(f"documentation class root does not exist: {raw_path}")
-    if not all(isinstance(pattern, str) and pattern for pattern in history_globs):
+    if not all(isinstance(pattern, str) and pattern.strip() for pattern in history_globs):
         failures.append("historicalEvidenceGlobs entries must be non-empty strings")
+        return
 
     docs_root = root / "Docs"
     if docs_root.is_dir():
@@ -514,7 +514,9 @@ def validate_documentation(
                 relative in current_set
                 or any(is_below(relative, value) for value in future_roots if isinstance(value, str))
                 or any(is_below(relative, value) for value in history_roots if isinstance(value, str))
-                or any(fnmatch.fnmatchcase(relative, pattern) for pattern in history_globs if isinstance(pattern, str))
+                or any(PurePosixPath(relative).match(pattern)
+                       and len(PurePosixPath(relative).parts) == len(PurePosixPath(pattern).parts)
+                       for pattern in history_globs)
             )
             if not classified:
                 failures.append(f"documentation file has no current/future/history class: {relative}")

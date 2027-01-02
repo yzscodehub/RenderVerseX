@@ -6,7 +6,7 @@ import re
 from statistics import median
 
 import gorge_sampling as audit
-from matrix import checked_bytes, digest, expect, parse, require, uint
+from matrix import load_index, checked_bytes, digest, expect, parse, require, uint
 import scene_transport as scene
 
 
@@ -70,7 +70,7 @@ def timeline(trace, api, expected):
 
 def read(label, api, ledger):
     trace, pin = audit.registered(ROOT / (label+"-trace.json"), ledger, label)
-    task, = (v for f in ledger["features"] if f["id"] == "gfx-24" for v in f["verification"] if v["id"] == label)
+    task, = (v for v in ledger["verification"] if v["id"] == label)
     cmd = task["command"]
     stem = (ROOT / label).as_posix()
     backend = scene.history.BACKENDS[api]
@@ -139,7 +139,7 @@ def main():
             labels = (args.before, args.control, args.prefix)
             require(len(set(labels)) == 3 and all(re.fullmatch("[A-Za-z0-9][A-Za-z0-9-]*", k) for k in labels),
                     "Invalid startup selection")
-            ledger = parse(checked_bytes(scene.ROOT / "feature_list.json"))
+            ledger = load_index(scene.ROOT)
             for api in scene.APIS:
                 old, control, trial = (series(k, api, ledger) for k in labels)
                 all_runs = old["runs"] + control["runs"] + trial["runs"]

@@ -13,7 +13,7 @@ import numpy as np
 
 import scene_page_inputs as pages
 import rt_parts
-from matrix import checked_bytes, digest, expect, parse, require
+from matrix import load_index, checked_bytes, digest, expect, parse, require
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import rock_cut
@@ -378,7 +378,7 @@ def publish(root, model, payload):
 
 
 def collect(report, path, root):
-    ledger = parse(checked_bytes(ROOT/"feature_list.json"))
+    ledger = load_index(ROOT)
     doc, pin, files = load_input(path, ledger)
     report.update(inputPath=pages.relative(path.absolute()), inputSha256=pin, archive=doc["archive"],
                   archiveSha256=doc["archiveSha256"], cookerSha256=doc["cookerSha256"],

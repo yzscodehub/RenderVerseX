@@ -96,7 +96,7 @@ h1,h2,p{margin:0}h1,h2{font-family:"Source Han Serif SC","Songti SC",SimSun,seri
 <div class="facts"><div>改变的显示像素<b class="number" id="reflectionPixels"></b></div><div>亮度平均绝对差<b class="number" id="reflectionMae"></b></div></div>
 <div class="table"><table><thead><tr><th>移灯响应</th><th>关闭 SSR</th><th>开启 SSR</th></tr></thead><tbody id="reflectionRows"></tbody></table></div>
 <p class="small">表中统计各自相对静态终点的蓝通道平均绝对差，四种子平均，单位为 8 位码值。</p>
-<p class="small" id="reflectionControls"></p><a href="LayeredReflections.md">反射路径和复验条件</a></div></div>
+<p class="small" id="reflectionControls"></p></div></div>
 </section>
 <section id="tour">
 <div class="id">01 B / CAMERA CLEARANCE</div>
@@ -107,7 +107,7 @@ h1,h2,p{margin:0}h1,h2{font-family:"Source Han Serif SC","Songti SC",SimSun,seri
 <div><p>原机位距身后的墙只有 16.82 毫米。巡游把三个关键帧的水平位移都指向墙外。反转位移后，原机位、注视点和镜头参数保持不变。</p>
 <div class="facts"><div>修复前 GI 命中<b class="number" id="tourMiss"></b></div><div>修复后 GI 命中率<b class="number" id="tourRate"></b></div></div>
 <div class="table"><table><thead><tr><th>同一时刻</th><th>修复前</th><th>修复后</th></tr></thead><tbody id="tourData"></tbody></table></div>
-<p class="small">亮度跨度为全图 P95 减去 P5。射线计数仅统计间接漫反射。实时和电影模式均已复查两个巡游时刻。<a href="LayeredReflections.md#tour">查看相机路径与门槛</a></p></div></div>
+<p class="small">亮度跨度为全图 P95 减去 P5。射线计数仅统计间接漫反射。实时和电影模式均已复查两个巡游时刻。</p></div></div>
 </section>
 <section id="response">
 <div class="id">01 C / HISTORY　·　621.47</div>
@@ -123,7 +123,7 @@ h1,h2,p{margin:0}h1,h2{font-family:"Source Han Serif SC","Songti SC",SimSun,seri
 <figure><img id="separate" alt="双路 GI 历史与静态终点的比较"><figcaption class="pair-caption">双历史 <b id="separateValue"></b></figcaption></figure></div>
 <p class="small">示例为种子 2603。热图按 2K 原图和同一静态终点逐像素计算蓝通道的绝对误差，再缩放预览。亮色表示偏差较大。换位、停稳 20 帧和停稳 60 帧分别来自独立的 120 帧实验。</p>
 <div class="table"><table><thead><tr><th>种子</th><th>单历史 MAE</th><th>双历史 MAE</th><th>误差减少</th></tr></thead><tbody id="pairedRows"></tbody></table></div>
-<p class="small">MAE 是色调映射与显示 TAA 后的蓝通道全图平均绝对误差。试验只覆盖固定室内机位和两盏点灯。<a href="G3Response.md">查看历史准入、画质与耗时</a></p>
+<p class="small">MAE 是色调映射与显示 TAA 后的蓝通道全图平均绝对误差。试验只覆盖固定室内机位和两盏点灯。</p>
 </section>
 <section id="cache">
 <div class="id">01 D / WORLD SPACE CACHE</div>
@@ -136,7 +136,7 @@ h1,h2,p{margin:0}h1,h2{font-family:"Source Han Serif SC","Songti SC",SimSun,seri
 </div>
 <p class="small">蓝通道绝对误差　0　<i class="ramp"></i>　≥ 8 个码值。种子 2603。选择静态终点时，第二幅图的参考和候选相同，误差为零。正式画质检查仍以完整追踪为准。</p>
 <div class="table"><table><thead><tr><th>缓存方式</th><th>射线 / 帧，百万</th><th>整帧 GPU / ms</th><th>平均 FPS</th></tr></thead><tbody id="cacheTimes"></tbody></table></div>
-<p class="small">表中数据对应双灯静止场景。每种方式各跑两轮，使用同一份私有程序。首个漫反射命中仍计算点光，只有后续环境光路径能使用空间缓存。<a href="WorldCache.md">查看实验和限制</a></p>
+<p class="small">表中数据对应双灯静止场景。每种方式各跑两轮，使用同一份私有程序。首个漫反射命中仍计算点光，只有后续环境光路径能使用空间缓存。</p>
 </section>
 <section id="geometry"><div class="split"><div><div class="id">02 / GEOMETRY</div><h2>让远景少画一些三角形</h2><figure class="scene"><img id="scene" alt="普通 Direct 路径的生成地形"><span class="label" id="sceneTag"></span></figure><div class="switch" id="cameras"><button data-id="overview">全景</button><button data-id="near">近景</button><button data-id="cut">实例组</button></div></div>
 <div><p>图中是普通材质路径的实景控制。图中标签表示该路径实际绘制数。分级实验使用同一批规则高度场及独立的单色深度对照。</p>
@@ -151,7 +151,7 @@ h1,h2,p{margin:0}h1,h2{font-family:"Source Han Serif SC","Songti SC",SimSun,seri
 <div class="facts"><div>每帧少提交的三角形<b class="number" id="gorgeSaved"></b></div></div>
 <div class="table"><table><tbody id="gorgeWork"></tbody></table></div>
 <p class="small" id="gorgeDecision"></p>
-<p class="small">两路颜色、四个 GBuffer、D32、运动矢量和三级级联阴影全部一致。减少提交量不保证整帧提速。<a href="GorgeClusterReplay.md">查看正反序计时</a></p>
+<p class="small">两路颜色、四个 GBuffer、D32、运动矢量和三级级联阴影全部一致。减少提交量不保证整帧提速。</p>
 </div></div></section>
 <section id="walk"><div class="split"><div>
 <div class="id">02 C / WALKTHROUGH　·　DX12</div><h2>换页时会漏画吗？</h2>
@@ -162,7 +162,7 @@ h1,h2,p{margin:0}h1,h2{font-family:"Source Han Serif SC","Songti SC",SimSun,seri
 <div class="switch" id="walkSteps" aria-label="窗口中的帧"><button data-id="0">第一帧</button><button data-id="1">第二帧</button><button data-id="2">第三帧</button></div>
 <div class="facts" aria-live="polite"><div>少提交的三角形<b class="number" id="walkSaved"></b></div><div>页状态<b class="number" id="walkState"></b></div></div>
 <div class="table"><table><thead><tr><th>截图帧</th><th>页号</th><th>原始三角形</th><th>实际提交</th></tr></thead><tbody id="walkRows"></tbody></table></div>
-<p class="small" id="walkNote"></p><p class="small">表中只计算主视图岩石 211。截图、四个几何附件、深度、运动矢量和三级阴影全部一致。<a href="GorgeMoving.md">查看流送和整帧计时</a></p>
+<p class="small" id="walkNote"></p><p class="small">表中只计算主视图岩石 211。截图、四个几何附件、深度、运动矢量和三级阴影全部一致。</p>
 </div></div></section>
 <section id="pressure">
 <div class="id">02 D / VIEW-DRIVEN PAGES　·　DX12</div>
@@ -179,7 +179,7 @@ h1,h2,p{margin:0}h1,h2{font-family:"Source Han Serif SC","Songti SC",SimSun,seri
 <div class="gauge">保留的裁剪量<b id="savedRatio"></b></div><div class="meter"><span id="saveBar"></span></div>
 </div></div></div>
 <div class="table"><table><thead><tr><th>实机请求上限</th><th>逻辑读页次数</th><th>上传 / MiB</th><th>少提交的三角形，百万</th></tr></thead><tbody id="pageRows"></tbody></table></div>
-<p class="small">表格列出两个实机测量顺序。索引上传与 CPU 缓存分别统计。逻辑读页可能由系统文件缓存满足，具体帧率还受绘制、异步到达和线程调度影响。<a href="LiveClusters.md">查看实时视图试验</a></p>
+<p class="small">表格列出两个实机测量顺序。索引上传与 CPU 缓存分别统计。逻辑读页可能由系统文件缓存满足，具体帧率还受绘制、异步到达和线程调度影响。</p>
 </section>
 <section id="stream"><div class="id">03 / PAGE RESIDENCY</div><div class="row"><h2>切镜时有多少块在回退？</h2><select id="policy" aria-label="流送策略"><option value="tiers-final">分级页池 · 未预告</option><option value="announced-cut">分级页池 · 已知目的地</option><option value="mismatch-cut">分级页池 · 错误预告</option><option value="announced-fault">已知目的地 · 一页损坏</option><option value="flat-final">等大页槽</option><option value="hybrid-final">分级页池 · 误差优先</option></select></div>
 <div class="plot"><div class="facts" aria-live="polite"><div>可见块<b class="number" id="vis"></b></div><div>使用较粗层级<b class="number warn" id="miss"></b></div><div>最大位移界 / px<b class="number warn" id="error"></b></div><div>当前三角形<b class="number" id="tri"></b></div></div>
@@ -205,7 +205,7 @@ h1,h2,p{margin:0}h1,h2{font-family:"Source Han Serif SC","Songti SC",SimSun,seri
 <div class="facts"><div>达到目标<b class="number" id="zoneBHit"></b></div><div>回退<b class="number warn" id="zoneBMiss"></b></div></div></div></div>
 <p class="small">俯视图按当前可见范围放大。每格表示一个 2 米见方的替换组，青色达到本帧目标，橙色暂用较粗的层级。图中仅显示可见组，未画出已缓存的不可见组。</p>
 <div class="table"><table><thead><tr><th>策略</th><th>返回段新传页</th><th>全程覆盖旧槽</th><th>全程细节上传 / MiB</th></tr></thead><tbody id="zoneRows"></tbody></table></div>
-<p class="small">返回段为第 61–120 帧，全程 420 帧。三个区块共有 31,457,280 个源三角形。页池包含常驻根页和 1,088 个细节槽，单帧最多上传 32 个细节页。<a href="N3N4.md#zones">读取、回退与核验方法</a></p></section>
+<p class="small">返回段为第 61–120 帧，全程 420 帧。三个区块共有 31,457,280 个源三角形。页池包含常驻根页和 1,088 个细节槽，单帧最多上传 32 个细节页。</p></section>
 <section id="mapping"><div class="split"><div>
 <div class="id">03 C / SURFACE IDENTITY</div><h2>换级后能找到原来的表面吗？</h2>
 <p>在峡谷远景中筛出深度、UV 或法线发生变化的岩石像素。换级会改变三角形的排列。用同一实例内的 UV 和空间位置反查，可以找到一部分仍然对应的表面。</p>
@@ -218,21 +218,21 @@ h1,h2,p{margin:0}h1,h2{font-family:"Source Han Serif SC","Songti SC",SimSun,seri
 <div class="meter"><span id="mapBar"></span><span id="mapRejected"></span></div>
 <div id="mapSurvived"></div>
 </div></div>
-<p class="small">滑块仅调整最后一步的 UV 误差上限，按 2,048 纹素计算。默认值 0.25 已在两个实际采样中心反查。遮挡和光照仍待验证。<a href="SurfaceCorrespondence.md">查看几何对应实验</a></p></section>
+<p class="small">滑块仅调整最后一步的 UV 误差上限，按 2,048 纹素计算。默认值 0.25 已在两个实际采样中心反查。遮挡和光照仍待验证。</p></section>
 <section id="resolve"><div class="id">03 D / VISIBILITY BUFFER</div>
 <div class="row"><h2>四个字节够还原一块岩石吗？</h2><div class="switch" id="visBackend"><button data-id="dx12">DX12</button><button data-id="vulkan">Vulkan</button></div></div>
 <p>低 22 位保存三角形编号，高 10 位保存光栅位置修正。表格逐步比较还原误差，显示八帧累计超过各项阈值的像素数。每一版都与相同的前向结果比较。</p>
 <div class="table"><table><thead><tr><th>还原方式</th><th>法线</th><th>UV</th><th>纹理梯度</th><th>通过帧数</th></tr></thead><tbody id="visErrors"></tbody></table></div>
 <div class="row"><div class="switch" id="visPose"><button data-id="hero">Hero</button><button data-id="forest">Forest</button></div><span class="small" id="visSummary"></span></div>
 <div class="table"><table><thead><tr><th>GPU / ms</th><th>直接输出</th><th>写编号</th><th>还原属性</th><th>两步合计</th></tr></thead><tbody id="visCost"></tbody></table></div>
-<p id="visVerdict"></p><p class="small">每种策略两轮，两种录制顺序各占一半。合计从编号通道起点算到还原通道末尾。这里只测静态岩石和诊断附件，不包含完整材质或呈现。<a href="VisibilityBuffer.md">查看适用范围和误差阈值</a></p>
+<p id="visVerdict"></p><p class="small">每种策略两轮，两种录制顺序各占一半。合计从编号通道起点算到还原通道末尾。这里只测静态岩石和诊断附件，不包含完整材质或呈现。</p>
 </section>
 <section id="proxy">
 <div class="id">03 E / DEPTH &amp; OCCLUSION</div>
 <div class="row"><h2>两个岩石网格能省下多少空间？</h2><div class="switch" id="proxyApi"><button data-id="dx12">DX12</button><button data-id="vulkan">Vulkan</button></div></div>
 <div class="split"><div><p>把岩石 211 的 38 页分成 20 页和 18 页两块。每块的顶点都能用 16 位局部索引访问。深度、速度和光追遮挡共用全精度位置与索引缓冲。</p>
 <div class="facts"><div>几何缓冲减少<b class="number" id="geomPercent"></b></div><div>计入光追资源后减少<b class="number" id="netPercent"></b></div></div>
-<p id="proxyOrder"></p><p class="small">主视图材质属性、分配器和在途资源另算。这里没有统计整场景显存。<a href="TypedProxy.md">打开分块、故障与遮挡记录</a></p></div>
+<p id="proxyOrder"></p><p class="small">主视图材质属性、分配器和在途资源另算。这里没有统计整场景显存。</p></div>
 <div class="plot"><div id="proxyBars"></div><div class="key"><span style="color:#8ce2ce">■ 位置与索引</span>　<span style="color:#ffac6c">■ 光追管理器资源</span>　单位 MiB</div>
 <div class="facts"><div>每帧绘制次数<b id="proxyDraws" class="number"></b></div><div>底层加速结构<b id="proxyBlas" class="number"></b></div></div>
 <div id="proxyCases" class="key"></div></div></div>
@@ -240,13 +240,13 @@ h1,h2,p{margin:0}h1,h2{font-family:"Source Han Serif SC","Songti SC",SimSun,seri
 <section id="budget"><div class="id">04 / RAY BUDGET</div>
 <div class="row"><h2>每像素要追踪几次？</h2><div class="switch" id="rayBackend"><button data-id="dx12">DX12</button><button data-id="vulkan">Vulkan</button></div></div>
 <div class="table"><table><thead><tr><th>样本</th><th>平均 FPS</th><th>Present P95 / ms</th><th>20 帧 MAE</th><th>画质</th></tr></thead><tbody id="rayTable"></tbody></table></div>
-<p class="small">固定客厅机位、两盏点灯，均启用双历史。两轮计时分别按样本数递减和递增运行。画质要同时通过静态误差、边缘细节和移灯响应检查。误差相对同种子的 4 样本双历史静态终点，参考与上方的单历史对照有别。<a href="G3Cost.md">查看预算与限制</a></p>
+<p class="small">固定客厅机位、两盏点灯，均启用双历史。两轮计时分别按样本数递减和递增运行。画质要同时通过静态误差、边缘细节和移灯响应检查。误差相对同种子的 4 样本双历史静态终点，参考与上方的单历史对照有别。</p>
 <div class="story"><div><div class="id">04 B / ADAPTIVE SAMPLING</div><h2>把射线留给边缘</h2>
 <p>当两路历史积累到 256 个样本，统一方案每像素改发一条初始射线。边缘方案在深度或法线突变处再多发一条。交错方案把边缘补样分到相邻的 8×8 像素块，轮流更新。灯光移动和恢复期都回到四条。</p></div>
 <div class="plot"><div class="facts" aria-live="polite"><div>统一方案 · 静态通过<b class="number" id="uniformSeeds"></b></div><div>边缘方案 · 静态通过<b class="number" id="edgeSeeds"></b></div></div>
 <p id="edgeError"></p><p id="tileCoverage"></p></div></div>
 <div class="table"><table><thead><tr><th>方案</th><th>场景</th><th>平均 FPS</th><th>Present P95 / ms</th><th>速度</th></tr></thead><tbody id="edgeTiming"></tbody></table></div>
-<p class="small">沿用本节后端选择。速度要求两个顺序均不低于 60 FPS、P95 不高于 16.67 毫秒。静态通过只统计四个种子的画面，未包括移动和冷启动。交错组还记录了覆盖指纹，不能据此单独归因帧率差。<a href="G3Adaptive.md">查看阶段分解</a></p></section>
+<p class="small">沿用本节后端选择。速度要求两个顺序均不低于 60 FPS、P95 不高于 16.67 毫秒。静态通过只统计四个种子的画面，未包括移动和冷启动。交错组还记录了覆盖指纹，不能据此单独归因帧率差。</p></section>
 <section id="perf"><div class="id">05 / FRAME TIME</div><h2>少发射线要付出多少画质代价？</h2><div class="table"><table><thead><tr><th>屏幕采样</th><th>射线占比</th><th>平均 FPS</th><th>Present P95 / ms</th><th>历史亮度波动</th></tr></thead><tbody id="perfbody"></tbody></table></div><div class="story"><p>每次对照在固定机位按基线、候选、候选、基线运行。每次预热 60 帧，测量 180 帧。表内斜线分隔两个独立场次，P95 目标为 16.67 ms。</p><p>历史亮度波动是四个种子下逐像素显示亮度样本标准差的平均值。数值越低越稳定。稀疏方案在几何不匹配时恢复完整追踪，仍有更高噪声。默认路径保持不变。</p></div></section>
 <section id="trajectory">
 <div class="id">06 / MOVING LIGHT</div>
@@ -272,7 +272,7 @@ h1,h2,p{margin:0}h1,h2{font-family:"Source Han Serif SC","Songti SC",SimSun,seri
 </div>
 <div class="switch" id="lightJump"><button data-id="85">静止</button><button data-id="120">移动中</button><button data-id="160">停稳 20 帧</button><button data-id="220">重新稳定</button></div>
 <p class="small" id="pathVerdict"></p>
-<p class="small">每轮测量 180 帧。曲线显示独立运行中对齐的同一逻辑时刻，帧间波动仍受系统负载影响。画质在另一组原生截图中检查。<a href="G3Adaptive.md">比较光照响应、时序和误差</a></p>
+<p class="small">每轮测量 180 帧。曲线显示独立运行中对齐的同一逻辑时刻，帧间波动仍受系统负载影响。画质在另一组原生截图中检查。</p>
 </section>
 <section id="support"><div class="id">04 C / FINITE LIGHTS</div>
 <div class="row"><h2>哪些射线可以提前排除？</h2><div id="supportApi" class="switch"><button data-id="dx12">DX12</button><button data-id="vulkan">Vulkan</button></div></div>
@@ -285,10 +285,10 @@ h1,h2,p{margin:0}h1,h2{font-family:"Source Han Serif SC","Songti SC",SimSun,seri
 <div class="key">第 120 帧，种子 2603。射线计数来自着色器发出的追踪调用。薄层透射可能使一条初始方向对应多次追踪。</div></div>
 <div class="table"><table><thead><tr><th>移灯计时</th><th>射线减少</th><th>平均 FPS</th><th>呈现 P95 / ms</th></tr></thead><tbody id="supportTime"></tbody></table></div>
 <p class="small" id="supportVerdict"></p>
-<p class="small">整轮测量 180 个间隔。图像基准是之前的分离策略，仍需另行满足全采样的收敛质量。<a href="G3Adaptive.md#support">具体资格与数值边界</a></p>
+<p class="small">整轮测量 180 个间隔。图像基准是之前的分离策略，仍需另行满足全采样的收敛质量。</p>
 </section>
 </main>
-<footer><div class="row"><b>RenderVerseX · 实验记录</b><nav><a href="VirtualGeometryGI.md">计划</a><a href="N3N4.md">流送验证</a><a href="AffineGeometry.md">峡谷岩石</a><a href="G3Response.md">双历史</a><a href="LiveClusters.md">索引页</a><a href="G3Adaptive.md">采样预算</a></nav></div><p class="small">双历史、光照缓存、几何计时和采样预算可切换后端。峡谷为 DX12，屏幕采样和高度场缺页对照为 Vulkan。<a href="DX12Recovery.md">DX12 硬件已恢复</a>。客厅为 Wig42 的 The Grey &amp; White Room，<a href="https://creativecommons.org/licenses/by/3.0/">CC BY 3.0</a>，<a href="https://github.com/ErfanMo77/gltf-research-scenes">ErfanMo77 转制 glTF</a>。本页展示引擎渲染、调光和缩小后的预览。地形由仓库程序生成。</p></footer>
+<footer><div class="row"><b>RenderVerseX · 实验记录</b></div><p class="small">双历史、光照缓存、几何计时和采样预算可切换后端。峡谷为 DX12，屏幕采样和高度场缺页对照为 Vulkan。客厅为 Wig42 的 The Grey &amp; White Room，<a href="https://creativecommons.org/licenses/by/3.0/">CC BY 3.0</a>，<a href="https://github.com/ErfanMo77/gltf-research-scenes">ErfanMo77 转制 glTF</a>。本页展示引擎渲染、调光和缩小后的预览。地形由仓库程序生成。</p></footer>
 <script>
 const d={{MEASUREMENTS}}, el=id=>document.getElementById(id),fmt=v=>v.toLocaleString('zh-CN');
 function buttons(id,start,onselect){

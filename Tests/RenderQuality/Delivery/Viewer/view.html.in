@@ -128,7 +128,7 @@ footer{border-top:1px solid var(--edge);margin:24px 0;padding-top:16px}
 <main>
   <header>
     <div class="brand">RenderVerseX</div>
-    <nav aria-label="相关文档"><a href="RenderingBaseline.md">基线报告</a><a href="RenderingDelivery.md">交付计划</a></nav>
+    <nav aria-label="相关文档"><a href="../Docs/build-truth.md#render-evidence">证据格式</a><a href="../Samples/RenderVerseSamples/REAL_SCENE_SHOWCASES.md">实景样例</a></nav>
   </header>
   <div class="row title">
     <div>

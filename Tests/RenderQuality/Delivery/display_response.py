@@ -227,12 +227,11 @@ def task(prefix, nick=None, mode=None, api=None):
 def checked_task(ledger, prefix, nick, mode, api, *, new=False):
     import joint_run as joint
     key, args, command = task(prefix,nick,mode,api)
-    feature = joint.active(ledger)
-    plan, = (t for t in feature["verification"] if t["id"] == key)
+    plan, = (t for t in ledger["verification"] if t["id"] == key)
     expect(plan, required=True, expectedArtifact=args[-1], command=command)
     path = scene.ROOT/args[-1]
     if new:
-        require(sys.argv[1:] == args and not any(e["verificationId"] == key for e in feature["evidence"]),
+        require(sys.argv[1:] == args and not any(e["verificationId"] == key for e in ledger["evidence"]),
                 "Wrong invocation or reused evidence")
         require(not path.exists() and path.parent.resolve(strict=True) == LAB, "Occupied or redirected output")
     return key, path
@@ -244,7 +243,7 @@ def product(ledger, prefix, live=False):
     require(prefix in (A,B,"media84"), "Unknown display archive")
     key = prefix+"-input-archive"
     path = LAB/(prefix+"-inputs/index.json")
-    spec, = (t for t in joint.active(ledger)["verification"] if t["id"] == key)
+    spec, = (t for t in ledger["verification"] if t["id"] == key)
     cmd = (f"& '{Path(sys.executable).as_posix()}' -B -X utf8 Tests/RenderQuality/Delivery/transport_cost.py "
            f"--prefix {prefix} --archive --output build/RVXBatch01/{prefix}-inputs/index.json")
     expect(spec, command=cmd, expectedArtifact=path.relative_to(scene.ROOT).as_posix(), required=True)
@@ -500,9 +499,8 @@ def inspect_files(source,nick,mode,api,frozen,requested):
 
 def replay(ledger,prefix,nick,mode,api,frozen):
     key, path = checked_task(ledger,prefix,nick,mode,api)
-    feature, = (f for f in ledger["features"] if f["id"] == "gfx-24")
-    entry, = (t for t in feature["verification"] if t["id"] == key)
-    proof, = (t for t in feature["evidence"] if t["verificationId"] == key)
+    entry, = (t for t in ledger["verification"] if t["id"] == key)
+    proof, = (t for t in ledger["evidence"] if t["verificationId"] == key)
     expect(proof, command=entry["command"], artifact=entry["expectedArtifact"])
     saved = parse(checked_bytes(path, proof["artifactSha256"]))
     expect(saved, schema="RVX.DisplayLaunch.v1", prefix=prefix, product=frozen, evidenceComplete=True,
@@ -623,7 +621,7 @@ def main():
     require(Path.cwd() == scene.ROOT, "Wrong repository root")
     choice = args.prefix, args.scene, args.mode, args.backend
     require(all((x is None) == bool(args.compare) for x in choice[1:]), "Mixed invocation")
-    ledger = parse(checked_bytes(scene.ROOT/"feature_list.json"))
+    ledger = matrix.load_index(scene.ROOT)
     key, output = checked_task(ledger,*choice,new=True)
     result = dict(schema="RVX.DisplayComparison.v1" if args.compare else "RVX.DisplayLaunch.v1",
                   prefix=args.prefix, evidenceComplete=False, passed=False, errors=[], diagnosticOnly=True,

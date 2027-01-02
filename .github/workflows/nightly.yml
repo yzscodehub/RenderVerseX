@@ -199,6 +199,15 @@ jobs:
             build/win_x64_qualification_debug/Tests/SampleReports
             build/win_x64_qualification_debug/Tests/StartupTimelines
           if-no-files-found: error
+      - name: Upload verification receipts
+        if: ${{ always() && (success() || hashFiles('build/Verification/BuildTruth.*.json', 'build/Verification/RequiredSuite.*.json') != '') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-windows-verification
+          path: |
+            build/Verification/BuildTruth.*.json
+            build/Verification/RequiredSuite.*.json
+          if-no-files-found: error
 
   linux-full:
     name: Linux Full Validation
@@ -256,6 +265,15 @@ jobs:
           path: |
             build/linux_x64_debug/BuildTruth
             build/linux_x64_nightly_compatibility_debug/BuildTruth
+      - name: Upload verification receipts
+        if: ${{ always() && (success() || hashFiles('build/Verification/BuildTruth.*.json', 'build/Verification/RequiredSuite.*.json') != '') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-linux-verification
+          path: |
+            build/Verification/BuildTruth.*.json
+            build/Verification/RequiredSuite.*.json
+          if-no-files-found: error
 
   linux-tsan-full:
     name: Linux Full TSAN Integration
@@ -296,6 +314,15 @@ jobs:
         with:
           name: nightly-linux-tsan
           path: build/linux_x64_tsan/BuildTruth
+      - name: Upload verification receipts
+        if: ${{ always() && (success() || hashFiles('build/Verification/BuildTruth.*.json', 'build/Verification/RequiredSuite.*.json') != '') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-linux-tsan-verification
+          path: |
+            build/Verification/BuildTruth.*.json
+            build/Verification/RequiredSuite.*.json
+          if-no-files-found: error
 
   macos-full:
     name: macOS ARM64 Full Validation
@@ -330,3 +357,12 @@ jobs:
         with:
           name: nightly-macos
           path: build/mac_arm64_debug/BuildTruth
+      - name: Upload verification receipts
+        if: ${{ always() && (success() || hashFiles('build/Verification/BuildTruth.*.json', 'build/Verification/RequiredSuite.*.json') != '') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-macos-verification
+          path: |
+            build/Verification/BuildTruth.*.json
+            build/Verification/RequiredSuite.*.json
+          if-no-files-found: error

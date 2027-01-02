@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 
 import gi_ao_repeat as ao
-from matrix import checked_bytes, expect, parse, require, uint
+from matrix import load_index, checked_bytes, expect, parse, require, uint
 import scene_transport as scene
 
 
@@ -209,7 +209,7 @@ def collect(result):
     prefix, count = result["prefix"], result["count"]
     require(re.fullmatch("[A-Za-z0-9][A-Za-z0-9-]*", prefix) and type(count) is int and count >= 3,
             "Expected at least three independent AO runs")
-    ledger = parse(checked_bytes(scene.ROOT/"feature_list.json"))
+    ledger = load_index(scene.ROOT)
     host = ao.capture.first.product(prefix, "vulkan", ledger)
     result.update(archiveSha256=host["archiveSha256"], executableSha256=host["executableSha256"])
     data = [read(prefix, i, ledger, host) for i in range(1, count+1)]

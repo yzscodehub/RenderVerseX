@@ -150,8 +150,7 @@ class Isolation(unittest.TestCase):
                    "Tests/RenderQuality/Delivery/transport_cost.py --prefix media84 --archive --output "+expected)
         task = dict(id=key,required=True,command=command,expectedArtifact=expected)
         record = dict(verificationId=key,command=command+" --other",exitCode=0,result="passed",artifact=expected)
-        ledger = dict(activeFeature="gfx-24",features=[dict(id="gfx-24",status="active",
-                      verification=[task],evidence=[record])])
+        ledger = dict(verification=[task], evidence=[record])
         with self.assertRaises(ValueError):
             audit.bound_index(ledger,label)
 

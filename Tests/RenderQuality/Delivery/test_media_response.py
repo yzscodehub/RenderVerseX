@@ -31,7 +31,7 @@ class MediaControls(unittest.TestCase):
             self.assertIn(str(stem)+".ppm",audit.request(case))
         old = "media84-bistro-unshadowed-dx12"
         spec = dict(id=old,command="old",required=True,expectedArtifact="build/RVXBatch01/"+old+".json")
-        ledger = {"features":[dict(id="gfx-24",verification=[spec],evidence=[])]}
+        ledger = dict(verification=[spec],evidence=[])
         with self.assertRaises(ValueError):
             audit.verify_request(ledger,target,fresh=False)
         with self.assertRaises(ValueError):

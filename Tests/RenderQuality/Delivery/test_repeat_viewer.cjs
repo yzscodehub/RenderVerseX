@@ -6,7 +6,7 @@ const {pathToFileURL} = require('node:url');
 const {createHash} = require('node:crypto');
 const {chromium} = require('playwright');
 
-const source = path.resolve('ArchitectureReview/SceneRepeatability.html');
+const source = path.resolve('build/SceneRepeatability.html');
 const output = path.resolve(process.argv[2]);
 const entry = pathToFileURL(source).href;
 const raw = fs.readFileSync(source);

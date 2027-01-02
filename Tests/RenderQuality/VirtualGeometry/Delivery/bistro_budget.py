@@ -13,7 +13,7 @@ import bistro_parents as study
 import cut_budget as cut
 import parent_geometry as parent
 import scene_page_inputs as pages
-from matrix import checked_bytes, digest, expect, parse, require
+from matrix import load_index, checked_bytes, digest, expect, parse, require
 from scene_outliers import registered
 
 
@@ -331,7 +331,7 @@ def independent_controls(instances, raw_pages, projected, verify_open, cache):
 
 
 def collect(result, path):
-    ledger = parse(checked_bytes(pages.ROOT/"feature_list.json"))
+    ledger = load_index(pages.ROOT)
     doc, pin, previous, (item, meshes, rows, v2) = source(path, ledger)
     result.update(inputPath=pages.relative(path.absolute()), inputSha256=pin, source=doc["source"],
                   sourceStudySha256=doc["inputSha256"], priorStudySha256=doc["priorSha256"],

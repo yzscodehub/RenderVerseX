@@ -11,10 +11,12 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import subprocess
 import sys
 from collections import defaultdict, deque
-from pathlib import Path, PurePosixPath
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Iterable
 
 from architecture_gate_common import GateInputError, resolve_repo_root, run_gate
@@ -35,12 +37,17 @@ REQUIRED_JOBS = (
 )
 PRIMARY_BACKENDS = ("DX12", "Vulkan", "Metal")
 COMPATIBILITY_BACKENDS = ("DX11", "OpenGL")
-GLOBAL_FILES = {
-    "CMakeLists.txt",
-    "CMakePresets.json",
+WINDOWS_DEVICE = re.compile(
+    r"^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³]) *(?:\.|$)",
+    re.IGNORECASE,
+)
+BUILD_FILENAMES = {
+    "cmakelists.txt",
+    "cmakepresets.json",
+    "cmakeuserpresets.json",
     "vcpkg.json",
     "vcpkg-configuration.json",
-    "Docs/module-boundaries.json",
+    "cmakelists.txt.in",
 }
 GLOBAL_PREFIXES = (
     ".github/",
@@ -87,21 +94,34 @@ COMPATIBILITY_SENSITIVE_MODULES = {
 
 
 def normalize_changed_file(value: str) -> str:
-    text = value.strip().replace("\\", "/")
-    path = PurePosixPath(text)
-    if (not text or path.is_absolute() or text.startswith("/")
-            or any(part in {"", ".", ".."} for part in path.parts)):
+    # Check raw components before pathlib can collapse dots or empty segments.
+    if not isinstance(value, str):
+        raise GateInputError("changed file must be a string")
+    text = value.replace("\\", "/")
+    if (any(ord(c) < 32 or c in '<>:"|?*\x7f' or 0xD800 <= ord(c) <= 0xDFFF
+            for c in text)
+            or any(not part or part != part.strip() or part.endswith(".")
+                   or WINDOWS_DEVICE.match(part)
+                   for part in text.split("/"))):
         raise GateInputError(f"changed file is not a safe repository-relative path: {value!r}")
-    return path.as_posix()
+    return text
 
 
-def discover_changed_files(root: Path, base_ref: str, head_ref: str) -> list[str]:
-    if not base_ref.strip() or not head_ref.strip():
-        raise GateInputError("base and head refs must be non-empty")
+@dataclass(frozen=True)
+class GitChanges:
+    paths: tuple[str, ...]
+    indirect: frozenset[str]
+
+
+def discover_git_changes(root: Path, base_ref: str, head_ref: str) -> GitChanges:
+    if any(not ref.strip() or "\0" in ref or ref.startswith("-") for ref in (base_ref, head_ref)):
+        raise GateInputError("base and head must be non-empty Git refs")
+    # Report moves as delete/add pairs regardless of the user's diff.renames.
     command = [
         "git", "-c", f"safe.directory={root.as_posix()}",
         "-c", "core.quotePath=false", "diff",
-        "--name-only", "-z", "--diff-filter=ACDMRTUXB", f"{base_ref}...{head_ref}",
+        "--no-renames", "--no-relative", "--raw", "--no-abbrev", "-z", "--ignore-submodules=none",
+        "--end-of-options", f"{base_ref}...{head_ref}", "--",
     ]
     try:
         result = subprocess.run(
@@ -109,15 +129,44 @@ def discover_changed_files(root: Path, base_ref: str, head_ref: str) -> list[str
             cwd=root,
             check=False,
             capture_output=True,
-            text=True,
-            encoding="utf-8",
         )
     except OSError as error:
         raise GateInputError(f"cannot execute git change discovery: {error}") from error
     if result.returncode != 0:
-        diagnostic = result.stderr.strip() or result.stdout.strip() or "unknown git error"
+        diagnostic = (result.stderr.strip() or result.stdout.strip()).decode(
+            "utf-8", errors="replace"
+        ) or "unknown git error"
         raise GateInputError(f"git change discovery failed: {diagnostic}")
-    return sorted({normalize_changed_file(item) for item in result.stdout.split("\0") if item})
+    if not result.stdout:
+        return GitChanges((), frozenset())
+    try:
+        paths = result.stdout.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise GateInputError("git returned a non-UTF-8 path") from error
+    # Git always uses slash separators. A literal backslash would change ownership
+    # if interpreted as a Windows separator.
+    if not paths.endswith("\0") or "\\" in paths:
+        raise GateInputError("git returned malformed or ambiguous paths")
+    # --no-renames makes each record exactly one header and one pathname.
+    # Modes come from both revisions even for links not materialized on Windows.
+    fields = paths[:-1].split("\0")
+    if len(fields) % 2:
+        raise GateInputError("truncated Git diff record")
+    names, indirect = set(), set()
+    for header, raw in zip(fields[::2], fields[1::2], strict=True):
+        record = re.fullmatch(r":([0-7]{6}) ([0-7]{6}) [0-9a-f]+ [0-9a-f]+ [ADMT]", header)
+        if not record:
+            raise GateInputError("unexpected Git diff header")
+        name = normalize_changed_file(raw)
+        names.add(name)
+        if set(record.groups()).intersection({"120000", "160000"}):
+            indirect.add(name)
+    return GitChanges(tuple(sorted(names)), frozenset(indirect))
+
+
+def discover_changed_files(root: Path, base_ref: str, head_ref: str) -> list[str]:
+    """Return just the filenames for consumers that do not select validation."""
+    return list(discover_git_changes(root, base_ref, head_ref).paths)
 
 
 def reverse_module_closure(policy: Policy, changed_modules: Iterable[str]) -> list[str]:
@@ -138,27 +187,47 @@ def reverse_module_closure(policy: Policy, changed_modules: Iterable[str]) -> li
     return sorted(visited)
 
 
-def classify_changes(policy: Policy, changed_files: Iterable[str]) -> dict[str, Any]:
+def classify_changes(policy: Policy, changed_files: Iterable[str],
+                     indirect: frozenset[str] = frozenset()) -> dict[str, Any]:
     modules: set[str] = set()
     unknown: list[str] = []
     global_sensitive: list[str] = []
     documentation: list[str] = []
     platform_paths: list[str] = []
     for relative in sorted(set(changed_files)):
-        if (relative in GLOBAL_FILES or relative.startswith(GLOBAL_PREFIXES)
+        lowered = relative.casefold()
+        filename = lowered.rsplit("/", 1)[-1]
+        if (filename in BUILD_FILENAMES or filename.endswith((".cmake", ".cmake.in"))
+                or lowered in {"docs/module-boundaries.json", "docs/engine-capabilities.json"}
+                or lowered.startswith(GLOBAL_PREFIXES)
                 or relative.startswith(POLICY_SCRIPT_PREFIXES)):
             global_sensitive.append(relative)
             continue
-        module_id = policy.module_for_path(policy.root / relative)
+        module_id = policy.module_for_relative_path(Path(relative))
+        path = policy.root / relative
+        try:
+            resolved = path.resolve()
+        except (OSError, RuntimeError):
+            resolved = None
+        if relative in indirect or resolved != path:
+            # A replacement link must not erase the previous Git owner's impact.
+            unknown.append(relative)
+            if resolved is not None and resolved.is_relative_to(policy.root):
+                target = policy.module_for_relative_path(resolved.relative_to(policy.root))
+                if target:
+                    modules.add(target)
+            if module_id:
+                modules.add(module_id)
+            continue
         if module_id is not None:
             modules.add(module_id)
-            lowered = relative.casefold()
             if (lowered.endswith(".mm") or "/platform/" in lowered
                     or "/windows/" in lowered or "/linux/" in lowered
                     or "/macos/" in lowered or "/apple/" in lowered):
                 platform_paths.append(relative)
             continue
-        if relative.startswith("Docs/") or relative in {"README.md", "AGENTS.md"}:
+        if ((relative.startswith("Docs/") and lowered.endswith(".md"))
+                or relative in {"README.md", "AGENTS.md"}):
             documentation.append(relative)
         else:
             unknown.append(relative)
@@ -208,15 +277,17 @@ def _read_evidence(path: Path | None) -> dict[str, Any]:
 
 def build_plan(
     policy: Policy,
-    changed_files: Iterable[str],
+    changed_files: Iterable[str] | GitChanges,
     *,
     base_ref: str,
     head_ref: str,
     mode: str,
     evidence: dict[str, Any],
 ) -> dict[str, Any]:
-    normalized = sorted({normalize_changed_file(item) for item in changed_files})
-    classification = classify_changes(policy, normalized)
+    indirect = changed_files.indirect if isinstance(changed_files, GitChanges) else frozenset()
+    paths = changed_files.paths if isinstance(changed_files, GitChanges) else changed_files
+    normalized = sorted({normalize_changed_file(item) for item in paths})
+    classification = classify_changes(policy, normalized, indirect)
     changed_modules = classification["changedModules"]
     affected_modules = reverse_module_closure(policy, changed_modules)
     global_or_unknown = bool(
@@ -317,7 +388,7 @@ def main() -> int:
     changed_files = (
         [normalize_changed_file(item) for item in args.changed_file]
         if args.changed_file
-        else discover_changed_files(root, args.base_ref, args.head_ref)
+        else discover_git_changes(root, args.base_ref, args.head_ref)
     )
     evidence_path = args.observation_evidence
     if evidence_path is not None and not evidence_path.is_absolute():

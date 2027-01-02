@@ -32,6 +32,10 @@ WORKFLOWS = {
     },
     "weekly.yml": {"soak"},
 }
+VERIFICATION_RECEIPT_GLOBS = (
+    "build/Verification/BuildTruth.*.json",
+    "build/Verification/RequiredSuite.*.json",
+)
 
 PR_SMOKE_PRESETS = {
     "win_x64_pr_debug": "win_x64_pr_debug_smoke",
@@ -300,6 +304,36 @@ def _check_build_truth_adapters(filename: str, jobs: dict[str, str]) -> list[str
     return findings
 
 
+def _check_verification_uploads(filename: str, jobs: dict[str, str]) -> list[str]:
+    findings = []
+    for name, block in jobs.items():
+        if not re.search(r"Scripts/run_(?:required_suite|build_truth)\.ps1\b", block):
+            continue
+        # Keep the original evidence artifact layout for downstream jobs. The
+        # receipt upload has its own artifact and is required on success.
+        uploads = re.findall(
+            r"^      - name: Upload verification receipts\n((?:        [^\n]*\n?)+)",
+            block,
+            re.M,
+        )
+        upload = uploads[0] if len(uploads) == 1 else ""
+        path = re.search(r"^          path: \|\n((?: {12}[^\n]*\n?)+)", upload, re.M)
+        paths = tuple(line.strip() for line in path[1].splitlines()) if path else ()
+        hash_patterns = ", ".join(f"'{pattern}'" for pattern in VERIFICATION_RECEIPT_GLOBS)
+        if paths != VERIFICATION_RECEIPT_GLOBS or not all(
+            token in upload.splitlines()
+            for token in (
+                f"        if: ${{{{ always() && (success() || hashFiles({hash_patterns}) != '') }}}}",
+                "        uses: actions/upload-artifact@v4",
+                "          if-no-files-found: error",
+            )
+        ):
+            findings.append(
+                f"{filename} {name} must upload only Build Truth and Required Suite verification receipts"
+            )
+    return findings
+
+
 def _preset_names(data: dict[str, object], category: str) -> set[str]:
     entries = data.get(category)
     if not isinstance(entries, list):
@@ -342,6 +376,7 @@ def validate(root: Path) -> list[str]:
         workflow_text[filename] = text
         workflow_jobs[filename] = jobs
         findings.extend(_check_build_truth_adapters(filename, jobs))
+        findings.extend(_check_verification_uploads(filename, jobs))
         actual_jobs = set(jobs)
         if actual_jobs != required_jobs:
             findings.append(
@@ -932,7 +967,6 @@ def validate(root: Path) -> list[str]:
             f"-RequiredLabel {contract['label']}",
             f"-ExpectedTestCount {contract['count']}",
             "BuildTruth",
-            ".agent-harness/receipts/RequiredSuite.*.json",
             "if-no-files-found: error",
             *contract["evidence"],
         ):

@@ -42,7 +42,7 @@ class PrelaunchRetryTests(unittest.TestCase):
         self.resumed = folder/(self.retry+".json")
         self.resumed.write_text(json.dumps(dict(command=success["command"], exitCode=0, sha256="1"*64,
                                                start="2026-01-01T00:01:00Z", end=success["recordedAt"])), encoding="utf8")
-        self.ledger = dict(features=[dict(id="gfx-24", verification=tasks, evidence=[self.proof, success])])
+        self.ledger = dict(verification=tasks, evidence=[self.proof, success])
         self.tasks = tasks
 
     def resolve(self):

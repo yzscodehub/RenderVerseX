@@ -103,9 +103,8 @@ def capture_command(run, api, profile, mib):
 
 def registered(path, ledger, run, command):
     sha = history.registered_hash(path, ledger, run)
-    feature, = [f for f in ledger["features"] if f["id"] == "gfx-24"]
-    task, = [v for v in feature["verification"] if v["id"] == run]
-    entry, = [v for v in feature["evidence"] if v["verificationId"] == run]
+    task, = [v for v in ledger["verification"] if v["id"] == run]
+    entry, = [v for v in ledger["evidence"] if v["verificationId"] == run]
     expect(task, command=command, required=True, expectedArtifact=path.relative_to(ROOT).as_posix())
     expect(entry, command=command)
     return sha
@@ -329,10 +328,9 @@ def compare(stock, charged):
 def collect(path, stock, budgeted, mib, *, tables=False):
     require(stock != budgeted and all(re.fullmatch("[A-Za-z0-9-]+", v) for v in (stock, budgeted)) and
             type(mib) is int and 0 < mib <= 0xffffffff, "Invalid capture selection")
-    ledger = parse(checked_bytes(ROOT / "feature_list.json"))
+    ledger = matrix.load_index(ROOT)
     baseline, matrix_sha = history.registered_matrix(path, ledger)
-    original, = [entry for f in ledger["features"] if f["id"] == "gfx-24"
-                 for entry in f["verification"] if entry["id"] == "delivery-matrix"]
+    original, = [entry for entry in ledger["verification"] if entry["id"] == "delivery-matrix"]
     require(re.fullmatch(r"& '[^']+/python\.exe' -B -X utf8 Tests/RenderQuality/Delivery/matrix\.py "
                          r"--build build/win_x64_release --prefix delivery01 --output build/RVXBatch01/matrix\.json",
                          original["command"]), "Unexpected baseline invocation")

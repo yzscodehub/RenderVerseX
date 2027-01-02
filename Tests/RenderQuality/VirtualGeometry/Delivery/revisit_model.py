@@ -296,9 +296,8 @@ def program_pins(ledger):
     path = HOME/"vg66-build.log"
     pin = history_parity.registered_hash(path, ledger, "vg66-build")
     read(path, pin)
-    feature, = [row for row in ledger["features"] if row["id"] == "gfx-24"]
-    task, = [row for row in feature["verification"] if row["id"] == "vg66-build"]
-    proof, = [row for row in feature["evidence"] if row["verificationId"] == "vg66-build"]
+    task, = [row for row in ledger["verification"] if row["id"] == "vg66-build"]
+    proof, = [row for row in ledger["evidence"] if row["verificationId"] == "vg66-build"]
     require(task["required"] is True and task["command"] == proof["command"] and
             task["expectedArtifact"] == proof["artifact"] == path.relative_to(ROOT).as_posix() and
             "RVXGeometryStreamingLab" in task["command"], "Missing streaming lab build binding")
@@ -378,13 +377,12 @@ def main():
     fields = ["--backend", args.backend, "--output", relative]
     command_line = (f"& '{Path(sys.executable).as_posix()}' -B -X utf8 "
                     "Tests/RenderQuality/VirtualGeometry/Delivery/revisit_model.py " + " ".join(fields))
-    ledger = pages.parse(read(ROOT/"feature_list.json"))
-    feature, = [f for f in ledger["features"] if f["id"] == "gfx-24"]
-    spec, = [s for s in feature["verification"] if s["id"] == key]
+    ledger = matrix.load_index(ROOT)
+    spec, = [s for s in ledger["verification"] if s["id"] == key]
     pages.expect(spec, required=True, command=command_line, expectedArtifact=relative)
     require(Path.cwd() == ROOT and sys.argv[1:] == fields and HOME.resolve(strict=True) == HOME and
             args.output.absolute() == output and not os.path.lexists(folder) and not os.path.lexists(output) and
-            not any(e["verificationId"] == key for e in feature["evidence"]), "Wrong task or occupied output")
+            not any(e["verificationId"] == key for e in ledger["evidence"]), "Wrong task or occupied output")
     result = dict(schema="RVX.PhysicalV2Revisit.v1", runId=key, evidenceComplete=False, passed=False, errors=[],
                   diagnosticOnly=True, visualApproval=False, performanceQualification=False, productQualification=False,
                   backend=args.backend, extent=list(EXTENT), physicalSlots=2, bytesPerSlot=SIZE, slotPoolBytes=2*SIZE,

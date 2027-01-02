@@ -9,7 +9,7 @@ import numpy as np
 
 import gorge_sampling as audit
 from gorge_viewer import read_report
-from matrix import checked_bytes, expect, parse, require, uint
+from matrix import load_index, checked_bytes, expect, parse, require, uint
 import scene_transport as scene
 
 
@@ -259,12 +259,11 @@ def summarize(reports, groups):
 
 
 def collect(result):
-    ledger = parse(checked_bytes(scene.ROOT/"feature_list.json"))
-    feature, = (f for f in ledger["features"] if f["id"] == "gfx-24")
+    ledger = load_index(scene.ROOT)
     product = result["product"] = audit.product()
     reports = result["reports"]
     for which in ROUNDS:
-        reports[which] = replay(result[which],result["backend"],ledger,feature,product,result["pins"])
+        reports[which] = replay(result[which],result["backend"],ledger,ledger,product,result["pins"])
     runs = [r for doc in reports.values() for r in doc["observations"].values()]
     require(len({r["run"] for r in runs}) == 12, "A run cannot stand in for its own repeat")
     for row in runs[1:]:

@@ -84,7 +84,7 @@ def registered_task(ledger,prefix,mode,*,nick=None,role=None,api=None,actual=Non
     key,fields = command_arguments(prefix,mode,nick=nick,role=role,api=api)
     if actual is not None:
         require(actual==fields, "Actual crossover arguments differ from the fixed study")
-    spec, = [r for r in active(ledger)["verification"] if r["id"]==key]
+    spec, = [r for r in ledger["verification"] if r["id"]==key]
     python = Path(sys.executable).as_posix()
     script = "Tests/RenderQuality/VirtualGeometry/Delivery/joint_run.py"
     expected = f"& '{python}' -B -X utf8 {script} " + " ".join(fields)
@@ -118,14 +118,9 @@ def cross_transport(before, after, paged):
                 passed=not changed and all(planes.values()))
 
 
-def active(ledger):
-    feature, = [f for f in ledger["features"] if f["id"] == "gfx-24"]
-    return feature
-
-
 def load_evidence(ledger, key, path):
-    entry, = [r for r in active(ledger)["verification"] if r["id"] == key]
-    record, = [r for r in active(ledger)["evidence"] if r["verificationId"] == key]
+    entry, = [r for r in ledger["verification"] if r["id"] == key]
+    record, = [r for r in ledger["evidence"] if r["verificationId"] == key]
     require(path == ROOT / entry["expectedArtifact"], "Unexpected registered path " + key)
     expect(entry, required=True)
     expect(record, command=entry["command"], exitCode=0, result="passed", artifact=entry["expectedArtifact"])
@@ -137,7 +132,7 @@ def registered_archive(ledger, prefix):
     output = f"build/RVXBatch01/{prefix}-inputs/index.json"
     command = (f"& '{Path(sys.executable).as_posix()}' -B -X utf8 Tests/RenderQuality/Delivery/transport_cost.py "
                f"--prefix {prefix} --archive --output {output}")
-    spec, = (p for p in active(ledger)["verification"] if p["id"] == key)
+    spec, = (p for p in ledger["verification"] if p["id"] == key)
     expect(spec, required=True, expectedArtifact=output, command=command)
     return ROOT/output
 
@@ -706,11 +701,11 @@ def cli():
     output=LAB/(key+".json")
     require(output==args.output.absolute() and not output.exists() and LAB.resolve(strict=True)==LAB,
             "Output already occupied, redirected or not canonical")
-    ledger=parse(checked_bytes(ROOT/"feature_list.json"))
+    ledger=matrix.load_index(ROOT)
     require(registered_task(ledger,prefix,args.mode,nick=args.scene,role=args.role,api=args.backend,
                             actual=sys.argv[1:])==key, "Wrong task identifier")
-    spec,=[x for x in active(ledger)["verification"] if x["id"]==key]
-    require(ROOT/spec["expectedArtifact"]==output and not any(r["verificationId"]==key for r in active(ledger)["evidence"]),
+    spec,=[x for x in ledger["verification"] if x["id"]==key]
+    require(ROOT/spec["expectedArtifact"]==output and not any(r["verificationId"]==key for r in ledger["evidence"]),
             "Missing or already used task identity")
     result=dict(evidenceComplete=False,passed=False,errors=[],performanceQualification=False,
                 visualApproval=False,diagnosticOnly=True,

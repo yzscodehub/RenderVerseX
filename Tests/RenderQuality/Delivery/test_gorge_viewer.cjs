@@ -6,7 +6,7 @@ const path = require('node:path');
 const {pathToFileURL} = require('node:url');
 const {chromium} = require('playwright');
 
-const source = path.resolve('ArchitectureReview/SceneSampling.html');
+const source = path.resolve('build/SceneSampling.html');
 const output = path.resolve(process.argv[2]);
 const root = path.resolve('build/RVXBatch01');
 const assets = path.join(root,'sample05-viewer');

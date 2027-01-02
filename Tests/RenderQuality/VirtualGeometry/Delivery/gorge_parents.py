@@ -12,7 +12,7 @@ import cut_budget as cut
 import parent_geometry as parent
 import rt_parts
 import scene_page_inputs as pages
-from matrix import checked_bytes, digest, expect, parse, require
+from matrix import load_index, checked_bytes, digest, expect, parse, require
 from scene_outliers import registered
 
 
@@ -32,7 +32,7 @@ def dependencies():
 
 
 def source(path, result):
-    ledger = parse(checked_bytes(pages.ROOT/"feature_list.json"))
+    ledger = load_index(pages.ROOT)
     doc, pin, archive = parent.load_input(path, ledger)
     _, prior_pin = accounting.bind_prior(ledger, doc, pin)
     prior_path = HOME/"vg62-parent.json"

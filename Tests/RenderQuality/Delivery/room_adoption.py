@@ -270,7 +270,7 @@ if __name__=="__main__":
     doc = dict(schema="RVX.RoomArrivalCheck.v1",performanceQualification=False,visualApproval=False,
                scope="The frame-bound draw plan is preserved separately. Exact image and workload repeats use the same backend.")
     try:
-        ledger = parse(checked_bytes(scene.ROOT/"feature_list.json"))
+        ledger = matrix.load_index(scene.ROOT)
         doc.update((measure if opts.clock else collect)(ledger))
     except (ValueError,TypeError,IndexError,KeyError,OSError,OverflowError,RuntimeError) as exc:
         doc.update(passed=False,evidenceComplete=False,errors=[f"{type(exc).__name__}: {exc}"])

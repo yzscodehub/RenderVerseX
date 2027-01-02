@@ -11,7 +11,7 @@ import numpy as np
 
 import gi_velocity_repeat as velocity
 import gorge_window_shift as windows
-from matrix import checked_bytes, digest, expect, parse, require
+from matrix import load_index, checked_bytes, digest, expect, parse, require
 import occlusion_programs as occlusion
 import pack_equivalence as inventory
 import scene_transport as scene
@@ -179,10 +179,9 @@ def stage_delta(prefixes):
 
 
 def replay(ledger, mode, prefix, baseline):
-    feature, = (f for f in ledger["features"] if f["id"] == "gfx-24")
     key = prefix+"-velocity"
-    task, = (t for t in feature["verification"] if t["id"] == key)
-    proof, = (p for p in feature["evidence"] if p["verificationId"] == key)
+    task, = (t for t in ledger["verification"] if t["id"] == key)
+    proof, = (p for p in ledger["evidence"] if p["verificationId"] == key)
     path = HOME/(key+".json")
     relative = path.relative_to(scene.ROOT).as_posix()
     expect(task, required=True, expectedArtifact=relative)
@@ -215,7 +214,7 @@ def replay(ledger, mode, prefix, baseline):
     expect(proof, exitCode=0 if passed else 1, result="passed" if passed else "failed")
     require(velocity.ao.capture.first.product(prefix, "vulkan", ledger) == host, "Archive changed during audit")
     summary = summarize(pairs)
-    return raw, dict(runs=runs, prefix=prefix, builds=build_chain(feature, prefix), archiveSha256=host["archiveSha256"],
+    return raw, dict(runs=runs, prefix=prefix, builds=build_chain(ledger, prefix), archiveSha256=host["archiveSha256"],
                      executableSha256=host["executableSha256"],
                      velocitySha256=proof["artifactSha256"], passed=passed, **summary)
 
@@ -242,7 +241,7 @@ def collect(result):
     prefixes = result["prefixes"]
     require(len(set(prefixes.values())) == 3 and all(re.fullmatch("[A-Za-z0-9][A-Za-z0-9-]*", k)
             for k in prefixes.values()), "Expected three independent prefixes")
-    ledger = parse(checked_bytes(scene.ROOT/"feature_list.json"))
+    ledger = load_index(scene.ROOT)
     result["staging"] = stage_delta(prefixes)
     base = velocity.ao.capture.first.product("horizon56e", "vulkan", ledger)
     result["referenceArchiveSha256"] = base["archiveSha256"]

@@ -12,7 +12,7 @@ import adaptive_capture as capture
 import gather_rejections as rejections
 import gi_stages as linear
 import gorge_sampling as audit
-from matrix import checked_bytes, digest, expect, parse, require, uint
+from matrix import load_index, checked_bytes, digest, expect, parse, require, uint
 import scene_ray_programs as programs
 import scene_transport as scene
 import screen_programs as shaders
@@ -245,7 +245,7 @@ def collect(result):
     api = result["backend"]
     require(api in scene.APIS and len({result[k] for k in ROLES}) == 3 and
             all(re.fullmatch("[A-Za-z0-9][A-Za-z0-9-]*", result[k]) for k in ROLES), "Wrong comparison labels")
-    ledger = parse(checked_bytes(scene.ROOT/"feature_list.json"))
+    ledger = load_index(scene.ROOT)
     products, archives = {}, {}
     for role in ROLES:
         try:

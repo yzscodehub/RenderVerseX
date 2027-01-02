@@ -44,6 +44,11 @@ SIMPLE_INCLUDE_GENEX = re.compile(
 )
 INCLUDE_PREFIX = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 VALID_DOMAINS = frozenset({"runtime", "developer", "programs", "editor", "samples", "tests"})
+SOURCE_ROOTS_BY_DOMAIN = {
+    "runtime": ("Source", "Runtime"),
+    "developer": ("Source", "Developer"),
+    "programs": ("Source", "Programs"),
+}
 VALID_LAYERS = frozenset({
     "adapter", "backend", "composition", "contract", "feature", "foundation",
     "platform", "product", "render", "tooling", "validation",
@@ -106,6 +111,10 @@ class Policy:
             relative = path.resolve().relative_to(self.root)
         except ValueError:
             return None
+        return self.module_for_relative_path(relative)
+
+    def module_for_relative_path(self, relative: Path) -> str | None:
+        """Match a normalized inventory or Git path without following worktree links."""
         matches = [
             module for module in self.modules.values()
             if relative == module.path or relative.parts[:len(module.path.parts)] == module.path.parts
@@ -258,6 +267,23 @@ def load_manifest(root: Path, raw_path: str) -> tuple[dict[str, Module], dict[st
         layer = _nonempty_string(entry["layer"], f"{context}.layer")
         if domain not in VALID_DOMAINS:
             raise GateInputError(f"{context}.domain is not a supported domain: {domain}")
+        source_root = SOURCE_ROOTS_BY_DOMAIN.get(domain)
+        if source_root is not None and (
+            module_path.parts[:len(source_root)] != source_root
+            or len(module_path.parts) == len(source_root)
+        ):
+            raise GateInputError(
+                f"{context}.path for {domain} must be beneath {'/'.join(source_root)}/: "
+                f"{module_path.as_posix()}"
+            )
+        if source_root is None and any(
+            folded_parts[:len(parts)] == tuple(part.casefold() for part in parts)
+            for parts in SOURCE_ROOTS_BY_DOMAIN.values()
+        ):
+            raise GateInputError(
+                f"{context}.path uses a reserved Source directory for domain {domain}: "
+                f"{module_path.as_posix()}"
+            )
         if layer not in VALID_LAYERS:
             raise GateInputError(f"{context}.layer is not a supported layer: {layer}")
         owner = _nonempty_string(entry["owner"], f"{context}.owner")

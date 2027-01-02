@@ -8,7 +8,7 @@ import adaptive_capture as capture
 import adaptive_pairs as pairs
 import gi_stages
 import gorge_ray_source as trace
-from matrix import checked_bytes, expect, parse, require
+from matrix import load_index, checked_bytes, expect, parse, require
 import scene_transport as scene
 import station_repeat
 
@@ -54,7 +54,7 @@ def read(prefix, i, ledger, host):
 def collect(result):
     prefix, host_id = result["prefix"], result["host"]
     require(all(re.fullmatch("[A-Za-z0-9][A-Za-z0-9-]*", v) for v in (prefix, host_id)), "Invalid diagnostic label")
-    ledger = parse(checked_bytes(scene.ROOT/"feature_list.json"))
+    ledger = load_index(scene.ROOT)
     host = capture.first.product(host_id, "vulkan", ledger)
     result.update(archiveSha256=host["archiveSha256"], executableSha256=host["executableSha256"])
     runs, grids = result["observations"], []

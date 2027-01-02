@@ -141,31 +141,26 @@ try
         throw "Working-source fingerprint did not change after untracked content changed."
     }
 
-    New-Item -ItemType Directory -Path (Join-Path $fingerprintRoot ".agent-harness\receipts") | Out-Null
-    Set-Content -LiteralPath (Join-Path $fingerprintRoot "feature_list.json") -Value "ledger-one" -Encoding utf8
-    Set-Content -LiteralPath (Join-Path $fingerprintRoot "progress.md") -Value "progress-one" -Encoding utf8
-    Set-Content -LiteralPath (Join-Path $fingerprintRoot "session-handoff.md") -Value "handoff-one" -Encoding utf8
-    Set-Content -LiteralPath (Join-Path $fingerprintRoot ".agent-harness\receipts\BuildTruth.test.json") -Value "receipt-one" -Encoding utf8
-    $controlPlaneFingerprint = Get-BuildTruthWorkingSourceFingerprint `
+    Set-Content -LiteralPath (Join-Path $fingerprintRoot ".gitignore") -Value "build/" -Encoding utf8
+    $beforeReceiptFingerprint = Get-BuildTruthWorkingSourceFingerprint `
         -Root $fingerprintRoot `
         -GitSafeDirectory $fingerprintSafeDirectory
-    Assert-Equal -Actual $controlPlaneFingerprint.digest -Expected $secondFingerprint.digest `
-        -Message "mutable control-plane files do not alter product fingerprint"
-    Set-Content -LiteralPath (Join-Path $fingerprintRoot "feature_list.json") -Value "ledger-two" -Encoding utf8
-    Set-Content -LiteralPath (Join-Path $fingerprintRoot ".agent-harness\receipts\BuildTruth.test.json") -Value "receipt-two" -Encoding utf8
-    $updatedControlPlaneFingerprint = Get-BuildTruthWorkingSourceFingerprint `
+    $receiptPath = Join-Path $fingerprintRoot (Get-BuildTruthReceiptRelativePath -FileName "BuildTruth.test.json")
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $receiptPath) | Out-Null
+    Set-Content -LiteralPath $receiptPath -Value "receipt" -Encoding utf8
+    $afterReceiptFingerprint = Get-BuildTruthWorkingSourceFingerprint `
         -Root $fingerprintRoot `
         -GitSafeDirectory $fingerprintSafeDirectory
-    Assert-Equal -Actual $updatedControlPlaneFingerprint.digest -Expected $secondFingerprint.digest `
-        -Message "control-plane updates do not alter product fingerprint"
+    Assert-Equal -Actual $afterReceiptFingerprint.digest -Expected $beforeReceiptFingerprint.digest `
+        -Message "ignored build outputs do not alter the working-source fingerprint"
 
-    Set-Content -LiteralPath (Join-Path $fingerprintRoot "init.ps1") -Value "product contract" -Encoding utf8
+    Set-Content -LiteralPath (Join-Path $fingerprintRoot "CMakeLists.txt") -Value "product contract" -Encoding utf8
     $contractFingerprint = Get-BuildTruthWorkingSourceFingerprint `
         -Root $fingerprintRoot `
         -GitSafeDirectory $fingerprintSafeDirectory
-    if ($contractFingerprint.digest -eq $secondFingerprint.digest)
+    if ($contractFingerprint.digest -eq $afterReceiptFingerprint.digest)
     {
-        throw "Product fingerprint ignored an init.ps1 contract change."
+        throw "Product fingerprint ignored a CMakeLists.txt contract change."
     }
 
     $userExcludeFile = Join-Path $fingerprintRoot "user-global-ignore.txt"
@@ -341,6 +336,20 @@ try
 
     $receiptRepository = Join-Path $temporaryRoot "receipt-repository"
     New-Item -ItemType Directory -Path $receiptRepository | Out-Null
+    Assert-Equal -Actual (Get-BuildTruthReceiptRelativePath -FileName "BuildTruth.latest.json") `
+        -Expected "build/Verification/BuildTruth.latest.json" -Message "verification receipt directory"
+    Assert-BuildTruthFailure -Category "ReceiptPath" -Action {
+        Get-BuildTruthReceiptRelativePath -FileName "../other.json" | Out-Null
+    }
+    foreach ($path in @("build", "build/Verification", "build/Verification/child"))
+    {
+        Assert-BuildTruthFailure -Category "ReceiptPath" -Action {
+            Assert-BuildTruthBuildPathOutsideReceiptDirectory `
+                -RepositoryRoot $receiptRepository -BuildPath (Join-Path $receiptRepository $path)
+        }
+    }
+    Assert-BuildTruthBuildPathOutsideReceiptDirectory `
+        -RepositoryRoot $receiptRepository -BuildPath (Join-Path $receiptRepository "build/Verification-sibling")
     $receiptInputPath = Join-Path $receiptRepository "evidence.txt"
     Set-Content -LiteralPath $receiptInputPath -Value "before" -Encoding utf8
     $receiptEvidence = Get-BuildTruthReceiptFileEvidence `
@@ -475,10 +484,10 @@ try
 
     $receiptRunId = "0123456789abcdef0123456789abcdef"
     $receiptValue = [ordered]@{
-        schema = "RVX.AgentHarness.BuildTruthReceipt"
+        schema = "RVX.Verification.BuildTruthReceipt"
         schemaVersion = 2
         runId = $receiptRunId
-        immutableReceiptPath = ".agent-harness/receipts/BuildTruth.$receiptRunId.json"
+        immutableReceiptPath = "build/Verification/BuildTruth.$receiptRunId.json"
         generatedAtUtc = (Get-Date).ToUniversalTime().ToString("o")
         request = [ordered]@{ softwareAdapterAllowed = $false }
         source = [ordered]@{}
@@ -530,7 +539,7 @@ try
     $receiptValue.schemaVersion = 4
     $receiptValue.runId = $v4ReceiptRunId
     $receiptValue.immutableReceiptPath =
-        ".agent-harness/receipts/BuildTruth.$v4ReceiptRunId.json"
+        "build/Verification/BuildTruth.$v4ReceiptRunId.json"
     Assert-BuildTruthFailure -Category "ReceiptSchema" -Action {
         Write-BuildTruthImmutableReceipt `
             -RepositoryRoot $receiptRepository `
@@ -542,7 +551,7 @@ try
     $receiptValue.schemaVersion = 2
     $receiptValue.runId = $receiptRunId
     $receiptValue.immutableReceiptPath =
-        ".agent-harness/receipts/BuildTruth.$receiptRunId.json"
+        "build/Verification/BuildTruth.$receiptRunId.json"
     $receipt = Write-BuildTruthImmutableReceipt `
         -RepositoryRoot $receiptRepository `
         -ReceiptKind "BuildTruth" `
@@ -551,7 +560,7 @@ try
         -Status "passed"
     Assert-Equal `
         -Actual $receipt.immutableReceiptPath `
-        -Expected ".agent-harness/receipts/BuildTruth.$receiptRunId.json" `
+        -Expected "build/Verification/BuildTruth.$receiptRunId.json" `
         -Message "immutable receipt path"
     if ($receipt.sha256 -notmatch "^[0-9a-f]{64}$")
     {
@@ -564,14 +573,14 @@ try
         -RunId $receipt.runId `
         -ImmutableReceiptPath $receipt.immutableReceiptPath `
         -ImmutableReceiptSha256 $receipt.sha256
-    if ($pointer.path -ne ".agent-harness/receipts/BuildTruth.latest.json")
+    if ($pointer.path -ne "build/Verification/BuildTruth.latest.json")
     {
         throw "Build Truth receipt pointer path is incomplete."
     }
 
     $secondReceiptRunId = "11111111111111111111111111111111"
     $receiptValue.runId = $secondReceiptRunId
-    $receiptValue.immutableReceiptPath = ".agent-harness/receipts/BuildTruth.$secondReceiptRunId.json"
+    $receiptValue.immutableReceiptPath = "build/Verification/BuildTruth.$secondReceiptRunId.json"
     $receiptValue.schemaVersion = 3
     $secondReceipt = Write-BuildTruthImmutableReceipt `
         -RepositoryRoot $receiptRepository `
@@ -588,6 +597,48 @@ try
         -ImmutableReceiptSha256 $secondReceipt.sha256 | Out-Null
     $pointerContent = Get-Content -LiteralPath (Join-Path $receiptRepository $pointer.path) -Raw | ConvertFrom-Json
     Assert-Equal -Actual $pointerContent.runId -Expected $secondReceiptRunId -Message "atomic receipt pointer replacement"
+    Assert-Equal -Actual $pointerContent.schema -Expected "RVX.Verification.ImmutableReceiptPointer" `
+        -Message "verification pointer namespace"
+    Assert-BuildTruthFailure -Category "ReceiptSchema" -Action {
+        Write-BuildTruthReceiptPointer `
+            -RepositoryRoot $receiptRepository `
+            -ReceiptKind "BuildTruth" `
+            -PointerFileName "BuildTruth.latest.json" `
+            -RunId $secondReceipt.runId `
+            -ImmutableReceiptPath $receipt.immutableReceiptPath `
+            -ImmutableReceiptSha256 $receipt.sha256 | Out-Null
+    }
+    Assert-BuildTruthFailure -Category "ReceiptSchema" -Action {
+        Write-BuildTruthReceiptPointer `
+            -RepositoryRoot $receiptRepository `
+            -ReceiptKind "RequiredSuite" `
+            -PointerFileName "RequiredSuite.lane.architecture.latest.json" `
+            -RunId $secondReceipt.runId `
+            -ImmutableReceiptPath $secondReceipt.immutableReceiptPath `
+            -ImmutableReceiptSha256 $secondReceipt.sha256 | Out-Null
+    }
+    Assert-BuildTruthFailure -Category "ReceiptPath" -Action {
+        Write-BuildTruthReceiptPointer `
+            -RepositoryRoot $receiptRepository `
+            -ReceiptKind "BuildTruth" `
+            -PointerFileName "BuildTruth.$secondReceiptRunId.json" `
+            -RunId $secondReceipt.runId `
+            -ImmutableReceiptPath $secondReceipt.immutableReceiptPath `
+            -ImmutableReceiptSha256 $secondReceipt.sha256 | Out-Null
+    }
+    $misfiledRunId = "22222222222222222222222222222222"
+    $misfiledPath = Get-BuildTruthReceiptRelativePath -FileName "BuildTruth.$misfiledRunId.json"
+    Copy-Item -LiteralPath (Join-Path $receiptRepository $secondReceipt.immutableReceiptPath) `
+        -Destination (Join-Path $receiptRepository $misfiledPath)
+    Assert-BuildTruthFailure -Category "ReceiptSchema" -Action {
+        Write-BuildTruthReceiptPointer `
+            -RepositoryRoot $receiptRepository `
+            -ReceiptKind "BuildTruth" `
+            -PointerFileName "BuildTruth.latest.json" `
+            -RunId $misfiledRunId `
+            -ImmutableReceiptPath $misfiledPath `
+            -ImmutableReceiptSha256 $secondReceipt.sha256 | Out-Null
+    }
     Assert-BuildTruthFailure -Category "ReceiptTampered" -Action {
         Write-BuildTruthReceiptPointer `
             -RepositoryRoot $receiptRepository `
@@ -662,10 +713,10 @@ try
 
     $failedRunId = "abcdefabcdefabcdefabcdefabcdefab"
     $failedReceiptValue = [ordered]@{
-        schema = "RVX.AgentHarness.BuildTruthReceipt"
+        schema = "RVX.Verification.BuildTruthReceipt"
         schemaVersion = 3
         runId = $failedRunId
-        immutableReceiptPath = ".agent-harness/receipts/BuildTruth.$failedRunId.json"
+        immutableReceiptPath = "build/Verification/BuildTruth.$failedRunId.json"
     }
     Assert-BuildTruthFailure -Category "ReceiptStatus" -Action {
         Write-BuildTruthImmutableReceipt `

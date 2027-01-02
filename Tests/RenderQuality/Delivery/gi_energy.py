@@ -10,7 +10,7 @@ import adaptive_capture as capture
 from adaptive_capture import FULL, BASE, OBSERVE, REUSE
 import adaptive_pairs as pairs
 import gi_stages as stages
-from matrix import checked_bytes, parse, require
+from matrix import load_index, checked_bytes, parse, require
 import scene_transport as scene
 import station_repeat
 
@@ -120,7 +120,7 @@ def read_shot(prefix, api, shot, ledger, product):
 def collect(result):
     prefix, api = result["prefix"], result["backend"]
     require(re.fullmatch("[A-Za-z0-9][A-Za-z0-9-]*", prefix), "Invalid prefix")
-    ledger = parse(checked_bytes(scene.ROOT/"feature_list.json"))
+    ledger = load_index(scene.ROOT)
     product = capture.first.product(prefix, api, ledger)
     result.update(archiveSha256=product["archiveSha256"], executableSha256=product["executableSha256"])
     for shot in SHOTS:

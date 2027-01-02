@@ -60,9 +60,8 @@ def check_ordinary_log(text):
 
 
 def locked(ledger, label, path, expected_command):
-    feature, = (f for f in ledger["features"] if f["id"]=="gfx-24")
-    item, = (t for t in feature["verification"] if t["id"]==label)
-    proof, = (r for r in feature["evidence"] if r["verificationId"]==label)
+    item, = (t for t in ledger["verification"] if t["id"]==label)
+    proof, = (r for r in ledger["evidence"] if r["verificationId"]==label)
     expect(item, required=True, command=expected_command, expectedArtifact=path.relative_to(scene.ROOT).as_posix())
     expect(proof, command=expected_command, artifact=item["expectedArtifact"], result="passed", exitCode=0)
     raw = checked_bytes(path, history.registered_hash(path, ledger, label))
@@ -342,7 +341,7 @@ def main():
     args = cli.parse_args()
     require(args.output.absolute()==LAB/(proof_label(args.prefix)+".json"),"Unexpected catalog proof path")
     try:
-        ledger = parse(checked_bytes(scene.ROOT/"feature_list.json"))
+        ledger = matrix.load_index(scene.ROOT)
         _, report = rebuild(ledger, args.prefix)
     except (ValueError,TypeError,KeyError,IndexError,OverflowError,OSError,RuntimeError) as err:
         report = dict(passed=False,evidenceComplete=False,errors=[f"{type(err).__name__}: {err}"])

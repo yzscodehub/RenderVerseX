@@ -2,8 +2,10 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 from xml.etree import ElementTree
@@ -17,6 +19,9 @@ BAD = "RVXShippingConsumer: Shipping world draw rejected: no resident model or e
 SMOKE_TEST = "Shipping.CookedOnlySmoke"
 SMOKE_BINARY_MARKER = "RVX_SHIPPING_CONSUMER_SHA256="
 PRESET = "win_x64_shipping_release"
+SUITE = "lane.shipping"
+SHIPPING_TESTS = {"Shipping.TargetClosure", "Shipping.HostCookFixture", SMOKE_TEST,
+                  "Shipping.SmokeEvidence", "Shipping.DynamicDependencies"}
 HEADER = b"P6\n320 180\n255\n"
 ADOPTION = ("requestHandle", "resourceRequestId", "rootEntity", "renderableEntity", "modelAssetId", "meshAssetId",
             "memberCount", "structuralRevision", "frozenRevision", "renderSceneRevision", "firstPresented",
@@ -45,6 +50,11 @@ def load(path, pin=None):
     if pin is not None:
         require(digest(data) == pin, "Different bytes in "+str(path))
     return data
+
+
+def load_pinned(path, pin):
+    require(type(pin) is str and re.fullmatch(r"[0-9a-f]{64}", pin), "Invalid SHA-256 for "+str(path))
+    return load(path, pin)
 
 
 def once(items):
@@ -127,12 +137,12 @@ def image_delta(empty, model):
                 backgroundPixels=outside, backgroundChangedPixels=background)
 
 
-def registered(feature, key):
-    task, = (t for t in feature["verification"] if t["id"] == key)
-    record, = (e for e in feature["evidence"] if e["verificationId"] == key)
+def registered(index, key):
+    task, = (t for t in index["verification"] if t["id"] == key)
+    record, = (e for e in index["evidence"] if e["verificationId"] == key)
     expect(task, required=True)
     expect(record, result="passed", exitCode=0, command=task["command"], artifact=task["expectedArtifact"])
-    return record, parse(load(ROOT/record["artifact"],record["artifactSha256"]))
+    return record, parse(load_pinned(ROOT/record["artifact"], record["artifactSha256"]))
 
 
 def verify_smoke_consumer(junit_xml, current_binary):
@@ -140,12 +150,15 @@ def verify_smoke_consumer(junit_xml, current_binary):
         suite = ElementTree.fromstring(junit_xml)
     except ElementTree.ParseError as exc:
         raise ValueError("Invalid required Shipping JUnit") from exc
-    cases = [case for case in suite.iter("testcase") if case.get("name") == SMOKE_TEST]
-    require(len(cases) == 1, "Expected one original Shipping.CookedOnlySmoke result")
-    case = cases[0]
-    require(case.get("status") == "run" and
-            not any(case.find(tag) is not None for tag in ("failure", "error", "skipped")),
-            "Original Shipping.CookedOnlySmoke did not pass")
+    cases = list(suite.iter("testcase"))
+    require(len(cases) == len(SHIPPING_TESTS) and
+            {item.get("name") for item in cases} == SHIPPING_TESTS, "Wrong Shipping JUnit test selection")
+    require(not any(re.fullmatch(r"[1-9][0-9]*", element.get("disabled", "0"))
+                    for element in suite.iter()), "Shipping JUnit reports disabled tests")
+    require(all(item.get("status") == "run" and
+                not any(item.find(tag) is not None for tag in ("failure", "error", "skipped"))
+                for item in cases), "Required Shipping JUnit did not pass")
+    case, = (item for item in cases if item.get("name") == SMOKE_TEST)
 
     def markers(output):
         return [line for line in (output.text or "").splitlines() if line.startswith(SMOKE_BINARY_MARKER)]
@@ -172,9 +185,18 @@ Import-Module (Join-Path $root 'Scripts/BuildTruth/BuildTruthV3.psm1') -Force -D
 Get-BuildTruthWorkingSourceFingerprint -Root $root -GitSafeDirectory $gitSafeDirectory |
     ConvertTo-Json -Compress
 """
-    raw = subprocess.check_output(
-        ["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command], cwd=ROOT)
-    return parse(raw)
+    flags = ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"]
+    for folder in os.get_exec_path():
+        shell = shutil.which("pwsh", path=folder)
+        if shell is None:
+            continue
+        version = subprocess.run([shell, *flags, "$PSVersionTable.PSVersion.Major"], cwd=ROOT,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        major = version.stdout.strip()
+        if version.returncode == 0 and major.isdigit() and int(major) >= 7:
+            raw = subprocess.check_output([shell, *flags, command], cwd=ROOT)
+            return parse(raw)
+    raise ValueError("Shipping source fingerprinting requires PowerShell 7")
 
 
 def verify_source_fingerprint(frozen):
@@ -183,35 +205,55 @@ def verify_source_fingerprint(frozen):
 
 
 def suite_context():
-    ledger = parse(load(ROOT/"feature_list.json"))
-    feature, = (x for x in ledger["features"] if x["id"] == "gfx-24")
-    record, = (x for x in feature["evidence"] if x["verificationId"] == "ship09-required-suite")
-    plan, = (x for x in feature["verification"] if x["id"] == "ship09-required-suite")
-    expect(record, command=plan["command"], exitCode=0, result="passed")
-    handle = plan["expectedArtifact"].replace("{runId}",record["runId"])
-    expect(record, artifact=handle)
-    proof = parse(load(ROOT/handle,record["artifactSha256"]))
-    expect(proof, runId=record["runId"], immutableReceiptPath=handle, requiredLabel="lane.shipping")
-    expect(proof["request"], configuration="Release", configurePreset=PRESET, buildTargets=["RVXValidationShipping"],
-           testPreset=PRESET+"_shipping", expectedTestCount=5, fresh=False)
-    expected = {"Shipping."+k for k in ("TargetClosure","HostCookFixture","CookedOnlySmoke","SmokeEvidence","DynamicDependencies")}
-    require(len(proof["selectedTests"]) == 5 and set(proof["selectedTests"]) == expected,
-            "Wrong original Shipping tests")
+    directory = "build/Verification"
+    pointer = parse(load(ROOT / directory / f"RequiredSuite.{SUITE}.latest.json"))
+    expect(pointer, schema="RVX.Verification.ImmutableReceiptPointer", schemaVersion=1, receiptKind="RequiredSuite")
+    run_id = pointer["runId"]
+    require(type(run_id) is str and re.fullmatch(r"[0-9a-f]{32}", run_id), "Invalid Shipping run id")
+    handle = f"{directory}/RequiredSuite.{run_id}.json"
+    expect(pointer, immutableReceiptPath=handle)
+    receipt_hash = pointer["immutableReceiptSha256"]
+    proof = parse(load_pinned(ROOT / handle, receipt_hash))
+    expect(proof, schema="RVX.Verification.RequiredSuiteReceipt", schemaVersion=3,
+           runId=run_id, immutableReceiptPath=handle, requiredLabel=SUITE)
+    expected_request = dict(configuration="Release", configurePreset=PRESET, buildPreset=PRESET,
+                            buildTargets=["RVXValidationShipping"], testPreset=PRESET+"_shipping",
+                            requiredLabel=SUITE, expectedTestCount=len(SHIPPING_TESTS))
+    expect(proof["request"], buildDir=TREE.relative_to(ROOT).as_posix(), **expected_request)
+    selection = proof["selectedTests"]
+    require(type(selection) is list and len(selection) == len(SHIPPING_TESTS) and
+            set(selection) == SHIPPING_TESTS, "Wrong original Shipping tests")
     source = proof["source"]
     head = subprocess.check_output(["git","-c","safe.directory="+ROOT.as_posix(),"-C",str(ROOT),
                                     "rev-parse","HEAD"],text=True).strip()
-    expect(source, commit=head, fingerprintAfter=source["fingerprintBefore"])
-    expect(record, sourceCommit=head, sourceDigest=source["fingerprintBefore"]["digest"])
-    verify_source_fingerprint(source["fingerprintBefore"])
-    expect(proof["junit"]["outcome"], testCaseCount=5, failureCount=0, errorCount=0, skippedCount=0,
+    fingerprint = source["fingerprintBefore"]
+    expect(source, commit=head, fingerprintAfter=fingerprint)
+    verify_source_fingerprint(fingerprint)
+    expect(proof["junit"]["outcome"], testCaseCount=len(SHIPPING_TESTS), failureCount=0, errorCount=0, skippedCount=0,
            notRunCount=0, disabledSuiteCount=0)
+
+    report_path = TREE / "BuildTruth" / f"RequiredSuite.{SUITE}.json"
+    expect(proof["report"], path=report_path.relative_to(ROOT).as_posix())
+    report = parse(load_pinned(report_path, proof["report"]["sha256"]))
+    expect(report, schema="RVX.RequiredSuite.Report", schemaVersion=1, status="passed",
+           runId=run_id, sourceCommit=head, sourceFingerprintBefore=fingerprint, sourceFingerprintAfter=fingerprint,
+           selectedTests=selection, **expected_request)
+    require(Path(report["buildDir"]) == TREE, "Foreign Shipping report build directory")
+
     junit = proof["junit"]
-    binary = verify_smoke_consumer(load(ROOT/junit["path"], junit["sha256"].lower()), digest(load(PROGRAM)))
-    for item in (proof["report"], *proof["semanticArtifacts"]):
-        load(ROOT/item["path"],item["sha256"].lower())
-    require({ROOT/x["path"] for x in proof["semanticArtifacts"]} == {
-        FIXTURE/"shipping-fixture-receipt.json", FIXTURE/"shipping-smoke.json"}, "Wrong original fixtures")
-    return head, record["artifactSha256"], binary
+    junit_path = TREE / "BuildTruth" / f"JUnit.{SUITE}.xml"
+    expect(junit, path=junit_path.relative_to(ROOT).as_posix())
+    expect(report, junitSha256=junit["sha256"])
+    require(Path(report["junitPath"]) == junit_path, "Foreign Shipping report JUnit path")
+    binary = verify_smoke_consumer(load_pinned(junit_path, junit["sha256"]), digest(load(PROGRAM)))
+    expected_artifacts = {(FIXTURE / name).relative_to(ROOT).as_posix()
+                          for name in ("shipping-fixture-receipt.json", "shipping-smoke.json")}
+    artifacts = proof["semanticArtifacts"]
+    require(type(artifacts) is list and len(artifacts) == len(expected_artifacts) and
+            {item["path"] for item in artifacts} == expected_artifacts, "Wrong original fixtures")
+    for item in artifacts:
+        load_pinned(ROOT / item["path"], item["sha256"])
+    return head, receipt_hash, binary
 
 
 def world_args(commit, mode, report):
@@ -260,9 +302,11 @@ def negative(context, base):
 
 
 def verify(context, report):
-    ledger = parse(load(ROOT/"feature_list.json"))
-    feature, = (x for x in ledger["features"] if x["id"] == "gfx-24")
-    record, doc = registered(feature, "ship09-world")
+    sys.path.insert(0, str(ROOT/"Scripts"))
+    from render_evidence import load_index
+
+    index = load_index(ROOT)
+    record, doc = registered(index, "ship09-world")
     require(ROOT/record["artifact"] == report, "Unexpected model report path")
     args = world_args(context["commit"], "model", report)
     for i in (0, 4, 6, 10, len(args)-1):
@@ -275,7 +319,7 @@ def verify(context, report):
     stats = image_delta(load(report.with_name(report.stem+"-empty.ppm"), doc["emptySha256"]),
                         load(report.with_name(report.stem+"-model.ppm"), doc["modelImageSha256"]))
     expect(doc, **stats)
-    key, control = registered(feature, "ship09-world-negative")
+    key, control = registered(index, "ship09-world-negative")
     expect(control, schema="RVX.EmptyWorldControl.v1", passed=True, exitCode=1, **context)
     work = report.parent/"ship09-negative-run"
     expect(control, command=world_args(context["commit"], "empty", work/"empty.json"))

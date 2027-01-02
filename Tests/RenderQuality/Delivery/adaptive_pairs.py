@@ -10,7 +10,7 @@ import adaptive_capture as capture
 import adaptive_map as tiles
 import gorge_first_hit as first
 import gorge_retrace as replay
-from matrix import checked_bytes, checksum, digest, expect, parse, require, uint
+from matrix import load_index, checked_bytes, checksum, digest, expect, parse, require, uint
 import scene_transport as scene
 
 
@@ -222,7 +222,7 @@ def inspect_shot(prefix, api, shot, ledger, product):
 def collect(result):
     prefix, api = result["prefix"], result["backend"]
     require(re.fullmatch("[A-Za-z0-9][A-Za-z0-9-]*", prefix), "Invalid pair prefix")
-    ledger = parse(checked_bytes(scene.ROOT / "feature_list.json"))
+    ledger = load_index(scene.ROOT)
     context = result["product"] = first.product(prefix, api, ledger)
     for shot in capture.SHOTS:
         item = result["shots"][shot] = inspect_shot(prefix, api, shot, ledger, context)

@@ -20,9 +20,8 @@ W, H = 2560, 1440
 
 def registered(path, ledger, label):
     pin = history.registered_hash(path, ledger, label)
-    feature, = (f for f in ledger["features"] if f["id"] == "gfx-24")
-    task, = (t for t in feature["verification"] if t["id"] == label)
-    record, = (e for e in feature["evidence"] if e["verificationId"] == label)
+    task, = (t for t in ledger["verification"] if t["id"] == label)
+    record, = (e for e in ledger["evidence"] if e["verificationId"] == label)
     expect(task, expectedArtifact=path.relative_to(scene.ROOT).as_posix(), required=True)
     expect(record, command=task["command"])
     return parse(checked_bytes(path, pin)), pin
@@ -267,7 +266,7 @@ def cross_api(observations):
 
 
 def collect(path, control_path):
-    ledger = parse(checked_bytes(scene.ROOT/"feature_list.json"))
+    ledger = matrix.load_index(scene.ROOT)
     path, control_path = path.absolute(), control_path.absolute()
     require(path.stem in ("scene-full-short", "scene-full-hero", "scene-round-hero", "scene-review-hero") and path == HOME/(path.stem+".json") and
             control_path == HOME/"clip04-parity.json", "Wrong evidence selection")

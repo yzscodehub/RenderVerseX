@@ -9,6 +9,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from agent_context import files, instruction_path, local_only_entries, violations
+
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CHECKER = REPO_ROOT / "Scripts/check_engine_capability_contract.py"
@@ -190,7 +192,7 @@ def base_contract() -> dict:
                 "Docs/module-boundaries.json",
             ],
             "futureProposalRoots": ["Docs/RVX-NG"],
-            "historicalEvidenceRoots": ["Docs/superpowers"],
+            "historicalEvidenceRoots": [],
             "historicalEvidenceGlobs": ["Docs/*.md"],
         },
         "capabilities": capabilities,
@@ -283,7 +285,6 @@ def write_fixture(root: Path) -> None:
     write(root / "README.md", "# Fixture\n")
     write(root / "Docs/README.md", "# Current documentation\n")
     (root / "Docs/RVX-NG").mkdir(parents=True)
-    (root / "Docs/superpowers").mkdir(parents=True)
     write(
         root / "Tests/CMake/UnitTests.cmake",
         "NAME CoreValidation\nNAME EcsFeatureSnapshotValidation\n",
@@ -359,6 +360,43 @@ def find_capability(contract: dict, capability_id: str) -> dict:
         for capability in contract["capabilities"]
         if capability["id"] == capability_id
     )
+
+
+class AgentContextTests(unittest.TestCase):
+    def test_evaluated_repository_context(self) -> None:
+        self.assertEqual(violations(REPO_ROOT, files(REPO_ROOT), budget=102), [])
+
+    def test_no_agent_files_needed_for_a_clean_checkout(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            self.assertEqual(violations(Path(temporary), [], 102), [])
+
+    def test_instruction_discovery(self) -> None:
+        for name in ("AGENTS.md", "lib/AGENTS.override.md", "CLAUDE.md", ".cursorrules",
+                     ".cursor/rules/rhi.mdc", "nested/.cursor/rules/render",
+                     ".agents/skills/x/SKILL.md", ".claude/commands/a.md",
+                     ".github/copilot-instructions.md", "x/a.instructions.md"):
+            with self.subTest(name=name):
+                self.assertTrue(instruction_path(name))
+        self.assertFalse(instruction_path("Docs/README.md"))
+        self.assertFalse(instruction_path("Scripts/agent_context.py"))
+
+    def test_budget_and_embedded_instructions(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            write(root / "AGENTS.md", "Hi\n")
+            self.assertFalse(violations(root, ["AGENTS.md"], 3))
+            self.assertTrue(violations(root, ["AGENTS.md"], 2))
+            write(root / "CLAUDE.md", "second entry")
+            write(root / "plan.md", "> **For agentic workers:** REQUIRED SUB-SKILL")
+            self.assertEqual(len(violations(root, ["CLAUDE.md", "plan.md"], 3)), 2)
+
+    def test_ignored_instruction_roots_are_counted_separately_from_ci(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for name in ("AGENTS.md", ".codex/skills/a/SKILL.md", ".claude/worktrees/w/AGENTS.md",
+                         "build/temp/AGENTS.md", "other/.git", "other/AGENTS.md"):
+                write(root / name, "local")
+            self.assertEqual(local_only_entries(root, ["AGENTS.md"]), [".codex/skills/a/SKILL.md"])
 
 
 class EngineCapabilityContractTests(unittest.TestCase):
@@ -552,11 +590,38 @@ class EngineCapabilityContractTests(unittest.TestCase):
             self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
             self.assertIn("retired ResourceManager singleton", result.stdout)
 
+    def test_history_roots_can_be_empty_but_declared_roots_must_exist(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            write_fixture(root)
+            result = run_checker(root)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+            def add_history(contract: dict) -> None:
+                contract["documentationClasses"]["historicalEvidenceRoots"].append("Docs/history")
+
+            mutate_contract(root, add_history)
+            result = run_checker(root)
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn("documentation class root does not exist: Docs/history", result.stdout)
+            write(root / "Docs/history/report.md", "# Historical build report\n")
+            result = run_checker(root)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_unclassified_document_fails_closed(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             write_fixture(root)
             write(root / "Docs/unclassified.json", "{}\n")
+            result = run_checker(root)
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn("no current/future/history class", result.stdout)
+
+    def test_top_level_history_glob_does_not_admit_nested_guidance(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            write_fixture(root)
+            write(root / "Docs/unknown/rules.md", "unclassified")
             result = run_checker(root)
             self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
             self.assertIn("no current/future/history class", result.stdout)

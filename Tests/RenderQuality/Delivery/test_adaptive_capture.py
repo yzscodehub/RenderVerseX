@@ -170,7 +170,7 @@ class AdaptiveCaptureTests(unittest.TestCase):
                 if flags & 512:
                     command += " -SceneGIAdaptive " + arm.split("-")[1]
                 task = dict(id=run, command=command)
-                ledger = dict(features=[dict(id="gfx-24", verification=[task])])
+                ledger = dict(verification=[task])
                 study = dict(backend="vulkan", runId=run, view=view, renderPath="direct", sceneGI="diffuse",
                              sceneGISamples=1, sceneGISamplingFlags=flags, captureTick=tick, captureWindow=3,
                              showcaseProfile="realtime", preset="win_x64_release", configuration="Release",

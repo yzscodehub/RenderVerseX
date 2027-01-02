@@ -204,7 +204,7 @@ class GatherTests(unittest.TestCase):
                        "-View walkthrough -CaptureTick 900 -Width 2560 -Height 1440 -BorderlessWindow "
                        "-SceneGI diffuse -SceneGISamples 1 -CaptureWindow 3 -SceneGIMask alpha")
             task = dict(id=run, command=command + (" -SceneGIGather" if arm == GATHER else ""))
-            ledger = dict(features=[dict(id="gfx-24", verification=[task])])
+            ledger = dict(verification=[task])
             study = dict(backend="vulkan", runId=run, view="walkthrough", renderPath="direct", sceneGI="diffuse",
                          sceneGISamples=1, sceneGISamplingFlags=flags, captureTick=900, captureWindow=3,
                          showcaseProfile="realtime", preset="win_x64_release", configuration="Release",

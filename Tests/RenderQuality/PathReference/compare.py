@@ -2,6 +2,11 @@
 import argparse
 import json
 from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "Scripts"))
+from render_evidence import load_index
+
 
 import numpy as np
 from PIL import Image
@@ -16,8 +21,7 @@ TUNGSTEN="67856bd4405d0dc16157acb852cb4b94a0a7a2dd84b86b8a66d3c77923b5606a"
 
 
 def bound(path,pins):
-    doc=read(ROOT/"feature_list.json")
-    feature,=[v for v in doc["features"] if v["id"]=="gfx-24"]
+    feature = load_index(ROOT)
     matches=[e for e in feature["evidence"] if e.get("artifact")==path.relative_to(ROOT).as_posix()
              and e["result"]=="passed" and e["exitCode"]==0 and e["artifactSha256"]==digest(path)]
     require(len(matches)==1 and path.resolve(strict=True)==path,"Unbound measurement "+str(path))

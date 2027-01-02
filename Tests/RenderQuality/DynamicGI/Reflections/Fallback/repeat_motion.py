@@ -2,6 +2,11 @@
 import argparse
 from itertools import combinations
 from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[5] / "Scripts"))
+from render_evidence import load_index
+
 import re
 
 from motion import HOME, ROOT, check, exact, finish, inventory, lab, np, pixels, read, sha, spatial_delta, write
@@ -12,7 +17,7 @@ def main(tag,backend,source):
           re.fullmatch("[a-z][a-z0-9-]{0,30}",tag) and tag!=source,"Only a local checked endpoint is allowed")
     old,root=HOME/source,HOME/tag
     app=old/"app"
-    ledger=next(r for r in read(ROOT/"feature_list.json")["features"] if r["id"]=="gfx-24")
+    ledger = load_index(ROOT)
     receipt=next(e for e in ledger["evidence"] if e["verificationId"]==source)
     check(receipt["result"]=="passed" and ROOT/receipt["artifact"]==old/"result.json" and
           receipt["artifactSha256"]==sha(old/"result.json"),"Unbound original trial")

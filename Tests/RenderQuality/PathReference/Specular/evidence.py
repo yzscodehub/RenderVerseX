@@ -1,6 +1,11 @@
 """Bind result identities, actual displayed frames and recorded observations."""
 from functools import lru_cache
 from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "Scripts"))
+from render_evidence import load_index
+
 import re
 
 import numpy as np
@@ -12,7 +17,10 @@ from capture import HERE, ROOT, HOME, read, require, digest, verify, readback
 
 @lru_cache(maxsize=1)
 def receipts():
-    feature, = [v for v in read(ROOT/"feature_list.json")["features"] if v["id"]=="gfx-24"]
+    try:
+        feature = load_index(ROOT)
+    except ValueError as error:
+        raise RuntimeError("Invalid specular measurement evidence") from error
     return {(v["artifact"],v["artifactSha256"]) for v in feature["evidence"]
             if v.get("artifact") and v["result"]=="passed" and v["exitCode"]==0}
 

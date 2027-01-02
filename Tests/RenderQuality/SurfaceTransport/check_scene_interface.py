@@ -11,7 +11,7 @@ import scene_interface as fixture
 import scene_lab as scene
 import stage_lab as lab
 from check_products import require, sha
-from matrix import HEADER, check_log, expect, uint
+from matrix import load_index, HEADER, check_log, expect, uint
 
 
 BEFORE = "scene-interface-before"
@@ -161,7 +161,7 @@ def collect(home, prefix):
     require(home.absolute() == home.resolve(strict=True) == lab.HOME and prefix in (BEFORE,AFTER),
             "Wrong evidence selection")
     home = lab.HOME
-    feature, = [f for f in lab.read(lab.ROOT/"feature_list.json")["features"] if f["id"] == "gfx-24"]
+    feature = load_index(lab.ROOT)
     rows = {api:{} for api in scene.APIS}
     for arm,tau in fixture.TAU.items():
         base = f"scene-interface-{arm}"

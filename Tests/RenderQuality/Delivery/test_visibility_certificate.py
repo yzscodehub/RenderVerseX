@@ -45,7 +45,7 @@ def ledger():
                  f"visibility_certificate.py --backend dx12 --prefix vis56 --output {dest}")
     record = dict(verificationId=task["id"], command=task["command"], artifact=path,
                   artifactSha256="a"*64, result="failed", exitCode=1)
-    return dict(features=[dict(id="gfx-24", verification=[task, owner], evidence=[record])])
+    return dict(verification=[task, owner], evidence=[record])
 
 
 def report():
@@ -67,7 +67,7 @@ class CertificateTests(unittest.TestCase):
                                                 ("verification", 1, "command", "wrong owner"),
                                                 ("evidence", 0, "exitCode", 0), ("evidence", 0, "result", "passed")):
                 data = ledger()
-                data["features"][0][source][index][field] = value
+                data[source][index][field] = value
                 with self.subTest(field=field), self.assertRaises(ValueError):
                     audit.registered(data, "vis56", "dx12")
             with self.assertRaises(ValueError):

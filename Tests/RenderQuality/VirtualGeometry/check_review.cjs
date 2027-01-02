@@ -8,7 +8,7 @@ const { chromium } = require(require.resolve('playwright', {
   paths: [process.cwd(), path.join(require('node:os').homedir(),
     '.cache/codex-runtimes/codex-primary-runtime/dependencies/node')]
 }));
-const doc = path.resolve('ArchitectureReview/VirtualGeometryGI.html');
+const doc = path.resolve('build/VirtualGeometryGI.html');
 const tag = process.argv[2];
 if (tag && !/^[a-z][a-z0-9-]{0,45}$/.test(tag)) throw new Error('Use a fresh local tag');
 const output = path.resolve('build/VG', tag || '');

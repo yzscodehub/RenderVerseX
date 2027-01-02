@@ -40,7 +40,7 @@ def serialize(packets):
 
 def reports():
     prefix = "& 'cached python' -B -X utf8 Tests/RenderQuality/Delivery/"
-    feature = dict(id="gfx-24", verification=[], evidence=[])
+    feature = dict(verification=[], evidence=[])
     files = {}
     for version in ("cut56d", "cut56e"):
         for kind in ("window", "depth", "paired", "trigger"):
@@ -68,7 +68,7 @@ def reports():
             files[audit.scene.ROOT/path] = raw
             feature["evidence"].append(dict(verificationId=label, artifact=path, artifactSha256=audit.digest(raw),
                                             command=command, exitCode=1, result="failed"))
-    return dict(features=[feature]), files
+    return feature, files
 
 
 class TransitionTests(unittest.TestCase):
@@ -212,10 +212,9 @@ class TransitionTests(unittest.TestCase):
             pins, windows, original = audit.registered(ledger, "cut56d", "cut56e", "dx12")
             self.assertEqual((len(pins), len(windows)), (5, 2))
             self.assertFalse(original["passed"])
-            feature = ledger["features"][0]
-            for record, change in ((feature["evidence"][-1], dict(exitCode=0)),
-                                   (feature["evidence"][0], dict(result="passed")),
-                                   (feature["verification"][1], dict(command="another reader"))):
+            for record, change in ((ledger["evidence"][-1], dict(exitCode=0)),
+                                   (ledger["evidence"][0], dict(result="passed")),
+                                   (ledger["verification"][1], dict(command="another reader"))):
                 with patch.dict(record, change), self.assertRaises(ValueError):
                     audit.registered(ledger, "cut56d", "cut56e", "dx12")
 

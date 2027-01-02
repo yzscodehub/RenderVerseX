@@ -837,11 +837,12 @@ if ($high09c) {
         if ($hash -cne $proof[0].artifactSha256.ToLowerInvariant()) { throw "Changed joint09c evidence: $label" }
         return @{ sha256 = $hash; data = (Get-Content -LiteralPath $path -Raw | ConvertFrom-Json -AsHashtable) }
     }
-    $ledger = Get-Content -LiteralPath (Join-Path $root 'feature_list.json') -Raw | ConvertFrom-Json -AsHashtable
-    $feature = @($ledger.features | Where-Object { $_.id -ceq 'gfx-24' })
-    if ($feature.Count -ne 1) { throw 'Missing or duplicated stress qualification feature.' }
-    $archive = Read-High09cReceipt $feature[0] 'joint09c-input-archive' 'build/RVXBatch01/joint09c-inputs/index.json'
-    $prepare = Read-High09cReceipt $feature[0] 'joint09c-prepare-r2' 'build/RVXBatch01/joint09c-prepare-r2.json'
+    $index = Get-Content -LiteralPath (Join-Path $root 'build/Verification/RenderEvidence.json') -Raw | ConvertFrom-Json -AsHashtable
+    if ($index.schema -cne 'RVX.RenderEvidence' -or $index.schemaVersion -ne 1) {
+        throw 'Invalid render evidence index.'
+    }
+    $archive = Read-High09cReceipt $index 'joint09c-input-archive' 'build/RVXBatch01/joint09c-inputs/index.json'
+    $prepare = Read-High09cReceipt $index 'joint09c-prepare-r2' 'build/RVXBatch01/joint09c-prepare-r2.json'
     $priorPath = Join-Path $root 'build/RVXBatch01/joint09b-inputs/index.json'
     $priorPin = (Get-FileHash -LiteralPath $priorPath -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($priorPin -cne '16f42c41839e78326b0c13f2728d1de0b0cf169a06c3b279d45992f7f3f5c1ed') {

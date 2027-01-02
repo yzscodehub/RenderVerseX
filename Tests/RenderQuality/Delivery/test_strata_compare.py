@@ -42,7 +42,7 @@ class ComparisonTests(unittest.TestCase):
         task = dict(id="control-energy-dx12", command=command, required=True, expectedArtifact=path)
         record = dict(verificationId=task["id"], command=command, result="failed", exitCode=1,
                       artifact=path, artifactSha256="a"*64)
-        ledger = dict(features=[dict(id="gfx-24", verification=[task], evidence=[record])])
+        ledger = dict(verification=[task], evidence=[record])
         report = dict(schema="RVX.SceneGIEnergy.v1", backend="dx12", prefix="control", evidenceComplete=True,
                       shots=dict.fromkeys(compare.energy.SHOTS), passed=False, errors=[], diagnosticOnly=True,
                       visualApproval=False, performanceQualification=False)

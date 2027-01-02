@@ -10,7 +10,7 @@ import numpy as np
 import adaptive_capture as capture
 import adaptive_pairs as pairs
 import gorge_sampling as audit
-from matrix import checked_bytes, expect, parse, require, uint
+from matrix import load_index, checked_bytes, expect, parse, require, uint
 import scene_transport as scene
 
 
@@ -38,13 +38,12 @@ def registered_window(run, ledger):
     if not run.endswith(suffix):
         return run
     retry = run.removesuffix(suffix) + "-retry1" + suffix
-    feature, = (f for f in ledger["features"] if f["id"] == "gfx-24")
-    retries = [t for t in feature["verification"] if t["id"] == retry]
+    retries = [t for t in ledger["verification"] if t["id"] == retry]
     if not retries:
         return run
     replacement, = retries
-    original, = (t for t in feature["verification"] if t["id"] == run)
-    failure, = (r for r in feature["evidence"] if r["verificationId"] == run)
+    original, = (t for t in ledger["verification"] if t["id"] == run)
+    failure, = (r for r in ledger["evidence"] if r["verificationId"] == run)
     path = f"build/RVXBatch01/{run}"
     command = original["command"]
     require(command.count(f" -RunId {run} ") == 1, "Ambiguous original capture command")
@@ -66,7 +65,7 @@ def registered_window(run, ledger):
     receipt = parse(checked_bytes(scene.ROOT/(path+".json")))
     expect(receipt, command=command, exitCode=1, end=failure["recordedAt"])
     require("sha256" not in receipt, "Original launch has a study digest")
-    success, = (r for r in feature["evidence"] if r["verificationId"] == retry)
+    success, = (r for r in ledger["evidence"] if r["verificationId"] == retry)
     expect(success, command=replacement["command"], result="passed", exitCode=0, artifact=study(retry))
     resumed = parse(checked_bytes(scene.ROOT/f"build/RVXBatch01/{retry}.json"))
     expect(resumed, command=success["command"], exitCode=0, end=success["recordedAt"],
@@ -187,7 +186,7 @@ def collect(result):
     prefix, archive, witness = result["prefix"], result["archive"], result["witness"]
     shot = result["shot"]
     require(re.fullmatch("[A-Za-z0-9][A-Za-z0-9-]*", archive), "Invalid archive prefix")
-    ledger = parse(checked_bytes(scene.ROOT / "feature_list.json"))
+    ledger = load_index(scene.ROOT)
     for api in (("vulkan",) if shot == "window" else scene.APIS):
         names = run_names(prefix, api, shot, witness)
         product = capture.first.product(archive, api, ledger)

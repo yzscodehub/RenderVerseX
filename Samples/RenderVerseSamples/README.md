@@ -18,16 +18,14 @@ the four presentations. Launch `RVXShowcaseLauncher` or start
 `--showcase-profile cinematic`. Both use the `hero` bookmark by default.
 
 On Windows, fixed-length runs, screenshots and benchmarks initially appear
-behind other applications. The [background presentation checks](../../ArchitectureReview/BackgroundWindows.md)
+behind other applications. The [background presentation checks](../../Tests/RenderQuality/WindowsBackground/verify.py)
 exercise native swap chains and framebuffer readback. Interactive starts keep
 the usual foreground behavior.
 
-The [streaming preview](../../ArchitectureReview/LiveClusters.md) cooks fresh
-page files and runs an isolated DX12 Gorge comparison. The [room lighting
-guide](../../ArchitectureReview/LayeredReflections.md) covers the opt-in
-layered GI and SSR capture and the corrected living-room tour.
-The [room comparison](../../ArchitectureReview/RoomFinish.html) includes the
-measured 2K captures. When the room uses diffuse-only GI with SSR or layered
+The [streaming preview](../../Tests/RenderQuality/GorgeGeometry/LiveClusters/preview.py) cooks fresh
+page files and runs an isolated DX12 Gorge comparison. The [room capture script](Tools/CaptureRoomLayeredSSR.ps1)
+records the opt-in layered GI and SSR comparison.
+When the room uses diffuse-only GI with SSR or layered
 beauty output, a present local atlas now supplies indoor specular occlusion.
 The full incident-lit reflection path and non-beauty diagnostics keep their
 previous routing.
@@ -43,7 +41,7 @@ previous routing.
 
 The fixed 2K room experiment can accumulate the environment and point-light
 bounce independently. Use the
-[optional shader package and capture recipe](../../ArchitectureReview/G3Response.md)
+[layered GI shader package](Tools/CookRoomGILayers.ps1)
 with the cooked host. A regular shader package alone cannot run this mode.
 The extra programs are loaded only on request.
 
@@ -54,14 +52,12 @@ The extra programs are loaded only on request.
   environment may retain its independent history. Check both identities in
   the capture report.
 - In a layered `beauty` capture, add `--room-gi-ssr` for screen-space
-  reflections. The [capture recipe and evidence](../../ArchitectureReview/LayeredReflections.md)
-  cover both backends. The trace must execute on the presented GI frame.
+  reflections. The trace must execute on the presented GI frame.
   A jump still commits the point-light result while rejecting its old samples.
   The history diagnostic and benchmark remain separate.
 - `--room-gi-samples` accepts 1, 2 or 4 only on this layered path. The
   default remains 4. The static timing recipe selects both lights and the
   history view with a 180-interval benchmark and no capture or validation.
-  See [quality and performance measurements](../../ArchitectureReview/G3Cost.md).
 
 ## Scene comparisons
 

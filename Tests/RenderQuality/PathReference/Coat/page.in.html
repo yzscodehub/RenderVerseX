@@ -29,7 +29,7 @@ th{font:14px 'Microsoft YaHei UI',sans-serif;color:var(--soft)}td,th{padding:6px
 [hidden]{display:none!important}@media(max-width:930px){.stats{grid-template-columns:1fr;gap:10px}.stage{aspect-ratio:16/9}}
 @media(max-width:610px){.stage{aspect-ratio:16/9}.intro{padding:18px 0}.intro p{font-size:14px}.tools{gap:4px}button,select{font-size:13px;padding:5px 7px}.tag{font-size:11px;inset:6px auto auto 6px;padding:3px 6px}.tag.new{right:6px}.handle:after{font:19px/28px var(--mono);width:28px}table{font-size:12px}td,th{padding:5px 2px}th{font-size:12px}figcaption{gap:7px}.group{gap:2px}nav a,figcaption a,footer{font-size:12px}}
 </style>
-<main><header><div class="brand">RenderVerseX</div><nav><a href="RoomReference.html">离线参考</a><a href="RoomFinish.html">实时 SSR</a><a href="VirtualGeometryGI.md">总计划</a></nav></header>
+<main><header><div class="brand">RenderVerseX</div><nav><a href="../Tests/RenderQuality/PathReference/run.py">离线参考脚本</a><a href="../Docs/build-truth.md#render-evidence">证据格式</a></nav></header>
 <div class="intro"><div><div class="kicker">P1.1　/　CLEARCOAT</div><h1>窗光落在地板上</h1><p>两边都开启光追镜面。拖动分隔线，观察桌脚两侧的窗光和左下方的木纹。</p></div>
 <div class="group" id="api"><button value="dx12">DX12</button><button value="vulkan">Vulkan</button></div></div>
 <div class="tools"><div class="group" id="modes"><button value="100">原版</button><button value="46">左右对照</button><button value="0">新清漆</button><button id="fit" aria-pressed="false">完整画幅</button></div>
@@ -43,7 +43,7 @@ th{font:14px 'Microsoft YaHei UI',sans-serif;color:var(--soft)}td,th{padding:6px
 <p>表格列出区域平均显示亮度，范围为 0–255。最后一列是对 CPU 局部 1,024 样本图像逐像素计算的平均绝对误差，按原版到新清漆排列。</p>
 <p>这是固定镜头的可选着色器，常规 SSR 和默认程序未切换。玻璃仍有偏差。<a id="proof">查看原始记录 ↗</a></p></div>
 <div><table aria-live="polite"><thead><tr><th>区域</th><th>原版</th><th>新清漆</th><th>参考</th><th>绝对误差</th></tr></thead><tbody id="rows"></tbody></table></div></section>
-<footer><span>The Grey &amp; White Room · Wig42 · glTF 改编 ErfanMo77 · CC BY 3.0</span><a href="RoomClearcoat.md">方法、限制与复验 ↗</a></footer>
+<footer><span>The Grey &amp; White Room · Wig42 · glTF 改编 ErfanMo77 · CC BY 3.0</span><a href="../Tests/RenderQuality/PathReference/Coat/show.py">报告生成脚本 ↗</a></footer>
 </main>
 <script id="results" type="application/json">{{RESULTS}}</script>
 <script>

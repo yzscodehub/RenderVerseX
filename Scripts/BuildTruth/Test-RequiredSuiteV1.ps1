@@ -161,10 +161,10 @@ try
     New-Item -ItemType Directory -Path $receiptRepository | Out-Null
     $receiptRunId = "fedcba9876543210fedcba9876543210"
     $receiptValue = [ordered]@{
-        schema = "RVX.AgentHarness.RequiredSuiteReceipt"
+        schema = "RVX.Verification.RequiredSuiteReceipt"
         schemaVersion = 2
         runId = $receiptRunId
-        immutableReceiptPath = ".agent-harness/receipts/RequiredSuite.$receiptRunId.json"
+        immutableReceiptPath = "build/Verification/RequiredSuite.$receiptRunId.json"
         generatedAtUtc = (Get-Date).ToUniversalTime().ToString("o")
         request = [ordered]@{}
         source = [ordered]@{}
@@ -220,7 +220,7 @@ try
         -RunId $receiptRunId `
         -Value $receiptValue `
         -Status "passed"
-    if ($receipt.immutableReceiptPath -ne ".agent-harness/receipts/RequiredSuite.$receiptRunId.json" -or
+    if ($receipt.immutableReceiptPath -ne "build/Verification/RequiredSuite.$receiptRunId.json" -or
         $receipt.sha256 -notmatch "^[0-9a-f]{64}$")
     {
         throw "Required suite immutable receipt is incomplete."
@@ -237,14 +237,14 @@ try
     $v3ReceiptRunId = "1234567890abcdef1234567890abcdef"
     $receiptValue.schemaVersion = 3
     $receiptValue.runId = $v3ReceiptRunId
-    $receiptValue.immutableReceiptPath = ".agent-harness/receipts/RequiredSuite.$v3ReceiptRunId.json"
+    $receiptValue.immutableReceiptPath = "build/Verification/RequiredSuite.$v3ReceiptRunId.json"
     $v3Receipt = Write-BuildTruthImmutableReceipt `
         -RepositoryRoot $receiptRepository `
         -ReceiptKind "RequiredSuite" `
         -RunId $v3ReceiptRunId `
         -Value $receiptValue `
         -Status "passed"
-    if ($v3Receipt.immutableReceiptPath -ne ".agent-harness/receipts/RequiredSuite.$v3ReceiptRunId.json")
+    if ($v3Receipt.immutableReceiptPath -ne "build/Verification/RequiredSuite.$v3ReceiptRunId.json")
     {
         throw "Required Suite v3 immutable receipt is incomplete."
     }

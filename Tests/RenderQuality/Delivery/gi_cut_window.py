@@ -25,9 +25,8 @@ VIEW = re.compile(pairs.replay.PREFIX + r"RVX_CUT_VIEW frame=(\d+) request=(\d+)
 
 
 def registered_command(ledger, run, command):
-    feature, = (f for f in ledger["features"] if f["id"] == "gfx-24")
-    request, = (r for r in feature["verification"] if r["id"] == run)
-    record, = (r for r in feature["evidence"] if r["verificationId"] == run)
+    request, = (r for r in ledger["verification"] if r["id"] == run)
+    record, = (r for r in ledger["evidence"] if r["verificationId"] == run)
     expect(request, command=command)
     expect(record, command=command, result="passed", exitCode=0)
 
@@ -304,7 +303,7 @@ def read_shot(prefix, api, shot, ledger, context):
 
 def collect(result):
     prefix, api = result["prefix"], result["backend"]
-    ledger = parse(checked_bytes(scene.ROOT/"feature_list.json"))
+    ledger = matrix.load_index(scene.ROOT)
     context = product(prefix, api, ledger)
     result.update(archiveSha256=context["archiveSha256"], executableSha256=context["executableSha256"])
     for shot in gi_energy.SHOTS:

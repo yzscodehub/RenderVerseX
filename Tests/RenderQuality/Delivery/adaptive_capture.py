@@ -37,8 +37,7 @@ def _study_for(run, api, shot, arm, ledger, *, shift):
     length = 5 if shift else 3
     root = scene.CAPTURES / run
     study, pin = audit.registered(root / "study.json", ledger, run)
-    feature, = (f for f in ledger["features"] if f["id"] == "gfx-24")
-    task, = (v for v in feature["verification"] if v["id"] == run)
+    task, = (v for v in ledger["verification"] if v["id"] == run)
     view, tick = ("walkthrough", 900) if shot == "window" else ("hero", 120)
     options = "" if arm == FULL else " -SceneGIGather"
     if arm in MODES:
@@ -331,7 +330,7 @@ def inspect_shot(prefix, api, shot, ledger, product):
 def collect(result):
     prefix, api = result["prefix"], result["backend"]
     require(re.fullmatch("[A-Za-z0-9][A-Za-z0-9-]*", prefix), "Invalid capture prefix")
-    ledger = parse(checked_bytes(scene.ROOT / "feature_list.json"))
+    ledger = matrix.load_index(scene.ROOT)
     product = result["product"] = first.product(prefix, api, ledger)
     for shot in SHOTS:
         item = result["shots"][shot] = inspect_shot(prefix, api, shot, ledger, product)

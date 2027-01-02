@@ -8,15 +8,14 @@ import re
 import numpy as np
 
 import gorge_sampling as audit
-from matrix import checked_bytes, digest, expect, parse, require
+from matrix import load_index, checked_bytes, digest, expect, parse, require
 import scene_transport as scene
 import station_startup as launch
 
 
 def read_report(root, ledger, label):
-    group, = [f for f in ledger["features"] if f["id"] == "gfx-24"]
-    task, = [t for t in group["verification"] if t["id"] == label]
-    receipt, = [r for r in group["evidence"] if r["verificationId"] == label]
+    task, = [t for t in ledger["verification"] if t["id"] == label]
+    receipt, = [r for r in ledger["evidence"] if r["verificationId"] == label]
     path = root / (label+".json")
     relative = path.relative_to(scene.ROOT).as_posix()
     expect(task, required=True, expectedArtifact=relative)
@@ -91,7 +90,7 @@ def comparison(data, index):
 
 def build(prefix, target):
     require(re.fullmatch("[A-Za-z0-9-]+", prefix), "Invalid capture prefix")
-    ledger = parse(checked_bytes(scene.ROOT / "feature_list.json"))
+    ledger = load_index(scene.ROOT)
     report = lambda name: read_report(launch.ROOT, ledger, name)
     data = dict(schema="RVX.RepeatViewer.v1", prefix=prefix, startup={}, cases={})
     times = report(prefix+"-startup-proof")

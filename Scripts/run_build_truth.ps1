@@ -293,9 +293,9 @@ function Publish-BuildTruthImmutableReceipt
             "Scripts/BuildTruth/ValidationProcessEnvironment.psm1",
             "Scripts/BuildTruth/BuildTruthV3.psm1"
         )
-    $receiptPath = ".agent-harness/receipts/BuildTruth.$RunId.json"
+    $receiptPath = Get-BuildTruthReceiptRelativePath -FileName "BuildTruth.$RunId.json"
     $receipt = [ordered]@{
-        schema = "RVX.AgentHarness.BuildTruthReceipt"
+        schema = "RVX.Verification.BuildTruthReceipt"
         schemaVersion = 3
         runId = $RunId
         immutableReceiptPath = $receiptPath
@@ -380,6 +380,7 @@ $null = Resolve-BuildTruthContainedPath `
     -Path $buildPath `
     -AllowMissing
 
+Assert-BuildTruthBuildPathOutsideReceiptDirectory -RepositoryRoot $repoRoot -BuildPath $buildPath
 $runLock = Enter-BuildTruthRunLock -BuildPath $buildPath
 $locationPushed = $false
 try

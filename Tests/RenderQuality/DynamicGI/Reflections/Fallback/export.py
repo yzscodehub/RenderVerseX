@@ -3,6 +3,11 @@ import argparse
 import json
 import os
 from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[5] / "Scripts"))
+from render_evidence import load_index
+
 import re
 
 from PIL import Image
@@ -11,7 +16,7 @@ from motion import spatial_delta
 import measure as lab
 from measure import HERE, HOME, ROOT, check, inventory, np, pixels, read, sha, write
 
-REPORT = ROOT/"ArchitectureReview/RoomRetrace.html"
+REPORT = ROOT/"build/RoomRetrace.html"
 TEMPLATE = HERE/"retrace.in.html"
 
 
@@ -93,7 +98,7 @@ def main(tag):
           re.fullmatch("[a-z][a-z0-9-]{0,30}",tag) and not os.path.lexists(REPORT),"Expected new output")
     root=HOME/tag
     check(not os.path.lexists(root),"Use an unused export tag")
-    ledger=next(r for r in read(ROOT/"feature_list.json")["features"] if r["id"]=="gfx-24")
+    ledger = load_index(ROOT)
     index={entry["verificationId"]:entry for entry in ledger["evidence"]}
     root.mkdir()
     (root/"images").mkdir()

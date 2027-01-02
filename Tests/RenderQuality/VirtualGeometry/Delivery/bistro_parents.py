@@ -12,7 +12,7 @@ import parent_geometry as parent
 import scene_page_inputs as pages
 import rt_parts
 import cut_budget
-from matrix import checked_bytes, digest, expect, parse, require
+from matrix import load_index, checked_bytes, digest, expect, parse, require
 from scene_outliers import registered
 
 
@@ -249,7 +249,7 @@ def validate_cohort(inventory, models, control, selected):
 
 
 def collect(result, path, root):
-    ledger = parse(checked_bytes(pages.ROOT/"feature_list.json"))
+    ledger = load_index(pages.ROOT)
     inputs, pin, files = parent.load_input(path, ledger)
     old, base_pin = bind_prior(ledger, inputs, pin)
     result.update(inputPath=pages.relative(path.absolute()), inputSha256=pin, archive=inputs["archive"],

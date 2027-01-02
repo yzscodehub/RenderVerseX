@@ -329,9 +329,8 @@ def load_study(run, ledger, baseline, short, exe, shader_pins):
     folder = CAPTURES/run
     path = folder/"study.json"
     pin = history.registered_hash(path,ledger,run)
-    feature, = [f for f in ledger["features"] if f["id"] == "gfx-24"]
-    plan, = [p for p in feature["verification"] if p["id"] == run]
-    record, = [p for p in feature["evidence"] if p["verificationId"] == run]
+    plan, = [p for p in ledger["verification"] if p["id"] == run]
+    record, = [p for p in ledger["evidence"] if p["verificationId"] == run]
     expect(record, command=plan["command"], artifact=plan["expectedArtifact"])
     study = parse(checked_bytes(path,pin))
     api, mode = study["backend"], study["sceneGI"]
@@ -402,7 +401,7 @@ def validate_matrix(frames):
 
 def collect(runs, short, report, *, gallery_release=None):
     require(len(runs) == len(set(runs)) == (16 if short else 4), "Expected unique capture IDs for this suite")
-    ledger = parse(checked_bytes(ROOT/"feature_list.json"))
+    ledger = matrix.load_index(ROOT)
     host = None
     if gallery_release is None:
         require(not any(run.partition("-")[0] in REPAIRED_GALLERIES for run in runs),

@@ -260,7 +260,7 @@ class PartTests(unittest.TestCase):
     def test_report_requires_real_ledger_receipt(self):
         path = rt.pages.HOME/"vg61-pages.json"
         with self.assertRaises(ValueError):
-            rt.source(path,dict(features=[]))
+            rt.source(path, dict(verification=[], evidence=[]))
         bad = dict(schema="RVX.RealScenePages.v1",passed=False)
         with patch.object(rt,"registered",return_value=(bad,"a"*64)):
             with self.assertRaises(ValueError):

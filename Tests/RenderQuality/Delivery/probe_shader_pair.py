@@ -5,7 +5,7 @@ from pathlib import Path
 import re
 import struct
 
-from matrix import checked_bytes, expect, parse, require
+from matrix import load_index, checked_bytes, expect, parse, require
 from projection_parity import ROOT, program, shader_delta
 from transport_cost import replay_root
 
@@ -98,7 +98,7 @@ def main():
                 passed=False,errors=[],scope="Program isolation and emitted SPIR-V decorations only.")
     with args.output.open("x",encoding="utf8") as out:
         try:
-            ledger=parse(checked_bytes(ROOT/"feature_list.json"))
+            ledger=load_index(ROOT)
             result.update(compare(load(args.before,ledger),load(args.after,ledger)))
             result["passed"]=True
         except Exception as exc:

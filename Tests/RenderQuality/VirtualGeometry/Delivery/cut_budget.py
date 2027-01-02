@@ -12,7 +12,7 @@ import sys
 import numpy as np
 
 import scene_page_inputs as pages
-from matrix import checked_bytes, digest, expect, parse, require
+from matrix import load_index, checked_bytes, digest, expect, parse, require
 from scene_outliers import registered
 import geometry_projection as projection
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -570,7 +570,7 @@ def collect(result, path):
     import parent_geometry as parent
     check_dependencies()
     result["projectionDependencies"] = PROJECTION_PINS
-    ledger = parse(checked_bytes(pages.ROOT/"feature_list.json"))
+    ledger = load_index(pages.ROOT)
     require(path.absolute() == pages.HOME/"vg62-parent.json", "Wrong parent study")
     doc, pin = registered(path.absolute(), ledger, "vg62-parent")
     source, source_pin, files = parent.load_input(pages.HOME/"vg61b-pages.json", ledger)

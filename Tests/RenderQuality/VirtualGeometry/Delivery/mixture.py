@@ -52,11 +52,10 @@ def task(role, api, *, prefix=PREFIX):
 
 def registered(ledger, role, api, current=False, *, prefix=PREFIX):
     key, args, relative, command = task(role, api, prefix=prefix)
-    feature = joint.active(ledger)
-    plan, = (p for p in feature["verification"] if p["id"] == key)
+    plan, = (p for p in ledger["verification"] if p["id"] == key)
     expect(plan, command=command, required=True, expectedArtifact=relative)
     if current:
-        require(args == sys.argv[1:] and not any(e["verificationId"] == key for e in feature["evidence"]),
+        require(args == sys.argv[1:] and not any(e["verificationId"] == key for e in ledger["evidence"]),
                 "Unregistered or repeated mixed study")
     return key, scene.ROOT/relative
 
@@ -593,7 +592,7 @@ def main():
     args = parser.parse_args()
     require(Path.cwd() == scene.ROOT and all((x is None) == args.compare for x in (args.role, args.backend)),
             "Unexpected mixed command or directory")
-    ledger = parse(checked_bytes(scene.ROOT/"feature_list.json"))
+    ledger = matrix.load_index(scene.ROOT)
     _, path = registered(ledger, args.role, args.backend, current=True, prefix=args.prefix)
     require(path == args.output.absolute() and not path.exists() and joint.LAB.resolve(strict=True) == joint.LAB,
             "Occupied or redirected output")

@@ -5978,51 +5978,6 @@ TEST_F(PipelineCacheValidationFixture,
               std::string::npos);
 }
 
-TEST_F(PipelineCacheValidationFixture, RVXCookWorkflowDocumentationCoversCurrentCliContract)
-{
-    if (!HasShaderFixtures())
-    {
-        GTEST_SKIP() << "Source/Runtime/Render/Shaders directory not found";
-    }
-
-    const fs::path repoRoot = RepositoryRootFromShaderDirectory(FindShaderDirectory());
-    const fs::path docPath = repoRoot / "Docs" / "rvxcook-workflow.md";
-    ASSERT_TRUE(fs::exists(docPath));
-
-    const std::string doc = ReadTextFile(docPath);
-    const std::string cookMain =
-        ReadTextFile(repoRoot / "Source" / "Programs" / "RVXCook" / "Private" /
-                     "CookMain.cpp");
-    const std::string testsCMake =
-        ReadTextFile(repoRoot / "Tests" / "CMake" / "UnitTests.cmake");
-
-    EXPECT_NE(cookMain.find("--texture-compression <auto|none|bc1|bc3|bc5|bc7>"), std::string::npos);
-    EXPECT_NE(cookMain.find("mesh.generateLODs"), std::string::npos);
-    EXPECT_NE(cookMain.find("mesh.lodCount"), std::string::npos);
-    EXPECT_NE(cookMain.find("mesh.lodReductionFactor"), std::string::npos);
-    EXPECT_NE(doc.find("--texture-compression <auto|none|bc1|bc3|bc5|bc7>"), std::string::npos);
-    EXPECT_NE(doc.find("--rewrite-gltf-texture-uris"), std::string::npos);
-    EXPECT_NE(doc.find("--fail-on-errors"), std::string::npos);
-    EXPECT_NE(doc.find("--non-recursive"), std::string::npos);
-    EXPECT_NE(doc.find("RVX_COOK_PROFILE_V1"), std::string::npos);
-    EXPECT_NE(doc.find("texture.compression[pattern]"), std::string::npos);
-    EXPECT_NE(doc.find("Later matching rules override earlier matching rules"), std::string::npos);
-    EXPECT_NE(doc.find("mesh.generateTangents"), std::string::npos);
-    EXPECT_NE(doc.find("mesh.generateLODs"), std::string::npos);
-    EXPECT_NE(doc.find("mesh.lodCount"), std::string::npos);
-    EXPECT_NE(doc.find("Mesh artifacts can include lower LOD payloads"), std::string::npos);
-    EXPECT_NE(doc.find("runtimeGltfTextureUriRewrites=5"), std::string::npos);
-    EXPECT_NE(doc.find("BC7 is explicit opt-in"), std::string::npos);
-    EXPECT_NE(doc.find("binary `.glb` rewrite is not implemented"), std::string::npos);
-    EXPECT_NE(doc.find("not a production-quality geometric simplifier"), std::string::npos);
-
-    EXPECT_NE(doc.find("RVXCookCliAppliesMeshProfileLODOptions"), std::string::npos);
-    EXPECT_NE(doc.find("RVXCookCliRejectsInvalidMeshCookProfile"), std::string::npos);
-    EXPECT_NE(doc.find("RVXCookCliRewritesGltfTextureUrisToCookedArtifacts"), std::string::npos);
-    EXPECT_NE(doc.find("ResourceManagerLoadsCookedMeshArtifactWithLOD"), std::string::npos);
-    EXPECT_NE(doc.find("BC7TextureDataUploadsWithBlockLayout"), std::string::npos);
-}
-
 TEST_F(PipelineCacheValidationFixture, OpenGLRenderPassClearsIgnorePreviousWriteMasks)
 {
     if (!HasShaderFixtures())

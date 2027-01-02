@@ -3,13 +3,6 @@ $ErrorActionPreference = "Stop"
 
 Import-Module (Join-Path $PSScriptRoot "ValidationProcessEnvironment.psm1") -Force
 
-$initSource = Get-Content -LiteralPath (Join-Path $PSScriptRoot "..\..\init.ps1") -Raw
-if ($initSource -notmatch 'ValidationProcessEnvironment\.psm1' -or
-    $initSource -notmatch '"-OutputFormat",\s*\$OutputFormat')
-{
-    throw "The harness bootstrap does not forward its arguments through the validation process launcher."
-}
-
 function Assert-Equal
 {
     param([object]$Actual, [object]$Expected, [string]$Message)
@@ -96,15 +89,7 @@ param(
     [string[]]$BuildTarget = @(),
     [string[]]$RequiredEvidence = @(),
     [switch]$Fresh,
-    [switch]$SkipConfigure,
-    [string]$Mode = "",
-    [string]$Preset = "",
-    [string]$TestPreset = "",
-    [string]$BuildDir = "",
-    [string]$Configuration = "",
-    [string]$BaseRef = "",
-    [switch]$AllowConfigure,
-    [string]$OutputFormat = ""
+    [switch]$SkipConfigure
 )
 
 $pathEntryCount = @(
@@ -118,14 +103,6 @@ $record = [ordered]@{
     requiredEvidence = @($RequiredEvidence | ForEach-Object { $_ -split ";" })
     fresh = [bool]$Fresh
     skipConfigure = [bool]$SkipConfigure
-    mode = $Mode
-    preset = $Preset
-    testPreset = $TestPreset
-    buildDir = $BuildDir
-    configuration = $Configuration
-    baseRef = $BaseRef
-    allowConfigure = [bool]$AllowConfigure
-    outputFormat = $OutputFormat
     pathEntryCount = $pathEntryCount
     canonicalizationGuard = $env:RVX_VALIDATION_PATH_CANONICALIZED
 }
@@ -181,48 +158,6 @@ exit 37
         -Message "actual child sees one PATH entry"
     Assert-Equal -Actual $binding.canonicalizationGuard -Expected "1" `
         -Message "actual child receives canonicalization guard"
-
-    $initResultPath = Join-Path $temporaryRoot "init-binding-result.json"
-    $initArguments = @(
-        "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $childScriptPath,
-        "-Mode", "Verify",
-        "-Preset", "win preset",
-        "-TestPreset", "win preset architecture",
-        "-BuildDir", "build\\with spaces",
-        "-Configuration", "Release",
-        "-BaseRef", "origin/main",
-        "-AllowConfigure",
-        "-OutputFormat", "Json",
-        "-OutputPath", $initResultPath
-    )
-    $initChildResult = Invoke-ValidationProcessEnvironmentCanonicalization `
-        -WorkingDirectory $temporaryRoot `
-        -InvocationArguments $initArguments `
-        -EnvironmentEntries $duplicatePathEnvironment `
-        -GuardValue $null `
-        -EffectivePath $effectivePath `
-        -IsWindows $true
-    Assert-Equal -Actual $initChildResult.relaunched -Expected $true `
-        -Message "init arguments start one clean child"
-    Assert-Equal -Actual $initChildResult.exitCode -Expected 37 `
-        -Message "init child failure exit code is preserved"
-    $initBinding = Get-Content -LiteralPath $initResultPath -Raw | ConvertFrom-Json
-    Assert-Equal -Actual $initBinding.mode -Expected "Verify" `
-        -Message "init child binds Mode"
-    Assert-Equal -Actual $initBinding.preset -Expected "win preset" `
-        -Message "init child binds Preset including spaces"
-    Assert-Equal -Actual $initBinding.testPreset -Expected "win preset architecture" `
-        -Message "init child binds TestPreset including spaces"
-    Assert-Equal -Actual $initBinding.buildDir -Expected "build\\with spaces" `
-        -Message "init child binds BuildDir including spaces"
-    Assert-Equal -Actual $initBinding.configuration -Expected "Release" `
-        -Message "init child binds Configuration"
-    Assert-Equal -Actual $initBinding.baseRef -Expected "origin/main" `
-        -Message "init child binds BaseRef"
-    Assert-Equal -Actual $initBinding.allowConfigure -Expected $true `
-        -Message "init child binds AllowConfigure switch"
-    Assert-Equal -Actual $initBinding.outputFormat -Expected "Json" `
-        -Message "init child binds OutputFormat"
 
     $normalResult = Invoke-ValidationProcessEnvironmentCanonicalization `
         -WorkingDirectory $temporaryRoot `

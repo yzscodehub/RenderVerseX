@@ -52,8 +52,8 @@ class AnchorOrderTests(unittest.TestCase):
                    f"--before {audit.BEFORE} --after {audit.AFTER} --output {path}")
         record = dict(verificationId=label, artifact=path, command=command, exitCode=0,
                       artifactSha256="7"*64, result="passed")
-        ledger = dict(features=[dict(id="gfx-24", evidence=[record],
-                      verification=[dict(id=label, required=True, expectedArtifact=path, command=command)])])
+        ledger = dict(evidence=[record],
+                      verification=[dict(id=label, required=True, expectedArtifact=path, command=command)])
         left = dict(prefix=audit.BEFORE, executableSha256="a"*64, archiveSha256="b"*64)
         right = dict(prefix=audit.AFTER, executableSha256="a"*64, archiveSha256="c"*64)
         doc = dict(schema="RVX.GIDensityReference.v1", before=audit.BEFORE, after=audit.AFTER, diagnosticOnly=True,

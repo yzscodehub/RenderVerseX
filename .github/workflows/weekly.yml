@@ -89,3 +89,12 @@ jobs:
           path: |
             ${{ matrix.build_dir }}/BuildTruth
             ${{ matrix.build_dir }}/artifacts
+      - name: Upload verification receipts
+        if: ${{ always() && (success() || hashFiles('build/Verification/BuildTruth.*.json', 'build/Verification/RequiredSuite.*.json') != '') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: weekly-soak-${{ matrix.platform }}-verification
+          path: |
+            build/Verification/BuildTruth.*.json
+            build/Verification/RequiredSuite.*.json
+          if-no-files-found: error

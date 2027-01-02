@@ -12,7 +12,7 @@ from adaptive_capture import BASE, FULL, OBSERVE, REUSE
 import adaptive_pairs as pairs
 import gi_energy as energy
 import gorge_sampling as audit
-from matrix import checked_bytes, digest, expect, parse, require
+from matrix import load_index, checked_bytes, digest, expect, parse, require
 import scene_transport as scene
 import screen_programs as programs
 import station_repeat as repeat
@@ -28,9 +28,8 @@ def registered(prefix, ledger):
     require(re.fullmatch("[A-Za-z0-9][A-Za-z0-9-]*", prefix), "Invalid audit prefix")
     label = prefix + "-energy-dx12"
     path = f"build/RVXBatch01/{label}.json"
-    feature, = (f for f in ledger["features"] if f["id"] == "gfx-24")
-    task, = (v for v in feature["verification"] if v["id"] == label)
-    record, = (v for v in feature["evidence"] if v["verificationId"] == label)
+    task, = (v for v in ledger["verification"] if v["id"] == label)
+    record, = (v for v in ledger["evidence"] if v["verificationId"] == label)
     expect(task, expectedArtifact=path, required=True)
     require(task["command"].endswith(f" Tests/RenderQuality/Delivery/gi_energy.py --prefix {prefix} "
                                      f"--backend dx12 --output {path}"), "Wrong energy command")
@@ -192,7 +191,7 @@ def compare_shot(name, left, right, inputs):
 
 
 def collect(result):
-    ledger = parse(checked_bytes(scene.ROOT/"feature_list.json"))
+    ledger = load_index(scene.ROOT)
     require(result["before"] != result["after"], "Identical audit prefixes")
     left, right = (reproduce(result[k], ledger) for k in ("before", "after"))
     a, b = result["inputs"] = [left[0], right[0]]

@@ -718,8 +718,7 @@ def collect(result):
     require(prefix in ("gallery56", *scene.REPAIRED_GALLERIES), "Expected the registered Cinematic gallery")
     if prefix in scene.REPAIRED_GALLERIES:
         require(gallery_identity.hero_name(prefix) == f"{prefix}-hero-r2", "Wrong new Hero reference")
-    ledger_path = scene.ROOT/"feature_list.json"
-    ledger = parse(checked_bytes(ledger_path))
+    ledger = matrix.load_index(scene.ROOT)
     host = uhd.product(prefix, ledger)
     hero, large, pin = replay_baseline(prefix, ledger)
     expected = scene.validate_matrix(hero["frames"])

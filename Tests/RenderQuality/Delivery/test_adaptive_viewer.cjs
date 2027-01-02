@@ -7,7 +7,7 @@ const {pathToFileURL} = require('node:url');
 const {gunzipSync} = require('node:zlib');
 const {chromium} = require('playwright');
 
-const html = path.resolve('ArchitectureReview/SceneAdaptive.html');
+const html = path.resolve('build/SceneAdaptive.html');
 const initial = path.basename(process.argv[2]).startsWith('adapt56-viewer-');
 const prefix = initial ? 'adapt56' : 'adapt56g';
 const root = path.resolve('build/RVXBatch01',prefix+'-viewer');

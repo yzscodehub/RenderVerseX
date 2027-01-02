@@ -513,17 +513,16 @@ def task(prefix, choice):
 
 def checked_task(ledger, prefix, choice, joint, current=False):
     label, args, relative, command = task(prefix, choice)
-    feature = joint.active(ledger)
-    plan, = [v for v in feature["verification"] if v["id"] == label]
+    plan, = [v for v in ledger["verification"] if v["id"] == label]
     expect(plan, required=True, expectedArtifact=relative, command=command)
     if current:
-        require(sys.argv[1:] == args and not any(e["verificationId"] == label for e in feature["evidence"]),
+        require(sys.argv[1:] == args and not any(e["verificationId"] == label for e in ledger["evidence"]),
                 "Unregistered arguments or reused task")
     return label, scene.ROOT/relative
 
 
 def product(ledger, prefix, joint):
-    spec, = [p for p in joint.active(ledger)["verification"] if p["id"] == prefix+"-input-archive"]
+    spec, = [p for p in ledger["verification"] if p["id"] == prefix+"-input-archive"]
     archive = f"build/RVXBatch01/{prefix}-inputs/index.json"
     command = (f"& '{Path(sys.executable).as_posix()}' -B -X utf8 Tests/RenderQuality/Delivery/transport_cost.py "
                f"--prefix {prefix} --archive --output {archive}")
@@ -571,7 +570,7 @@ def main():
     require(Path.cwd() == scene.ROOT and re.fullmatch("[a-z][a-z0-9-]{1,44}", prefix), "Wrong root or prefix")
     choice = args.case, args.mode, args.backend
     require(all((s is None) == args.compare for s in choice), "Mixed launch and comparison")
-    ledger = parse(checked_bytes(scene.ROOT/"feature_list.json"))
+    ledger = matrix.load_index(scene.ROOT)
     _, output = checked_task(ledger, prefix, None if args.compare else choice, joint, current=True)
     require(args.output.absolute() == output and LAB.resolve(strict=True) == LAB and not output.exists(),
             "Unexpected or occupied output")

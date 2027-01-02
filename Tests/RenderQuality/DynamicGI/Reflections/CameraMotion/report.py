@@ -13,7 +13,7 @@ from PIL import Image
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[4]
 HOME = ROOT/"build/G3"
-OUTPUT = ROOT/"ArchitectureReview/MovingRoom.html"
+OUTPUT = ROOT/"build/MovingRoom.html"
 CASES = {"dx12": "matrix-dx12", "vulkan": "matrix-fresh-vulkan"}
 # x, y, width, height in the original 2K frame
 DETAIL = (1832, 852, 640, 360)

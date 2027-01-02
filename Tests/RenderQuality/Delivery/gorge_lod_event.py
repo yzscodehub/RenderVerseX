@@ -22,8 +22,7 @@ def study_for(api, ledger):
     run = f"scene-gorge-event-360-{api}"
     root = scene.CAPTURES / run
     study, pin = registered(root / "study.json", ledger, run)
-    feature, = (f for f in ledger["features"] if f["id"] == "gfx-24")
-    task, = (v for v in feature["verification"] if v["id"] == run)
+    task, = (v for v in ledger["verification"] if v["id"] == run)
     expect(task, command=f"& ./Samples/RenderVerseSamples/Tools/CaptureRealScenes.ps1 -RunId {run} "
            f"-BuildDir build/win_x64_release -Preset win_x64_release -Configuration Release -Backend {api} "
            "-Scenes rainfall-gorge -ShowcaseProfile realtime -Pipelines deferred -RenderPath direct "
@@ -155,7 +154,7 @@ def capture(api, ledger, context, state):
 
 
 def collect(result):
-    ledger = parse(checked_bytes(scene.ROOT / "feature_list.json"))
+    ledger = matrix.load_index(scene.ROOT)
     package = scene.BIN / "Assets" / matrix.PACKAGES[NAME]
     catalog, manifest = package / "catalog.json", package / "renderverse-samples.json"
     raw, source = checked_bytes(catalog), checked_bytes(manifest)

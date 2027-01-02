@@ -241,7 +241,7 @@ def main():
             ((PREVIOUS,CURRENT,None),(CURRENT,RECOVERY,CURRENT)), "Unexpected program control")
     require(args.output.absolute() == LAB / (args.after+"-programs.json"), "Unexpected program proof path")
     try:
-        ledger = parse(checked_bytes(scene.ROOT / "feature_list.json"))
+        ledger = matrix.load_index(scene.ROOT)
         report = inspect_recovery(ledger) if args.after==RECOVERY else inspect(ledger)
     except (ValueError, TypeError, KeyError, IndexError, OverflowError, OSError, RuntimeError, struct.error) as err:
         report = dict(passed=False, evidenceComplete=False, errors=[f"{type(err).__name__}: {err}"])

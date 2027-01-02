@@ -17,7 +17,7 @@ from build_observer import HERE, HOME, ROOT, lab
 
 sys.path.insert(0, str(HERE.parent / "Delivery"))
 import history_parity as parity
-from matrix import checked_bytes, expect, parse, require
+from matrix import load_index, checked_bytes, expect, parse, require
 
 STOCK, RELEASE, TREE = lab.STOCK, lab.RELEASE, lab.TREE
 SHADERS = TREE / "Tests/Fixtures/Gfx25CandidateShaders/Vulkan"
@@ -162,14 +162,13 @@ def compare(left, right):
 
 
 def registered(ledger, run, path):
-    feature, = [x for x in ledger["features"] if x["id"] == "gfx-24"]
-    row, = [x for x in feature["evidence"] if x["verificationId"] == run]
+    row, = [x for x in ledger["evidence"] if x["verificationId"] == run]
     expect(row, result="passed", exitCode=0, artifact=path.relative_to(ROOT).as_posix())
     return parse(checked_bytes(path, row["artifactSha256"]))
 
 
 def reference(pins, *, frozen=None, commit=None):
-    ledger = parse(checked_bytes(ROOT / "feature_list.json"))
+    ledger = load_index(ROOT)
     manifest = BATCH / "matrix.json"
     baseline, matrix_hash = parity.registered_matrix(manifest, ledger)
     result = BATCH / "history02-parity.json"
@@ -349,7 +348,7 @@ def audit_evidence(study_tag):
     folder = HOME / study_tag
     index = FROZEN / "index.json"
     inventory = parse(checked_bytes(index, INDEX_SHA256))
-    ledger = parse(checked_bytes(ROOT / "feature_list.json"))
+    ledger = load_index(ROOT)
     result_path = folder / "result.json"
     doc = registered(ledger, study_tag, result_path)
     expect(doc, schema="RVX.TransparentProjection.v2", passed=True, historicalAttribution="unresolved")

@@ -25,7 +25,8 @@ REPORT_SCHEMA = "RVX.RenderQualityPerformanceReport"
 REPORT_VERSION = 3
 POLICY_SCHEMA = "RVX.RenderQualityPerformancePolicy"
 POLICY_VERSION = 3
-RECEIPT_SCHEMA = "RVX.AgentHarness.RequiredSuiteReceipt"
+RECEIPT_SCHEMA = "RVX.Verification.RequiredSuiteReceipt"
+LEGACY_RECEIPT_SCHEMA = "RVX.AgentHarness.RequiredSuiteReceipt"
 RECEIPT_VERSION = 3
 RUN_COUNT = 5
 SELECTION_METRIC = "graphicsQualificationSpanP95Ms"
@@ -347,6 +348,25 @@ def _parse_record(record_path: Path) -> dict[str, Any]:
     }
 
 
+def _receipt_identity(receipt: dict[str, Any], run_id: str, *, bundled: bool) -> str:
+    schema = receipt.get("schema")
+    if receipt.get("schemaVersion") != RECEIPT_VERSION:
+        raise BaselineContractError("required-suite receipt version is unsupported")
+    if receipt.get("runId") != run_id:
+        raise BaselineContractError("receipt run id does not match report")
+    if schema == RECEIPT_SCHEMA and re.fullmatch(r"[0-9a-f]{32}", run_id):
+        directory = "build/Verification"
+    elif (bundled and schema == LEGACY_RECEIPT_SCHEMA
+          and re.fullmatch(r"[A-Za-z0-9_-]+", run_id)):
+        directory = ".agent-harness/receipts"
+    else:
+        raise BaselineContractError("required-suite receipt schema or run id is unsupported")
+    expected_path = f"{directory}/RequiredSuite.{run_id}.json"
+    if receipt.get("immutableReceiptPath") != expected_path:
+        raise BaselineContractError("required-suite receipt path does not match schema and run id")
+    return expected_path
+
+
 def _verify_bundled_receipt(
     root: Path,
     run: dict[str, Any],
@@ -362,11 +382,9 @@ def _verify_bundled_receipt(
     if sha256_file(receipt_path) != run["requiredSuiteReceiptSha256"]:
         raise BaselineContractError("bundled RequiredSuite receipt hash mismatch")
     receipt = _load_json(receipt_path, "bundled RequiredSuite receipt")
+    _receipt_identity(receipt, run["runId"], bundled=True)
     if (
-        receipt.get("schema") != RECEIPT_SCHEMA
-        or receipt.get("schemaVersion") != RECEIPT_VERSION
-        or receipt.get("runId") != run["runId"]
-        or receipt.get("requiredLabel")
+        receipt.get("requiredLabel")
         != "suite.gfx24-performance-calibration"
         or receipt.get("selectedTests") != [
             "RenderVerseSamplesCookedDX12Gfx24DeferredHighPerformanceCalibration"
@@ -516,13 +534,7 @@ def _validate_receipt(
     report: dict[str, Any],
 ) -> tuple[dict[str, Any], str, str]:
     receipt = _load_json(receipt_path, "required-suite receipt")
-    if (
-        receipt.get("schema") != RECEIPT_SCHEMA
-        or receipt.get("schemaVersion") != RECEIPT_VERSION
-    ):
-        raise BaselineContractError("required-suite receipt version is unsupported")
-    if receipt.get("runId") != report["runId"]:
-        raise BaselineContractError("receipt run id does not match report")
+    immutable_path = _receipt_identity(receipt, report["runId"], bundled=False)
     if receipt.get("requiredLabel") != "suite.gfx24-performance-calibration":
         raise BaselineContractError("receipt has the wrong suite label")
     if receipt.get("selectedTests") != [
@@ -556,9 +568,6 @@ def _validate_receipt(
         for item in semantic
     ):
         raise BaselineContractError("receipt does not bind performance report")
-    immutable_path = _string(
-        receipt.get("immutableReceiptPath"), "receipt.immutableReceiptPath"
-    )
     return fingerprint, sha256_file(receipt_path), immutable_path
 
 
@@ -586,13 +595,8 @@ def _assert_approval_source_is_clean(expected_commit: str) -> None:
         check=True,
         text=True,
         capture_output=True,
-    ).stdout.splitlines()
-    allowed_prefixes = (".agent-harness/", ".codex-validation/")
-    product_changes = [
-        line for line in status
-        if not line[3:].replace("\\", "/").startswith(allowed_prefixes)
-    ]
-    if product_changes:
+    ).stdout
+    if status:
         raise BaselineContractError(
             "approval requires a clean product worktree at the calibrated commit"
         )

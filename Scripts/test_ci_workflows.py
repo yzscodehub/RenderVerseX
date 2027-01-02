@@ -63,6 +63,40 @@ class CIWorkflowPolicyTests(unittest.TestCase):
         self.assertIn(old, text)
         path.write_text(text.replace(old, new, 1), encoding="utf-8")
 
+    def test_runner_receipts_must_upload_from_the_current_path(self) -> None:
+        self.replace(
+            ".github/workflows/nightly.yml",
+            "            build/Verification/RequiredSuite.*.json\n",
+            "            .agent-harness/receipts/RequiredSuite.*.json\n",
+        )
+        self.assertTrue(any(
+            "nightly.yml windows-qualification must upload only Build Truth and Required Suite verification receipts" in note
+            for note in validate(self.root)
+        ))
+
+    def test_required_receipt_upload_must_reject_missing_artifacts(self) -> None:
+        self.replace(
+            ".github/workflows/weekly.yml",
+            "build/Verification/RequiredSuite.*.json\n          if-no-files-found: error",
+            "build/Verification/RequiredSuite.*.json\n          if-no-files-found: warn",
+        )
+        self.assertTrue(any(
+            "weekly.yml soak must upload only Build Truth and Required Suite verification receipts" in note
+            for note in validate(self.root)
+        ))
+
+    def test_receipt_upload_cannot_include_other_verification_inputs(self) -> None:
+        self.replace(
+            ".github/workflows/ci.yml",
+            "            build/Verification/BuildTruth.*.json\n"
+            "            build/Verification/RequiredSuite.*.json",
+            "            build/Verification/*.json",
+        )
+        self.assertTrue(any(
+            "ci.yml architecture must upload only Build Truth and Required Suite verification receipts" in note
+            for note in validate(self.root)
+        ))
+
     def replace_gfx24_candidate_function(self, old: str, new: str) -> None:
         path = self.root / "Tests" / "CMake" / "QualificationTests.cmake"
         text = path.read_text(encoding="utf-8")

@@ -1,6 +1,6 @@
 # RenderVerseX 总体升级方案 · 实施进度
 
-**实施入口（2026-12-27）**　后续工作按[九批渲染交付计划](../../ArchitectureReview/RenderingDelivery.md)推进，首批数据见[四景和客厅专项](../../ArchitectureReview/RenderingBaseline.md)。以下 M0–M7 保留原始里程碑、历史版本与对照方法。
+以下 M0–M7 保留原始里程碑、历史版本与对照方法。当前采集与验证入口见[实景指南](REAL_SCENE_SHOWCASES.md)。
 
 本表对应 2026 年 12 月 12 日确认的《RenderVerseX 引擎架构、实时渲染与场景展示总体升级方案》原始 `PLAN.md` 第 5.2、5.3 节。原文 SHA-256 为 `137ff0e80aea48089b1ea6f945df5a943f896624f73039e0ae3e9dde38a70915`。阶段、编号和验收目标沿用原文。下面区分已实现的能力、已有的运行证据和仍需补齐的验收。
 
@@ -102,4 +102,4 @@ Release 程序 `F6FAD320B40F` 在 RTX 4070 Ti、DX12、Bistro hero、实时档�
 - `real-bistro-route-perf-01` 是后续优化前的实景对照。RTX 4070 Ti，Release，DX12，Deferred High，四对各 300 帧。Direct 约 13.9 FPS，GPUResidentScene 约 12.1 FPS。后者录制阶段平均节省 0.60 ms，图构建多用 5.11 ms，策略多用 1.89 ms。四个计时窗口实际层级均与各自的画面对照一致。
 - Nanite 式分层网格簇只在测得几何瓶颈后进入试验。Lumen 式动态辐亮度缓存需要另测移动光源和屏外查询。二者均未列为已实现。室内离线光照场只覆盖静态环境。
 
-当前证据以工作树 `feature_list.json` 的 gfx-24 和对应原始报告为准。准备资源和运行命令见 [真实场景说明](REAL_SCENE_SHOWCASES.md)。
+实景验证按[渲染证据索引](../../Docs/build-truth.md#render-evidence)核对原始报告。资源准备和运行命令见[真实场景说明](REAL_SCENE_SHOWCASES.md)。

@@ -4,6 +4,11 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "Scripts"))
+from render_evidence import load_index
+
 import re
 
 import numpy as np
@@ -12,7 +17,7 @@ from PIL import Image
 HERE=Path(__file__).resolve().parent
 ROOT=HERE.parents[3]
 HOME=ROOT/"build/N0"
-PAGE=ROOT/"ArchitectureReview/GorgeJoint.html"
+PAGE=ROOT/"build/GorgeJoint.html"
 TEMPLATE=HERE/"joint.in.html"
 
 
@@ -65,7 +70,7 @@ def capture(folder,frame,files,output,paths):
 def main(tag):
     check(__debug__ and Path.cwd()==ROOT and HOME.resolve(strict=True)==HOME and not os.path.lexists(PAGE)
           and re.fullmatch("[a-z][a-z0-9-]{0,32}",tag),"Choose a fresh report")
-    entry=next(v for v in read(ROOT/"feature_list.json")["features"] if v["id"]=="gfx-24")
+    entry = load_index(ROOT)
     ledger={r["verificationId"]:r for r in entry["evidence"]}
     root=HOME/tag
     check(not os.path.lexists(root),"Existing optical output")

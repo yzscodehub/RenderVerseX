@@ -58,7 +58,7 @@ def identical(old, new):
 
 def collect(before, after, result, spirv_reference=None, visibility_only=False):
     require(not visibility_only or spirv_reference, "A visibility change requires separate compiler targets")
-    ledger = parse(checked_bytes(scene.ROOT/"feature_list.json"))
+    ledger = matrix.load_index(scene.ROOT)
     archives = [fixture.load(prefix, ledger) for prefix in (before, after)]
     exe = scene.EXE.relative_to(scene.BUILD).as_posix()
     lhs, rhs = (pins for _, pins in archives)

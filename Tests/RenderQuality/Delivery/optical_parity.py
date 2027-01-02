@@ -10,7 +10,7 @@ import sys
 import numpy as np
 
 from history_parity import GI_PASSES, LEGACY, ROOT, SPLIT, rgb_difference
-from matrix import HEADER, checked_bytes, digest, expect, parse, require, uint, write_output
+from matrix import load_index, HEADER, checked_bytes, digest, expect, parse, require, uint, write_output
 
 # Use the current source tree's parsers and metrics. No imports from captured programs.
 SPEC = ROOT / "Tests/RenderQuality/PathReference/Specular"
@@ -389,8 +389,7 @@ def compare_group(left, right, repeat=False):
 
 
 def collect():
-    ledger = parse(checked_bytes(ROOT / "feature_list.json"))
-    feature, = [f for f in ledger["features"] if f["id"] == "gfx-24"]
+    feature = load_index(ROOT)
     groups, grades = {}, []
     for version in VERSIONS:
         for api in BACKENDS:

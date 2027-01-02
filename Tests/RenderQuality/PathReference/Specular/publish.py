@@ -94,7 +94,7 @@ def reflection(assets,pins,api):
 def main(tag):
     root = capture.destination(tag)
     pins = {p:digest(p) for p in (Path(__file__).resolve(),Path(evidence.__file__),Path(capture.__file__),TEMPLATE)}
-    pages={k:ROOT/"ArchitectureReview"/v for k,v in PAGES.items()}
+    pages={k:ROOT/"build"/v for k,v in PAGES.items()}
     require(not any(p.exists() for p in pages.values()), "Preserve previously issued viewers")
     assets={}
     dataset={name:{api:builder(assets,pins,api) for api in ("dx","vk")}

@@ -6,7 +6,7 @@ import re
 
 import gorge_inputs as inputs
 import gorge_sampling as audit
-from matrix import checked_bytes, expect, parse, require, uint
+from matrix import load_index, checked_bytes, expect, parse, require, uint
 import scene_transport as scene
 
 
@@ -113,7 +113,7 @@ def cross_process(runs, repeats):
 def collect(result):
     prefix,api = result["prefix"],result["backend"]
     require(re.fullmatch("[A-Za-z0-9][A-Za-z0-9-]*",prefix),"Invalid capture prefix")
-    ledger = parse(checked_bytes(scene.ROOT/"feature_list.json"))
+    ledger = load_index(scene.ROOT)
     product = result["product"] = inputs.archive(prefix,api,ledger)
     seed = uint(product["fixedTime"],"deterministicSeed",bits=32,minimum=1)
     runs,repeats = result["observations"],result["sameFrame"]

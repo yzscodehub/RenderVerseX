@@ -9,7 +9,7 @@ const {chromium}=require(require.resolve('playwright',{paths:[process.cwd(),
 const tag=process.argv[2];
 assert.ok(tag && /^[a-z][a-z0-9-]{0,40}$/.test(tag));
 const dir=path.resolve('build/G3',tag);
-const file=path.resolve('ArchitectureReview/MovingRoom.html');
+const file=path.resolve('build/MovingRoom.html');
 const sha=name=>createHash('sha256').update(fs.readFileSync(name)).digest('hex');
 fs.mkdirSync(dir);
 (async()=>{

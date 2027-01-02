@@ -11,7 +11,7 @@ import sys
 import tempfile
 
 import verify_scene_migration as migration
-from matrix import checked_bytes, digest, expect, parse, require, uint, write_output
+from matrix import load_index, checked_bytes, digest, expect, parse, require, uint, write_output
 
 BASE, LAB = migration.BASE, migration.LAB
 ENTRY = "Samples/RenderVerseSamples/Tools/verify_scene_launcher.py"
@@ -165,11 +165,10 @@ def main():
     key,argv,cmd = task(opts.batch,opts.tag,opts.backend,opts.package,opts.manifest_sha256,opts.make_id)
     require(Path.cwd()==BASE and sys.argv[1:]==argv and opts.output.absolute()==LAB/(key+".json") and
             not opts.output.exists() and LAB.resolve(strict=True)==LAB,"Changed invocation or occupied target")
-    ledger = parse(checked_bytes(BASE/"feature_list.json"))
-    active = migration.joint.active(ledger)
-    plan, = [s for s in active["verification"] if s["id"]==key]
+    ledger = load_index(BASE)
+    plan, = [s for s in ledger["verification"] if s["id"]==key]
     expect(plan,required=True,command=cmd,expectedArtifact=argv[-1])
-    require(not any(s["verificationId"]==key for s in active["evidence"]),"Repeated launcher check")
+    require(not any(s["verificationId"]==key for s in ledger["evidence"]),"Repeated launcher check")
     result = dict(schema="RVX.SceneLauncherCheck.v1",passed=False,evidenceComplete=False,errors=[],
                   performanceQualification=False,shippingQualification=False,
                   scope="Eight-tick run via the packaged PowerShell entry point. Full native and "

@@ -6,7 +6,7 @@ import re
 
 import adaptive_map
 import gorge_first_hit as first
-from matrix import checked_bytes, parse, require
+from matrix import load_index, checked_bytes, parse, require
 from radiance_events import EVENTS, event_inputs
 import scene_transport as scene
 
@@ -55,7 +55,7 @@ def main():
     with args.output.open("x", encoding="utf8") as out:
         try:
             require(re.fullmatch("[A-Za-z0-9][A-Za-z0-9-]*",args.prefix), "Invalid experiment name")
-            ledger = parse(checked_bytes(scene.ROOT / "feature_list.json"))
+            ledger = load_index(scene.ROOT)
             product = first.product(args.prefix,args.backend,ledger)
             report["archiveSha256"] = product["archiveSha256"]
             for key, (_,end,tick,count) in EVENTS.items():

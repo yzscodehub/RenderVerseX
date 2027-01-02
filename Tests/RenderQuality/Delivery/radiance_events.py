@@ -60,8 +60,7 @@ def event_inputs(prefix, key, api, ledger, product, family):
     run = f"{prefix}-{key}-{api}"
     root = scene.CAPTURES / run
     study, pin = audit.registered(root / "study.json", ledger, run)
-    feature, = (f for f in ledger["features"] if f["id"] == "gfx-24")
-    task, = (v for v in feature["verification"] if v["id"] == run)
+    task, = (v for v in ledger["verification"] if v["id"] == run)
     expect(task, command=f"& ./Samples/RenderVerseSamples/Tools/CaptureRealScenes.ps1 -RunId {run} "
            f"-BuildDir build/win_x64_release -Preset win_x64_release -Configuration Release -Backend {api} "
            f"-Scenes {name} -ShowcaseProfile realtime -Pipelines deferred -RenderPath direct -View walkthrough "
@@ -127,7 +126,7 @@ def main():
     with args.output.open("x", encoding="utf8") as out:
         try:
             require(re.fullmatch("[A-Za-z0-9][A-Za-z0-9-]*", args.prefix), "Invalid capture prefix")
-            ledger = parse(checked_bytes(scene.ROOT / "feature_list.json"))
+            ledger = matrix.load_index(scene.ROOT)
             product = first.product(args.prefix, args.backend, ledger)
             result["archiveSha256"] = product["archiveSha256"]
             for key in EVENTS:

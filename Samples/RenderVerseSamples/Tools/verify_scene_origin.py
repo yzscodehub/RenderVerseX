@@ -14,7 +14,7 @@ import sys
 import tempfile
 
 import verify_scene_migration as migration
-from matrix import checked_bytes, digest, expect, parse, require, uint
+from matrix import load_index, checked_bytes, digest, expect, parse, require, uint
 
 
 BASE, LAB = migration.BASE, migration.LAB
@@ -58,14 +58,13 @@ def compare_task(batch, migrated):
 
 def registered(ledger, spec, *, fresh):
     key, argv, cmd = spec
-    active = migration.joint.active(ledger)
-    entry, = [v for v in active["verification"] if v["id"] == key]
+    entry, = [v for v in ledger["verification"] if v["id"] == key]
     expect(entry, command=cmd, required=True, expectedArtifact=argv[-1])
     target = LAB / (key + ".json")
     require(BASE / argv[-1] == target and LAB.resolve(strict=True) == LAB, "Unexpected result directory")
     if fresh:
         require(Path.cwd() == BASE and sys.argv[1:] == argv and not os.path.lexists(target) and
-                not any(r["verificationId"] == key for r in active["evidence"]), "Occupied or changed task")
+                not any(r["verificationId"] == key for r in ledger["evidence"]), "Occupied or changed task")
     return target
 
 
@@ -80,7 +79,7 @@ def original(ledger, site, tag, pin, make_id, commit):
     expect(built, scene=scene, manifestSha256=pin, version=site.parent.name)
     require(site == LAB / built["version"] / scene and site.parent.parent == LAB and
             site.resolve(strict=True) == site, "Not the package made in the registered workspace")
-    make_plan, = [v for v in migration.joint.active(ledger)["verification"] if v["id"] == make_id]
+    make_plan, = [v for v in ledger["verification"] if v["id"] == make_id]
     destinations = [site.as_posix(), site.relative_to(BASE).as_posix()]
     require(any(re.search(r"(?:^| )--output " + re.escape(path) + r"(?: |$)", make_plan["command"])
                 for path in destinations), "Unregistered original make location")
@@ -401,7 +400,7 @@ def main():
     fields = (opts.tag, opts.profile, opts.backend, opts.package, opts.manifest_sha256, opts.make_id)
     require(all((v is None) == (opts.compare is not None) for v in fields), "Mixed launch and review options")
     spec = compare_task(label, opts.compare) if opts.compare is not None else task(label, *fields)
-    ledger = parse(checked_bytes(BASE / "feature_list.json"))
+    ledger = load_index(BASE)
     target = registered(ledger, spec, fresh=True)
     key = spec[0]
     result = dict(schema=REVIEW if opts.compare else RUN, batch=label, passed=False, evidenceComplete=False,

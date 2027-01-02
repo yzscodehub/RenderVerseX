@@ -96,7 +96,7 @@ def select_runs(retries):
 
 def collect(retries=()):
     runs = select_runs(retries)
-    ledger = parse(checked_bytes(scene.ROOT / "feature_list.json"))
+    ledger = matrix.load_index(scene.ROOT)
     executable = digest(checked_bytes(scene.EXE))
     package = scene.BIN / "Assets" / matrix.PACKAGES[NAME]
     catalog = package / "catalog.json"

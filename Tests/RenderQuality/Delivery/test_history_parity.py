@@ -262,7 +262,7 @@ class ParityTests(unittest.TestCase):
                       artifactSha256=tool.digest(path.read_bytes()))
 
         def read(records):
-            ledger = dict(features=[dict(id="gfx-24", evidence=records)])
+            ledger = dict(evidence=records)
             return tool.checked_bytes(path, tool.registered_hash(path, ledger, run))
 
         self.assertEqual(read([record]), b"{}")
@@ -290,7 +290,7 @@ class ParityTests(unittest.TestCase):
         entry = dict(verificationId="delivery-matrix", result="passed", exitCode=0,
                      artifact=str(path), artifactSha256=tool.digest(raw))
         records = [entry]
-        ledger = dict(features=[dict(id="gfx-24", evidence=records)])
+        ledger = dict(evidence=records)
         self.assertEqual(tool.registered_matrix(path, ledger)[0], data)
         path.write_bytes(raw+b" ")
         with self.assertRaisesRegex(ValueError, "SHA-256"):

@@ -9,7 +9,7 @@ import struct
 import numpy as np
 
 import gi_velocity_repeat as velocity
-from matrix import checked_bytes, digest, expect, parse, require
+from matrix import load_index, checked_bytes, digest, expect, parse, require
 import pack_equivalence as inventory
 import scene_transport as scene
 
@@ -83,12 +83,11 @@ def isolate(before, after, api):
 
 
 def registered(ledger, before, after, prefix):
-    feature, = (f for f in ledger["features"] if f["id"] == "gfx-24")
     label = prefix+"-velocity"
     path = f"build/RVXBatch01/{label}.json"
-    owner, = (v for v in feature["verification"] if v["id"] == after+"-programs")
-    task, = (v for v in feature["verification"] if v["id"] == label)
-    record, = (e for e in feature["evidence"] if e["verificationId"] == label)
+    owner, = (v for v in ledger["verification"] if v["id"] == after+"-programs")
+    task, = (v for v in ledger["verification"] if v["id"] == label)
+    record, = (e for e in ledger["evidence"] if e["verificationId"] == label)
     interpreter = re.match(r"^& '[^']+' -B -X utf8 ", owner["command"])
     require(interpreter, "Missing camera audit interpreter")
     python = interpreter[0]+"Tests/RenderQuality/Delivery/"
@@ -280,7 +279,7 @@ def collect(result):
     before, after = result["before"], result["after"]
     require(before != after and all(re.fullmatch("[A-Za-z0-9][A-Za-z0-9-]*", p) for p in (before, after)),
             "Invalid camera pair")
-    ledger = parse(checked_bytes(scene.ROOT/"feature_list.json"))
+    ledger = load_index(scene.ROOT)
     groups, scores = {}, {}
     for label in (before, after):
         host, runs, report, receipt = replay(ledger, before, after, label)

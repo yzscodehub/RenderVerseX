@@ -139,7 +139,7 @@ def main():
     cli.add_argument("--output",type=Path,required=True)
     target = cli.parse_args().output
     try:
-        result = collect(parse(checked_bytes(scene.ROOT/"feature_list.json")))
+        result = collect(matrix.load_index(scene.ROOT))
     except (OSError,KeyError,TypeError,ValueError,RuntimeError,IndexError,OverflowError) as exc:
         result = dict(evidenceComplete=False,passed=False,errors=[f"{type(exc).__name__}: {exc}"])
     matrix.write_output(target,result)

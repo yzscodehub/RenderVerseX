@@ -123,9 +123,8 @@ def check_chain(records, frames, arm):
 
 
 def registered(ledger, before, after, api):
-    feature, = (f for f in ledger["features"] if f["id"] == "gfx-24")
     own = f"{after}-trigger-{api}"
-    owner, = (v for v in feature["verification"] if v["id"] == own)
+    owner, = (v for v in ledger["verification"] if v["id"] == own)
     interpreter = re.match(r"^& '[^']+' -B -X utf8 ", owner["command"])
     require(interpreter, "Missing registered Python interpreter")
     python = interpreter[0]+"Tests/RenderQuality/Delivery/"
@@ -136,8 +135,8 @@ def registered(ledger, before, after, api):
 
     def get(label, arguments, schema):
         path = f"{HOME.as_posix()}/{label}.json"
-        task, = (v for v in feature["verification"] if v["id"] == label)
-        record, = (e for e in feature["evidence"] if e["verificationId"] == label)
+        task, = (v for v in ledger["verification"] if v["id"] == label)
+        record, = (e for e in ledger["evidence"] if e["verificationId"] == label)
         expect(task, required=True, expectedArtifact=path, command=python+arguments+" --output "+path)
         expect(record, command=task["command"], artifact=path)
         raw = checked_bytes(scene.ROOT/path, record["artifactSha256"])
@@ -291,7 +290,7 @@ def collect(result):
     before, after, api = result["before"], result["after"], result["backend"]
     require(before != after and all(re.fullmatch("cut56[a-z0-9-]+", p) for p in (before, after))
             and api in scene.APIS, "Invalid cut comparison labels")
-    ledger = parse(checked_bytes(scene.ROOT/"feature_list.json"))
+    ledger = matrix.load_index(scene.ROOT)
     receipts, windows, paired = replay(ledger, before, after, api)
     result.update(receipts=receipts, inputChecks=paired["inputChecks"], programs=paired["programs"],
                   originalExperimentPassed=paired["experimentPassed"], originalComparisonPassed=paired["passed"],

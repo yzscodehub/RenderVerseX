@@ -8,7 +8,7 @@ import statistics
 from scene_outliers import HOME, registered
 import scene_transport as scene
 import analyze_temporal_window as temporal
-from matrix import checked_bytes, expect, parse, require, write_output
+from matrix import load_index, checked_bytes, expect, parse, require, write_output
 
 
 def checkpoint(report, tick, rows):
@@ -56,7 +56,7 @@ def validate_states(states):
 
 
 def collect():
-    ledger = parse(checked_bytes(scene.ROOT/"feature_list.json"))
+    ledger = load_index(scene.ROOT)
     output = {}
     selected = {}
     hosts = set()

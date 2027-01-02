@@ -194,7 +194,7 @@ class FirstHitTests(unittest.TestCase):
             if arm != CONTROL:
                 command += " -SceneGIScreen " + arm.split("-")[0]
             task = dict(id=run, command=command)
-            ledger = dict(features=[dict(id="gfx-24", verification=[task])])
+            ledger = dict(verification=[task])
             study = dict(backend="dx12", runId=run, view="walkthrough", renderPath="direct", sceneGI="diffuse",
                          sceneGISamples=1, sceneGISamplingFlags=check.FLAGS[arm], captureTick=900, captureWindow=3,
                          showcaseProfile="realtime", preset="win_x64_release", configuration="Release",

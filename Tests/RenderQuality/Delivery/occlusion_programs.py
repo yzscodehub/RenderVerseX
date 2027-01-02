@@ -10,7 +10,7 @@ import numpy as np
 
 import camera_programs as camera
 import gi_velocity_repeat as velocity
-from matrix import checked_bytes, digest, expect, parse, require
+from matrix import load_index, checked_bytes, digest, expect, parse, require
 import pack_equivalence as inventory
 import scene_transport as scene
 
@@ -105,11 +105,10 @@ def isolate(before, after, api, step=None):
 
 def commands(ledger, before, after, prefix, step=None):
     require(step in (None, "bilateral", "search") and prefix in (before, after), "Invalid audit identity")
-    feature, = (f for f in ledger["features"] if f["id"] == "gfx-24")
-    owner, = (v for v in feature["verification"] if v["id"] == after+"-programs")
+    owner, = (v for v in ledger["verification"] if v["id"] == after+"-programs")
     label = prefix+"-velocity"
-    task, = (v for v in feature["verification"] if v["id"] == label)
-    record, = (e for e in feature["evidence"] if e["verificationId"] == label)
+    task, = (v for v in ledger["verification"] if v["id"] == label)
+    record, = (e for e in ledger["evidence"] if e["verificationId"] == label)
     match = re.match(r"^& '[^']+' -B -X utf8 ", owner["command"])
     require(match, "Missing registered interpreter")
     python = match[0]+"Tests/RenderQuality/Delivery/"
@@ -264,7 +263,7 @@ def collect(result):
     require(step in (None, "bilateral", "search"), "Invalid GTAO step")
     require(before != after and all(re.fullmatch("[A-Za-z0-9][A-Za-z0-9-]*", k) for k in (before, after)),
             "Invalid program pair")
-    ledger = parse(checked_bytes(scene.ROOT/"feature_list.json"))
+    ledger = load_index(scene.ROOT)
     groups = {}
     for prefix in (before, after):
         host, runs, report, receipt = (replay(ledger, before, after, prefix) if step is None else

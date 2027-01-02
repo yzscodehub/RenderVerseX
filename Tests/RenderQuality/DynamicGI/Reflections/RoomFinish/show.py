@@ -10,7 +10,7 @@ from PIL import Image
 
 from study_finish import HERE, ROOT, HOME, read, check, sha, write
 
-TARGET = ROOT/"ArchitectureReview/RoomFinish.html"
+TARGET = ROOT/"build/RoomFinish.html"
 
 
 def preview(value, proof, output=None):

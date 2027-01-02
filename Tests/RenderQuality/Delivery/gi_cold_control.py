@@ -12,7 +12,7 @@ import gi_cut_window as window
 import gi_energy as energy
 import gi_stages as stages
 import gorge_sampling as audit
-from matrix import checked_bytes, digest, expect, parse, require
+from matrix import load_index, checked_bytes, digest, expect, parse, require
 import scene_transport as scene
 import screen_programs as programs
 import station_repeat as repeat
@@ -27,9 +27,8 @@ PHYSICAL = ("receivers", "tracedReceivers", "directions", "physicalRays", "physi
 def registered(prefix, api, kind, ledger, host):
     label = f"{prefix}-{kind}-{api}"
     path = f"build/RVXBatch01/{label}.json"
-    feature, = (f for f in ledger["features"] if f["id"] == "gfx-24")
-    task, = (v for v in feature["verification"] if v["id"] == label)
-    record, = (v for v in feature["evidence"] if v["verificationId"] == label)
+    task, = (v for v in ledger["verification"] if v["id"] == label)
+    record, = (v for v in ledger["evidence"] if v["verificationId"] == label)
     expect(task, required=True, expectedArtifact=path)
     require(task["command"].endswith(f" Tests/RenderQuality/Delivery/gi_cut_{kind}.py --prefix {prefix} "
                                      f"--backend {api} --output {path}"), "Unexpected cut audit command")
@@ -248,7 +247,7 @@ def compare_shot(left, right, isolated):
 def collect(result):
     labels, api = (result["before"], result["after"]), result["backend"]
     require(labels[0] != labels[1], "Repeated camera cut version")
-    ledger = parse(checked_bytes(scene.ROOT/"feature_list.json"))
+    ledger = load_index(scene.ROOT)
     hosts = [window.product(p, api, ledger) for p in labels]
     archives = [(Path(h["archive"]), repeat.archive_files(h)) for h in hosts]
     manifests = [{k:v for k,v in files.items() if programs.FIXTURES not in Path(k).parents}

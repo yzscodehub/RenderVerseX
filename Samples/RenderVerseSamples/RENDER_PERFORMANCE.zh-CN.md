@@ -30,11 +30,11 @@ $run = 'incident-' + [guid]::NewGuid().ToString('N')
 - 每轮从预热后的第 61 个逻辑帧起，使用 300 个连续的 Present 返回间隔。平均 FPS 用间隔数除以总秒数。P95 和 P99 取第 285、297 个排序项。长帧按原始间隔严格大于 16,670,000 ns 统计。
 - 常规计时无截图和逐 Pass 图形队列探针。SceneGI 每帧另有 128 B 诊断复制，最后一次被测呈现会显式等待结果。报告中的 `renderDiagnostics.sceneGIExecutionReceipt`、射线、命中、灯光和历史计数对应最后一帧。逐帧序列单独记录 CPU、GPU、呈现、内存采样、提交和工作量。
 - Windows DX12 每轮需同时达到平均 60 FPS 和 P95 不高于 16.67 ms。新 SceneGI 实时报告在 `sceneGIBudgetPolicy` 中声明硬门槛和参考后端，Vulkan 的同口径未达标轮次保存在 `referenceMisses`。原生错误、缺帧、错误模式或缺少回执在两端都使测量失败。没有这项声明的旧报告仍保留生成时的退出状态。电影档单列成本。
-- [第四批记录](../../ArchitectureReview/RenderingTransport.md)给出全密度参考的范围和已知偏差。四景实时资格还要求可扩展 GI，峡谷和 Bistro 还需同时证明虚拟几何实际执行。
+- 四景实时资格还要求可扩展 GI，峡谷和 Bistro 还需同时证明虚拟几何实际执行。
 
 ### 第五批的逐项对照
 
-使用 [六组光学检查](../../ArchitectureReview/SceneSampling.md) 比较遮罩精简与共享采样。只有显式选择实时档、`-SceneGI diffuse` 和每像素一个样本时，才可使用 `-SceneGIMask alpha` 或 `-SceneGIProbes`。单独传 `-SceneGIMaskAudit` 可统计完整路径的遮罩候选，`-SceneGIMask compare` 已经统计并比较两次计算。这两种审计仅用于图像检查。
+使用 [光学检查](../../Tests/RenderQuality/Delivery/gorge_sampling.py) 比较遮罩精简与共享采样。只有显式选择实时档、`-SceneGI diffuse` 和每像素一个样本时，才可使用 `-SceneGIMask alpha` 或 `-SceneGIProbes`。单独传 `-SceneGIMaskAudit` 可统计完整路径的遮罩候选，`-SceneGIMask compare` 已经统计并比较两次计算。这两种审计仅用于图像检查。
 
 `-SceneGIComparisonRound` 为一个已通过光学检查的变体启动一个独立进程，供外层脚本安排正反序。要求单一场景和后端、Direct 运动测量、无额外插桩。阶段试验用 `-Motion -MotionEndTick 900` 匹配巡游镜头，预热 60 帧再看 840 个间隔。报告标记 `performanceQualification=false`，仍记录单轮是否超时。默认资格命令保留 4 轮，不能拿这类单次进程替代最终要求。
 
@@ -44,7 +44,7 @@ $run = 'incident-' + [guid]::NewGuid().ToString('N')
 
 读取、解码、排队、暂存与设备各自采用这个上限。设备用量合并暂存、驻留和退役，取 `renderDiagnostics.workBudget.peakDevice` 的峰值。GPUScene 表和暂存已包含在几何用量中，见 `gpuSceneBudget`，不要再次相加。预算模式的图内资源池按需分配，临时槽无法取得额度时不会改走直接分配。检查关停报告 `shutdownWorkBudget` 的设备余额和拒绝记录。硬拒绝、未呈现或缺少证据均不能作为正常画面。
 
-[第三批测量与范围](../../ArchitectureReview/RenderingResidency.md)说明了哪些支出已计入。额度不涵盖所有光追加速结构、非池化历史、驱动私有空间或文件系统缓存。预算开关和诊断窗口均不参与原生帧率基线。
+额度不涵盖所有光追加速结构、非池化历史、驱动私有空间或文件系统缓存。预算开关和诊断窗口均不参与原生帧率基线。
 
 ## 诊断目录与单灯漫反射对照
 
@@ -95,11 +95,11 @@ foreach ($mode in 'off','20') {
 
 ## 2026-12-19　集成更新
 
-[优化实施与分组验收](../../ArchitectureReview/OptimizationProgress.md) · [本机逐帧实测](../../build/RenderQuality1219/OptimizationEvidence.html)
+[实景采集与验收](REAL_SCENE_SHOWCASES.md)
 
 本轮在 GPUScene 扩容前后分别验证。最终 Release 宿主 `AB825639D51E` 的 Bistro 2K DX12 提前准备全程两组共 8/8 轮达标，串行对照 2/4。保留各自的超预算帧、GPUScene 容量变化与此前未达标组。Direct、Auto 提交规则及原有画质设置不变。后文是此前的阶段数据。
 
-电影档客厅可在 DX12 或 Vulkan 用 `-RoomGI -RoomGIView history -CaptureWindow 8` 采集历史窗口。限定静态 Hero、2560 × 1440、Deferred High Direct。Vulkan 必须有独立原生验证，且每帧都由 #13 提交 GI 历史。完整命令与逐帧回执条件见[实施记录](../../ArchitectureReview/RenderingHistory.md)。窗口输出经过显示映射的漫反射历史诊断，不作 beauty 或 FPS 验收。
+电影档客厅可在 DX12 或 Vulkan 用 `-RoomGI -RoomGIView history -CaptureWindow 8` 采集历史窗口。限定静态 Hero、2560 × 1440、Deferred High Direct。Vulkan 必须有独立原生验证，且每帧都由 #13 提交 GI 历史。采集参数见[实景指南](REAL_SCENE_SHOWCASES.md)，逐帧检查见[验证脚本](Tools/SceneGIEvidence.ps1)。窗口输出经过显示映射的漫反射历史诊断，不作 beauty 或 FPS 验收。
 
 ## 测量规则
 

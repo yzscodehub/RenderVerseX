@@ -3,7 +3,7 @@ const {pathToFileURL,fileURLToPath}=require('node:url');
 const {createHash}=require('node:crypto');
 const {chromium}=require(require.resolve('playwright',{paths:[process.cwd(),
   path.join(require('node:os').homedir(),'.cache/codex-runtimes/codex-primary-runtime/dependencies/node')]}));
-const tag=process.argv[2], file=path.resolve('ArchitectureReview/RoomHybrid.html');
+const tag=process.argv[2], file=path.resolve('build/RoomHybrid.html');
 assert.match(tag,/^[a-z][a-z0-9-]{0,30}$/);
 const hash=p=>createHash('sha256').update(fs.readFileSync(p)).digest('hex');
 const root=path.resolve('build/Reference',tag), receipt=JSON.parse(fs.readFileSync('build/Reference/hybrid-publish/result.json','utf8'));

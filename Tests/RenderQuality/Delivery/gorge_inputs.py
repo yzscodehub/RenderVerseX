@@ -8,7 +8,7 @@ import numpy as np
 
 import gorge_retrace as replay
 import gorge_sampling as audit
-from matrix import checked_bytes, checksum, digest, expect, parse, require, uint
+from matrix import load_index, checked_bytes, checksum, digest, expect, parse, require, uint
 import scene_transport as scene
 import transport_cost
 
@@ -91,8 +91,7 @@ def bind_inputs(raw, mode, arm, rows, seed):
 def single_study(root, api, arm, ledger):
     run = root.name
     study,pin = audit.registered(root/"study.json",ledger,run)
-    feature, = (f for f in ledger["features"] if f["id"] == "gfx-24")
-    task, = (v for v in feature["verification"] if v["id"] == run)
+    task, = (v for v in ledger["verification"] if v["id"] == run)
     expect(task,command=f"& ./Samples/RenderVerseSamples/Tools/CaptureRealScenes.ps1 -RunId {run} "
            f"-BuildDir build/win_x64_release -Preset win_x64_release -Configuration Release -Backend {api} "
            "-Scenes rainfall-gorge -ShowcaseProfile realtime -Pipelines deferred -RenderPath direct "
@@ -288,7 +287,7 @@ def compare(left, right, mode, runs):
 def collect(result):
     prefix,api,mode = result["prefix"],result["backend"],result["mode"]
     require(re.fullmatch("[A-Za-z0-9][A-Za-z0-9-]*",prefix),"Invalid capture prefix")
-    ledger = parse(checked_bytes(scene.ROOT/"feature_list.json"))
+    ledger = load_index(scene.ROOT)
     product = result["product"] = archive(prefix,api,ledger)
     seed = uint(product["fixedTime"],"deterministicSeed",bits=32,minimum=1)
     runs = result["observations"]

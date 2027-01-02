@@ -6,7 +6,7 @@ import math
 from pathlib import Path
 
 import pack_cost as cost
-from matrix import checked_bytes, digest, expect, parse, require
+from matrix import load_index, checked_bytes, digest, expect, parse, require
 import scene_transport as scene
 
 
@@ -104,8 +104,7 @@ def compact_group(key, group, records, prefix):
 
 
 def dataset():
-    ledger = parse(checked_bytes(scene.ROOT / "feature_list.json"))
-    feature, = (f for f in ledger["features"] if f["id"] == "gfx-24")
+    feature = load_index(scene.ROOT)
     records = {row["verificationId"]:row for row in feature["evidence"]}
     registered = {item["id"]:item for item in feature["verification"]}
     studies, run_ids, summaries = [], set(), set()
@@ -169,10 +168,10 @@ def main():
     args = parser.parse_args()
     page = render(dataset()).encode("utf8")
     if args.publish:
-        target = scene.ROOT / "ArchitectureReview" / "SceneTiming.html"
-        require(args.output.resolve() == target.resolve(), "Wrong local report path")
-        ledger = parse(checked_bytes(scene.ROOT / "feature_list.json"))
-        feature, = (f for f in ledger["features"] if f["id"] == "gfx-24")
+        target = scene.ROOT / "build" / "SceneTiming.html"
+        require(args.output.absolute() == target and target.parent.resolve(strict=True) == target.parent,
+                "Wrong local report path")
+        feature = load_index(scene.ROOT)
         record, = (row for row in feature["evidence"] if row["verificationId"] == "time56-viewer")
         expect(record, result="passed", exitCode=0, artifact="build/RVXBatch01/time56-viewer.html")
         require(page == checked_bytes(scene.ROOT / record["artifact"], record["artifactSha256"]),

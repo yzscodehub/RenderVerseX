@@ -96,7 +96,7 @@ def final_reference(ledger,platform,installed):
     approved=joint.load_evidence(ledger,"display82-programs",LAB/"display82-programs.json")
     expected=(f"& '{Path(sys.executable).as_posix()}' -B -X utf8 Tests/RenderQuality/Delivery/display_programs.py "
               "--reference gallery56d --before display82a --after display82b --output build/RVXBatch01/display82-programs.json")
-    item, = (d for d in joint.active(ledger)["verification"] if d["id"]=="display82-programs")
+    item, = (d for d in ledger["verification"] if d["id"]=="display82-programs")
     expect(item,required=True,command=expected)
     expect(approved,schema="RVX.DisplayProgramIsolation.v1",reference=CASES[0],before=CASES[1],after=CASES[2],
            passed=True,evidenceComplete=True,errors=[])
@@ -130,7 +130,7 @@ def main():
     args=parser.parse_args()
     require((args.reference,args.before,args.after)==CASES,"Wrong reference selection")
     try:
-        result=check(parse(checked_bytes(scene.ROOT/"feature_list.json")))
+        result=check(matrix.load_index(scene.ROOT))
     except (OSError,ValueError,KeyError,IndexError,TypeError,RuntimeError,OverflowError) as exc:
         result=dict(evidenceComplete=False,passed=False,errors=[f"{type(exc).__name__}: {exc}"])
     matrix.write_output(args.output,result)

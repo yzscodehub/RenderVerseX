@@ -12,7 +12,7 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1]/"Delivery"))
-from matrix import checked_bytes, digest, expect, parse, require
+from matrix import load_index, checked_bytes, digest, expect, parse, require
 import scene_transport as scene
 from scene_outliers import registered
 import scene_page_inputs as pages
@@ -618,7 +618,7 @@ def source(path, ledger):
 
 
 def collect(result, path):
-    ledger = parse(checked_bytes(scene.ROOT/"feature_list.json"))
+    ledger = load_index(scene.ROOT)
     doc, pin, archive = source(path, ledger)
     result.update(inputSha256=pin, archiveSha256=doc["archiveSha256"], cookerSha256=doc["cookerSha256"])
     for i, (name, package, asset, details) in enumerate(pages.sources(archive)):

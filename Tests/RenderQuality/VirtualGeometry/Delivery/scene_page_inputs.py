@@ -496,11 +496,10 @@ def instance_rows(model, meshes, materials):
 
 def verify_archive(prefix):
     require(re.fullmatch("[A-Za-z0-9][A-Za-z0-9-]*", prefix), "Invalid reference archive")
-    ledger = parse(checked_bytes(ROOT/"feature_list.json"))
+    ledger = matrix.load_index(ROOT)
     label = prefix+"-input-archive"
-    feature, = (f for f in ledger["features"] if f["id"] == "gfx-24")
-    task, = (t for t in feature["verification"] if t["id"] == label)
-    record, = (e for e in feature["evidence"] if e["verificationId"] == label)
+    task, = (t for t in ledger["verification"] if t["id"] == label)
+    record, = (e for e in ledger["evidence"] if e["verificationId"] == label)
     expect(record, command=task["command"], artifact=task["expectedArtifact"])
     # Independently re-hash the preserved program and asset inventory. The
     # installed host executable is irrelevant to this standalone Cook study.

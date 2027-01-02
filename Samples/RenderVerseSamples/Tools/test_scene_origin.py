@@ -64,7 +64,7 @@ class OriginTests(unittest.TestCase):
     def test_command_binding_is_checked_on_replay(self):
         key, args, cmd = spec = origin.compare_task("origin09a", "ship09b")
         row = dict(id=key, command=cmd, required=True, expectedArtifact=args[-1])
-        ledger = dict(features=[dict(id="gfx-24", verification=[row], evidence=[])])
+        ledger = dict(verification=[row], evidence=[])
         with patch.object(Path, "resolve", return_value=origin.LAB):
             self.assertEqual(origin.registered(ledger, spec, fresh=False), origin.BASE / args[-1])
             row["command"] += " --other"
@@ -105,7 +105,7 @@ class OriginTests(unittest.TestCase):
         make = "ship09-make-room"
         built = dict(scene=name, version="rvx-v", manifestSha256=pin)
         spec = dict(id=make, command="make --output build/RVXBatch01/wrong/" + name)
-        ledger = dict(features=[dict(id="gfx-24", verification=[spec])])
+        ledger = dict(verification=[spec])
         with patch.object(Path, "resolve", return_value=folder), \
              patch.object(origin.migration.joint, "load_evidence", return_value=built), \
              patch.object(origin.migration.bundle, "verify", return_value={}) as verify:

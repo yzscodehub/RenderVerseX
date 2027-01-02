@@ -9,7 +9,7 @@ import numpy as np
 import adaptive_capture as capture
 import adaptive_pairs as pairs
 import gorge_sampling as audit
-from matrix import checked_bytes, checksum, digest, expect, parse, require
+from matrix import load_index, checked_bytes, checksum, digest, expect, parse, require
 import scene_transport as scene
 import station_repeat
 
@@ -219,7 +219,7 @@ def main():
         try:
             require(all(re.fullmatch("[A-Za-z0-9][A-Za-z0-9-]*", s) for s in (args.prefix, args.host)),
                     "Invalid study prefix")
-            ledger = parse(checked_bytes(scene.ROOT / "feature_list.json"))
+            ledger = load_index(scene.ROOT)
             host = capture.first.product(args.host, "vulkan", ledger)
             result.update(hostSha256=host["executableSha256"], archiveSha256=host["archiveSha256"])
             runs = result["observations"]

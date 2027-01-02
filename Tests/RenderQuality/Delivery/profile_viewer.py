@@ -34,9 +34,8 @@ KEYS = {(name,api,role) for name in CAMERAS for api in scene.APIS for role in PR
 
 
 def artifact(ledger, label, path):
-    item, = (f for f in ledger["features"] if f["id"]=="gfx-24")
-    spec, = (t for t in item["verification"] if t["id"]==label)
-    proof, = (r for r in item["evidence"] if r["verificationId"]==label)
+    spec, = (t for t in ledger["verification"] if t["id"]==label)
+    proof, = (r for r in ledger["evidence"] if r["verificationId"]==label)
     expect(spec,required=True,expectedArtifact=path.relative_to(scene.ROOT).as_posix())
     expect(proof,command=spec["command"],result="passed",exitCode=0,artifact=spec["expectedArtifact"])
     data=checked_bytes(path,history_parity.registered_hash(path,ledger,label))
@@ -357,13 +356,13 @@ def main():
     parser.add_argument("--output",required=True,type=Path)
     parser.add_argument("--verify",type=Path)
     args=parser.parse_args()
-    ledger=parse(checked_bytes(scene.ROOT/"feature_list.json"))
+    ledger=matrix.load_index(scene.ROOT)
     directory=BATCH/(args.prefix+"-view")
     require(BATCH.resolve(strict=True)==BATCH,"Redirected evidence root")
     control=directory/"index.html"
     where=args.output.absolute()
     if args.verify:
-        require(args.verify.absolute()==control and where==scene.ROOT/"ArchitectureReview/SceneProfiles.html",
+        require(args.verify.absolute()==control and where==scene.ROOT/"build/SceneProfiles.html",
                 "Wrong local publication paths")
     else:
         require(where==control and not directory.exists(),"Evidence directory already occupied")

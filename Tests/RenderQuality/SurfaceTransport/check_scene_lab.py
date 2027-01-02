@@ -9,7 +9,7 @@ import check_lab as verify
 import scene_lab as fixture
 import stage_lab as lab
 from check_products import require
-from matrix import HEADER, expect, uint
+from matrix import load_index, HEADER, expect, uint
 
 
 def region_means(image):
@@ -128,7 +128,7 @@ def read_frame(home, arm, api, mode, feature):
 
 def collect(home):
     home = home.resolve(strict=True)
-    feature, = [f for f in lab.read(lab.ROOT/"feature_list.json")["features"] if f["id"]=="gfx-24"]
+    feature = load_index(lab.ROOT)
     rows = []
     results = {}
     for api in fixture.APIS:

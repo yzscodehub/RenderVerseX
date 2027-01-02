@@ -234,9 +234,8 @@ def read_capture(run, ledger, baseline, executable, *, archived=None):
 def controls(ledger, baseline, base_pin):
     label = "scene-review-legacy"
     path = HOME / (label + ".json")
-    feature, = [f for f in ledger["features"] if f["id"] == "gfx-24"]
-    task, = [t for t in feature["verification"] if t["id"] == label]
-    record, = [e for e in feature["evidence"] if e["verificationId"] == label]
+    task, = [t for t in ledger["verification"] if t["id"] == label]
+    record, = [e for e in ledger["evidence"] if e["verificationId"] == label]
     expect(task, expectedArtifact=path.relative_to(scene.ROOT).as_posix(), required=True)
     expect(record, command=task["command"], artifact=task["expectedArtifact"], result="failed", exitCode=1)
     raw = checked_bytes(path, record["artifactSha256"])
@@ -294,7 +293,7 @@ def summarize(shots, originals):
 def collect(runs, report):
     require(len(runs) == len(set(runs)) == 6 and all(re.fullmatch("[A-Za-z0-9-]+", r) for r in runs),
             "Expected six distinct registered capture IDs")
-    ledger = parse(checked_bytes(scene.ROOT / "feature_list.json"))
+    ledger = matrix.load_index(scene.ROOT)
     baseline, base_pin = history.registered_matrix(HOME / "matrix.json", ledger)
     catalog = baseline["catalogs"][NAME]
     checked_bytes(Path(catalog["path"]), catalog["sha256"])

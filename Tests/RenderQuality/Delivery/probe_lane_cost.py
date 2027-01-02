@@ -9,7 +9,7 @@ import numpy as np
 import adaptive_capture as control
 from adaptive_capture import BASE, OBSERVE
 import adaptive_map
-from matrix import checked_bytes, checksum, digest, expect, parse, require
+from matrix import load_index, checked_bytes, checksum, digest, expect, parse, require
 import scene_transport as scene
 import station_repeat
 
@@ -139,9 +139,8 @@ def historical_report(prefix, api, ledger, product):
     # These are failed quality gates. Preserve their recorded result and verify
     # their digests separately from the passing launch and archive receipts.
     run = f"{prefix}-compare-{api}"
-    feature, = (f for f in ledger["features"] if f["id"] == "gfx-24")
-    task, = (f for f in feature["verification"] if f["id"] == run)
-    record, = (f for f in feature["evidence"] if f["verificationId"] == run)
+    task, = (f for f in ledger["verification"] if f["id"] == run)
+    record, = (f for f in ledger["evidence"] if f["verificationId"] == run)
     path = f"build/RVXBatch01/{run}.json"
     expect(task, expectedArtifact=path)
     expect(record, artifact=path, command=task["command"])
@@ -220,7 +219,7 @@ def collect(result):
     prefix = result["prefix"]
     require(re.fullmatch("[A-Za-z0-9][A-Za-z0-9-]*", prefix), "Invalid archive prefix")
     result["counterexamples"] = counterexamples()
-    ledger = parse(checked_bytes(scene.ROOT/"feature_list.json"))
+    ledger = load_index(scene.ROOT)
     for api in scene.APIS:
         context = control.first.product(prefix, api, ledger)
         prior, receipt = historical_report(prefix, api, ledger, context)

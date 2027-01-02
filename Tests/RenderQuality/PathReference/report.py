@@ -10,7 +10,7 @@ from compare import LUMA, bound, display
 from run import (FULL, HERE, HOME, LAYERS, REGIONS, ROOT, SEEDS, destination, digest,
                  film, require, verify, write_json)
 
-PAGE=ROOT/"ArchitectureReview/RoomReference.html"
+PAGE=ROOT/"build/RoomReference.html"
 TEMPLATE=HERE/"viewer.in.html"
 NAMES={"leftGloss":"左窗下的反光","rightGloss":"右窗下的反光","wood":"普通木纹","ceiling":"天花板",
        "sofa":"沙发","hearth":"炉台后沿","mirror":"镜面","window":"窗格","glass":"桌上器皿"}
@@ -111,10 +111,9 @@ def main(tag,input):
     # Replays keep an existing reviewed report intact.
     target=PAGE if not PAGE.exists() else path/"preview.html"
     if target!=PAGE:
-        rendered=rendered.replace("../build/Reference/","../").replace('href="RoomReference.md"',
-            'href="../../../ArchitectureReview/RoomReference.md"').replace('href="RoomFinish.html"',
-            'href="../../../ArchitectureReview/RoomFinish.html"').replace('href="VirtualGeometryGI.md"',
-            'href="../../../ArchitectureReview/VirtualGeometryGI.md"')
+        rendered = (rendered.replace("../build/Reference/", "../")
+                    .replace('href="../Tests/', 'href="../../../Tests/')
+                    .replace('href="../Docs/', 'href="../../../Docs/'))
     with target.open("x",encoding="utf8",newline="\n") as out:
         out.write(rendered)
     write_json(path/"result.json",dict(schema="RVX.PathReference.Display.v1",passed=True,

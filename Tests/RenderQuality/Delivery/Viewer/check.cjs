@@ -14,7 +14,9 @@ assert.notEqual(source, tag);
 const batch = "build/RVXBatch01", reportFile = batch + "/" + source + "/result.json";
 const read = file => JSON.parse(fs.readFileSync(file,"utf8"));
 const hash = file => createHash("sha256").update(fs.readFileSync(file)).digest("hex");
-const feature = read("feature_list.json").features.find(f => f.id === "gfx-24");
+const feature = read("build/Verification/RenderEvidence.json");
+assert.equal(feature.schema, "RVX.RenderEvidence");
+assert.equal(feature.schemaVersion, 1);
 function registered(id, file) {
   const entries = feature.evidence.filter(e => e.verificationId === id);
   assert.equal(entries.length, 1);
@@ -33,7 +35,7 @@ assert.equal(report.matrixSha256, hash(matrixFile));
 assert.equal(report.publisherSha256, hash(path.join(__dirname, "publish.py")));
 assert.equal(report.templateSha256, hash(path.join(__dirname, "view.html.in")));
 assert.equal(report.auditSha256, hash(path.join(__dirname, "../matrix.py")));
-const file = path.resolve("ArchitectureReview/RenderingBaseline.html"), root = path.resolve(batch, tag);
+const file = path.resolve("build/RenderingBaseline.html"), root = path.resolve(batch, tag);
 assert.equal(report.pages[path.basename(file)], hash(file));
 assert.equal(fs.realpathSync(path.resolve(batch)), path.resolve(batch));
 assert.equal(Object.keys(report.images).length, 16);
@@ -90,8 +92,8 @@ async function inspect(browser, width) {
     assert.equal(view.sizes.length, 6);
     for (const size of view.sizes) assert.deepEqual(size, [2560,1440]);
     for (const link of view.links) assert.ok(fs.statSync(fileURLToPath(link)).isFile(),link);
-    for (const doc of ["RenderingDelivery.md", "RenderingBaseline.md"])
-      assert.ok(view.links.includes(url(path.resolve("ArchitectureReview", doc))));
+    for (const doc of ["Docs/build-truth.md#render-evidence", "Samples/RenderVerseSamples/REAL_SCENE_SHOWCASES.md"])
+      assert.ok(view.links.includes(new URL("../" + doc, url(file)).href));
     for (const [i, mode] of view.controls.entries()) {
       const key = view.scene + "-" + mode;
       const [png, ppm] = expected.get(key);

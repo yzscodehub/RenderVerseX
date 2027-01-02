@@ -15,7 +15,7 @@ import numpy as np
 import scene_page_inputs as source
 import geometry_projection as projection
 import joint_run as joint
-from matrix import checked_bytes, digest, expect, parse, require, uint
+from matrix import load_index, checked_bytes, digest, expect, parse, require, uint
 from page_projection import MATRIX_PREFIXES
 from rt_index_windows import wind_evidence
 
@@ -196,7 +196,7 @@ def main():
                          "relative to rest geometry. Screen distances include only points still inside the Hero "
                          "frustum and ignore occlusion, transparency and alpha. No measured ray miss is inferred.")
     try:
-        result = collect(parse(checked_bytes(ROOT/"feature_list.json")),args.prefix)
+        result = collect(load_index(ROOT),args.prefix)
         summary.update(**result,passed=True,evidenceComplete=True)
     except (KeyError,ValueError,TypeError,OSError,RuntimeError,IndexError,OverflowError) as exc:
         summary["errors"] = [str(exc)]

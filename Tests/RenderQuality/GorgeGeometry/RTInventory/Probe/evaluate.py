@@ -6,6 +6,10 @@ import re
 import shutil
 import sys
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[5] / "Scripts"))
+from render_evidence import load_index
+
+
 import numpy as np
 
 HERE=Path(__file__).resolve().parent
@@ -152,7 +156,7 @@ def main(tag,host,cook,archive,mode,proof=None):
             src,exe,stock,pins,location=bench.setup(host,archive,"journal-route",commit,result)
         else:
             src,exe,stock,pins,location=retention.setup(host,archive)
-        entries=next(r["evidence"] for r in read(ROOT/"feature_list.json")["features"] if r["id"]=="gfx-24")
+        entries = load_index(ROOT)["evidence"]
         recipe=bench.receipt(entries,cook,pins)
         pack=HOME/cook/"Shaders"
         require(pack.resolve(strict=True)==pack and recipe["schema"]=="RVX.Gorge.ProbeCook.v1" and

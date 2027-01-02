@@ -74,7 +74,7 @@ aside{padding:21px 21px 15px;min-width:0;display:flex;flex-direction:column;gap:
  </div>
 </section>
 <div class="notes"><article><h2>怎么看这组画面</h2><p id="read"></p></article><article><h2>结论的适用范围</h2><p id="limits"></p></article></div>
-<footer class="byline"><span>The Grey and White Room · Wig42 · CC BY 3.0 · 本地实机采集</span><div class="options"><a id="method" href="RoomRecovery.md">方法与结果 ↗</a><a href="VirtualGeometryGI.md">引擎总计划 ↗</a></div></footer>
+<footer class="byline"><span>The Grey and White Room · Wig42 · CC BY 3.0 · 本地实机采集</span><div class="options"><a href="../Tests/RenderQuality/PathReference/Specular/publish.py">报告生成脚本 ↗</a><a href="../Docs/build-truth.md#render-evidence">证据格式 ↗</a></div></footer>
 </main>
 <script>
 "use strict";
@@ -83,7 +83,6 @@ const reset=study==="reset", q=id=>document.getElementById(id);
 q(study).classList.add("current");q(study).setAttribute("aria-current","page");
 q("title").textContent=reset?"切镜后，画面多久能稳定？":"窗光映在地板上";
 document.title=q("title").textContent+" · RenderVerseX";
-q("method").href=reset?"RoomRecovery.md":"RoomSpecular.md";
 const labels={raw:"16 样本原始",smooth:"16 样本滤波",fast:"4–8 样本自适应",base:"恢复关闭",on:"恢复开启",warm:"暖参考"};
 const poses=reset?{cut:"切换机位",object:"平移桌子"}:{move:"巡游",fixed:"固定主视角",hold:"终点静止"};
 const targets={all:["完整画面",.5,.5,1],right:["右窗高光",.65,.85,3.6],left:["左窗高光",.46,.85,3.6],window:["窗框",.436,.46,4.6],mirror:["镜子边缘",.35,.39,3.7],ceiling:["天花",.46,.115,3.7],sofa:["沙发",.84,.735,3.55],table:["桌脚",.495,.80,3]};

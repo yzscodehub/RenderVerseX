@@ -144,7 +144,7 @@ Deferred High Direct and an explicit DX12 or Vulkan backend. Use
 `-RoomGI -RoomGIView history -CaptureWindow 8` without SSR or an instancing
 override. Vulkan requires its own clean native validation report and a
 matching diffuse GI owner on every frame. See the
-[history tests](../../ArchitectureReview/RenderingHistory.md).
+[history tests](../../Tests/RenderQuality/Delivery/test_history_parity.py).
 
 For the moving control, give the capture a separate run ID and add
 `-ShowcaseTour`. Inspect the actual frames and the `stationaryRasterCoverage`
@@ -207,7 +207,7 @@ Present-return intervals include host waits. GPU timestamps measure graphics
 work separately. A realtime run needs both 60 mean FPS and P95 intervals at
 or below 16.67 ms. A timing miss keeps the remaining pairs running. Missing
 evidence aborts the series. Use `-Motion` for the opening 360 ticks of a tour.
-The [delivery matrix](../../ArchitectureReview/RenderingDelivery.md) applies
+The [delivery matrix](../../Tests/RenderQuality/Delivery/matrix.py) applies
 the hard realtime gate to Windows DX12. The measurement script still records
 all misses on Vulkan for comparison. Run each backend separately. Check
 every round using the sum of integer nanoseconds and the nearest-rank P95.

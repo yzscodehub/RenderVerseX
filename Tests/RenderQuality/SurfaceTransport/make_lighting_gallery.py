@@ -14,7 +14,7 @@ SCENES = ("bistro-showcase", "authored-living-room", "roadside-station", "rainfa
 PROFILES = {"diffuse": ("realtime", 1), "lit": ("cinematic", 2)}
 ARMS = ("dark", "red", "blocked")
 MODES = ("direct", "diffuse", "lit")
-OUTPUT = ROOT / "ArchitectureReview/SceneLighting.html"
+OUTPUT = ROOT / "build/SceneLighting.html"
 
 
 def index(rows, *keys):

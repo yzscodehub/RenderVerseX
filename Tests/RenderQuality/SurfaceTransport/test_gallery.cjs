@@ -5,7 +5,7 @@ const path = require('node:path');
 const fs = require('node:fs');
 const {pathToFileURL} = require('node:url');
 const {createHash} = require('node:crypto');
-const source = path.resolve('ArchitectureReview/RenderingTransport.html');
+const source = path.resolve('build/RenderingTransport.html');
 const out = path.resolve(process.argv[2]);
 const variants = ['materials','pattern','near','repair'];
 async function check(browser, factor, width, height) {

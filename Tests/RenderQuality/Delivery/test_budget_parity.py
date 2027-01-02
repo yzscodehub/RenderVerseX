@@ -140,7 +140,7 @@ class BudgetEvidence(unittest.TestCase):
         task = dict(id=run, required=True, expectedArtifact=artifact, command=command)
         record = dict(verificationId=run, result="passed", exitCode=0, command=command, artifact=artifact,
                       artifactSha256="a"*64)
-        ledger = dict(features=[dict(id="gfx-24", verification=[task], evidence=[record])])
+        ledger = dict(verification=[task], evidence=[record])
         path = audit.ROOT / artifact
         self.assertEqual(audit.registered(path, ledger, run, command), "a"*64)
         for forged in (command.replace("4096", "2048"), command.replace("-Backend dx12", "-Backend vulkan")):

@@ -8,7 +8,7 @@ import adaptive_capture as capture
 import adaptive_pairs as pairs
 import gorge_ray_source as trace
 import gorge_sampling as audit
-from matrix import checked_bytes, digest, expect, parse, require, uint
+from matrix import load_index, checked_bytes, digest, expect, parse, require, uint
 import scene_transport as scene
 import station_repeat
 
@@ -41,7 +41,7 @@ def coverage(rows):
 def read_run(name, ledger, product):
     root = scene.CAPTURES/name
     study, pin = audit.registered(root/"study.json", ledger, name)
-    task, = (v for f in ledger["features"] if f["id"] == "gfx-24" for v in f["verification"] if v["id"] == name)
+    task, = (v for v in ledger["verification"] if v["id"] == name)
     expect(task, command=f"& ./Samples/RenderVerseSamples/Tools/CaptureRealScenes.ps1 -RunId {name} "
            "-BuildDir build/win_x64_release -Preset win_x64_release -Configuration Release -Backend vulkan "
            "-Scenes rainfall-gorge -ShowcaseProfile realtime -Pipelines deferred -RenderPath direct "
@@ -89,7 +89,7 @@ def summary(frames):
 def collect(result):
     prefix, archive = result["prefix"], result["archive"]
     require(all(re.fullmatch("[a-zA-Z0-9][a-zA-Z0-9-]*", x) for x in (prefix, archive)), "Invalid prefix")
-    ledger = parse(checked_bytes(scene.ROOT/"feature_list.json"))
+    ledger = load_index(scene.ROOT)
     product = capture.first.product(archive, "vulkan", ledger)
     result.update(archiveSha256=product["archiveSha256"], executableSha256=product["executableSha256"])
     (a, tx), (b, ty) = [read_run(f"{prefix}-r{i}-window-adaptive-observe-vulkan", ledger, product) for i in (1, 2)]

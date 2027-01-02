@@ -9,6 +9,8 @@ import re
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "Samples/RenderVerseSamples/Tools"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "Scripts"))
+from render_evidence import load_index, read_index
 import analyze_frame_tails as tails
 from diagnose_showcase import checksum, digest, parse
 from showcase_asset_identity import asset_location

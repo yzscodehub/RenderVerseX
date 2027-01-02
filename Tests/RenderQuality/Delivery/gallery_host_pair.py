@@ -39,9 +39,8 @@ def canonical(doc):
 
 
 def rows(ledger, label):
-    feature, = (f for f in ledger["features"] if f["id"] == "gfx-24")
-    task, = (x for x in feature["verification"] if x["id"] == label)
-    proof, = (x for x in feature["evidence"] if x["verificationId"] == label)
+    task, = (x for x in ledger["verification"] if x["id"] == label)
+    proof, = (x for x in ledger["evidence"] if x["verificationId"] == label)
     return task, proof
 
 
@@ -200,10 +199,9 @@ def inspect(ledger):
     """Pre-capture proof. Never consult the new identity, captures or stability result."""
     frozen = parse(checked_bytes(LAB/"gallery56-narrow/before.json", BEFORE))
     plans = {p["id"]:p for p in frozen["plans"]}
-    feature, = (f for f in ledger["features"] if f["id"] == "gfx-24")
     for label, plan in plans.items():
         if label not in frozen["unstarted"]:
-            current, = (p for p in feature["verification"] if p["id"] == label)
+            current, = (p for p in ledger["verification"] if p["id"] == label)
             require(canonical(current) == canonical(plan), "Changed prior plan "+label)
     report = base(False)
     archives, files, records = {}, {}, {}
@@ -697,7 +695,7 @@ def main():
     require(args.output.absolute() == LAB/(label+".json"), "Unexpected host report path")
     report = base(args.compare, args.prefix)
     try:
-        ledger = parse(checked_bytes(scene.ROOT/"feature_list.json"))
+        ledger = matrix.load_index(scene.ROOT)
         if args.compare:
             compare(ledger, report)
         else:

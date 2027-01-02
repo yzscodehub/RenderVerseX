@@ -8,7 +8,7 @@ import numpy as np
 
 import adaptive_capture as capture
 import adaptive_pairs as pairs
-from matrix import digest, expect, parse, checked_bytes, require
+from matrix import load_index, digest, expect, parse, checked_bytes, require
 import scene_transport as scene
 import station_repeat
 
@@ -95,7 +95,7 @@ def compare(left, right, before, after):
 def collect(result):
     prefix = result["prefix"]
     require(re.fullmatch("[A-Za-z0-9][A-Za-z0-9-]*", prefix), "Invalid prefix")
-    ledger = parse(checked_bytes(scene.ROOT/"feature_list.json"))
+    ledger = load_index(scene.ROOT)
     product = capture.first.product(prefix, "vulkan", ledger)
     result.update(archiveSha256=product["archiveSha256"], executableSha256=product["executableSha256"])
     runs, data = result["observations"], []

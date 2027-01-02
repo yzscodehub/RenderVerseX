@@ -10,7 +10,7 @@ import numpy as np
 
 import shadow_pages as lab
 import joint_run as joint
-from matrix import checked_bytes, digest, expect, parse, require, validate_intervals, write_output
+from matrix import load_index, checked_bytes, digest, expect, parse, require, validate_intervals, write_output
 
 ROOT, LAB = lab.scene.ROOT, lab.LAB
 PREFIXES = {"gorge09a": joint.ORIGINAL_QUALIFICATION_PREFIX, "gorge09b": joint.QUALIFICATION_PREFIX,
@@ -52,12 +52,11 @@ def product(ledger, batch, *, live):
 
 def bind(ledger,batch,slot,*,fresh):
     key,args,out,command = task(batch,slot)
-    feature = joint.active(ledger)
-    spec, = [r for r in feature["verification"] if r["id"]==key]
+    spec, = [r for r in ledger["verification"] if r["id"]==key]
     expect(spec,required=True,expectedArtifact=out,command=command)
     if fresh:
         require(sys.argv[1:]==args and not (ROOT/out).exists() and LAB.resolve(strict=True)==LAB and
-                not any(r["verificationId"]==key for r in feature["evidence"]), "Stale, occupied or unregistered launch")
+                not any(r["verificationId"]==key for r in ledger["evidence"]), "Stale, occupied or unregistered launch")
     return key,ROOT/out
 
 
@@ -126,7 +125,7 @@ def diff_pair(left,right):
 
 
 def audit(ledger,batch,product):
-    old, = [r for r in joint.active(ledger)["evidence"] if r["verificationId"]=="shadow72a-compare"]
+    old, = [r for r in ledger["evidence"] if r["verificationId"]=="shadow72a-compare"]
     expect(old,exitCode=1,result="failed")
     rejected = parse(checked_bytes(ROOT/old["artifact"],old["artifactSha256"]))
     expect(rejected,evidenceComplete=True,passed=False,errors=[])
@@ -164,7 +163,7 @@ def main():
     mode.add_argument("--compare",action="store_true")
     cli.add_argument("--output",required=True,type=Path)
     ns = cli.parse_args()
-    ledger = parse(checked_bytes(ROOT/"feature_list.json"))
+    ledger = load_index(ROOT)
     key,path = bind(ledger,ns.batch,ns.ordinal,fresh=True)
     require(Path.cwd()==ROOT and ns.output.absolute()==path,"Wrong working tree or result path")
     result = dict(schema="RVX.GorgeWindowCompare.v1" if ns.compare else "RVX.GorgeWindowLaunch.v1",

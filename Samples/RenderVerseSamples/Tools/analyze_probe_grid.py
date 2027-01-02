@@ -12,7 +12,7 @@ import math
 from pathlib import Path
 
 
-# Metres. Calibration and coordinate conventions are in ArchitectureReview/C6D2.md.
+# Room dimensions and probe offsets in metres.
 ROOM = (5.122004985809326, 2.8790009021759033, 3.632798910140991)
 WALL_Z = -ROOM[2]
 LIGHT_Y = 2.32

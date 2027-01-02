@@ -11,7 +11,12 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from architecture_gate_common import GateInputError
-from module_policy import load_policy, resolve_public_target_reference, resolve_target_reference
+from module_policy import (
+    load_manifest,
+    load_policy,
+    resolve_public_target_reference,
+    resolve_target_reference,
+)
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -82,6 +87,12 @@ def write_fixture(root: Path, *, render_prefix: str = "Render", render_allowed: 
         ],
     }), encoding="utf-8")
     return manifest_path, inventory_path
+
+
+def write_header_fixture(root: Path, *, render_allowed: list[str] | None = None) -> tuple[Path, Path]:
+    (root / "Scripts").mkdir(exist_ok=True)
+    (root / "Scripts/public_enum_exceptions.json").write_text("{}", encoding="utf-8")
+    return write_fixture(root, render_allowed=render_allowed)
 
 
 def load(root: Path, manifest: Path, inventory: Path):
@@ -279,8 +290,11 @@ class ModulePolicyTests(unittest.TestCase):
             data["modules"][1]["layer"] = "product"
             data["modules"][1]["shippingAllowed"] = False
             data["modules"][1]["publicIncludePrefixes"] = []
+            data["modules"][1]["path"] = "Source/Programs/Render"
+            (root / "Source/Programs/Render").mkdir(parents=True)
             manifest.write_text(json.dumps(data), encoding="utf-8")
-            program_module = load(root, manifest, inventory).modules["Render"]
+            modules, _, _ = load_manifest(root, str(manifest))
+            program_module = modules["Render"]
             self.assertEqual(program_module.domain, "programs")
             self.assertEqual(program_module.public_include_prefixes, ())
             data["modules"][1]["shippingAllowed"] = True
@@ -289,6 +303,7 @@ class ModulePolicyTests(unittest.TestCase):
                 load(root, manifest, inventory)
             data["modules"][1]["domain"] = "runtime"
             data["modules"][1]["shippingAllowed"] = False
+            data["modules"][1]["path"] = "Source/Runtime/Render"
             manifest.write_text(json.dumps(data), encoding="utf-8")
             with self.assertRaises(GateInputError):
                 load(root, manifest, inventory)
@@ -338,6 +353,105 @@ class ModulePolicyTests(unittest.TestCase):
                 result = run_gate(script, root, manifest, inventory)
                 self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertIn(expected, result.stdout + result.stderr)
+
+    def test_public_headers_allow_portable_includes_and_check_public_linkage(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            manifest, inventory = write_header_fixture(root, render_allowed=["Core", "Render"])
+            include_root = root / "Source/Runtime/Render/Include/Render"
+            (root / "Source/Runtime/Core/Include/Core/Thing.h").write_text(
+                "#pragma once\n", encoding="utf-8",
+            )
+            (include_root / "Local.h").write_text("#pragma once\n", encoding="utf-8")
+            (include_root / "Detail.inl").write_text("", encoding="utf-8")
+            (include_root / "Facade.hpp").write_text(
+                '/* Copyright\n#include "../Wrong.h"\n*/\n'
+                '# pragma once // header guard\n'
+                '# include"Core/Thing.h"\n'
+                '#include "Local.h"\n'
+                '#include "Detail.inl"\n'
+                '#include <third_party/widget.hpp>\n'
+                'inline auto example = R"example(\n'
+                '#include "../Wrong.h"\n'
+                ')example";\n'
+                'inline constexpr bool value = 1 < 2 /* >\n'
+                '#include "../Wrong.h"\n'
+                '*/;\n',
+                encoding="utf-8-sig",
+            )
+            data = json.loads(inventory.read_text(encoding="utf-8"))
+            data["targets"][1]["linkLibraries"] = ["RVX::Core"]
+            inventory.write_text(json.dumps(data), encoding="utf-8")
+            result = run_gate("check_public_header_linkage.py", root, manifest, inventory)
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn("Facade.hpp:5: public include Render->Core lacks PUBLIC/INTERFACE link", result.stdout)
+            data["targets"][1]["interfaceLinkLibraries"] = ["RVX::Core"]
+            inventory.write_text(json.dumps(data), encoding="utf-8")
+            result = run_gate("check_public_header_linkage.py", root, manifest, inventory)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_public_headers_reject_nonportable_paths_and_commented_out_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            manifest, inventory = write_header_fixture(root)
+            fixture_cases = (
+                ('#include "../../Private/Hidden.h"', "parent directory traversal"),
+                ('#include "./Source//Runtime/Core/Include/Core/Thing.h"', "physical Source path"),
+                ('#include <source/developer/Tool/Include/Tool.h>', "physical Source path"),
+                ('#include "Source/Programs/Tool/Program.h"', "physical Source path"),
+                (r'#include "Source\Runtime\Core\Include\Core\Thing.h"', "use forward slashes"),
+                ('#include "/tmp/Thing.h"', "absolute, rooted, or drive-relative"),
+                (r'#include "C:\SDK\Thing.h"', "absolute, rooted, or drive-relative"),
+                ('#include "C:SDK/Thing.h"', "absolute, rooted, or drive-relative"),
+                ('%:/* comment */include /* path */ <//server/share/Thing.h>', "absolute, rooted, or drive-relative"),
+                ('#include \\\n"../Hidden.h"', "parent directory traversal"),
+            )
+            include_root = root / "Source/Runtime/Render/Include/Render"
+            for index, (directive, _) in enumerate(fixture_cases):
+                (include_root / f"Bad{index}.h").write_text(
+                    f"#pragma once\n{directive}\n", encoding="utf-8",
+                )
+            (include_root / "NoGuard.h").write_text(
+                "/*\n#pragma once\n*/\n#if 0\n#pragma once\n#endif\n",
+                encoding="utf-8",
+            )
+            (root / "Source/Runtime/RHI_Metal/Include/Metal/Bad.h").write_text(
+                '#pragma once\n#include "../Hidden.h"\n', encoding="utf-8",
+            )
+            result = run_gate("check_public_header_linkage.py", root, manifest, inventory)
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            for index, (_, diagnostic) in enumerate(fixture_cases):
+                with self.subTest(case=index):
+                    self.assertRegex(result.stdout, rf"Bad{index}\.h:2: invalid public include .*{diagnostic}")
+            self.assertIn("NoGuard.h: public header must start with #pragma once", result.stdout)
+            self.assertRegex(result.stdout, r"Metal[\\/]Bad\.h:2: invalid public include")
+
+    def test_public_enum_definitions_need_an_underlying_type(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            manifest, inventory = write_header_fixture(root)
+            header = root / "Source/Runtime/Render/Include/Render/Mode.h"
+            header.write_text(
+                '#pragma once\n// enum class Comment { A };\n'
+                'const char* label = "enum class String { B }";\n'
+                'enum class Typed : unsigned { A };\n'
+                'enum struct /* doc */ Implicit\n{ B };\n'
+                'enum Plain { C };\n', encoding="utf-8",
+            )
+            result = run_gate("check_public_header_linkage.py", root, manifest, inventory)
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn("enum Implicit needs", result.stdout)
+            self.assertIn("enum Plain needs", result.stdout)
+            self.assertEqual(result.stdout.count("explicit underlying type"), 2)
+            legacy = root / "Scripts/public_enum_exceptions.json"
+            legacy.write_text(json.dumps({
+                header.relative_to(root).as_posix(): ["Implicit", "Plain"],
+                "Source/Runtime/Render/Include/Render/Gone.h": ["Removed"],
+            }), encoding="utf-8")
+            result = run_gate("check_public_header_linkage.py", root, manifest, inventory)
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertNotIn("explicit underlying type", result.stdout)
+            self.assertIn("Gone.h: enum exception refers to a missing public header", result.stdout)
 
     def test_visibility_allows_only_manifest_authorized_non_private_test_sample_sources(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

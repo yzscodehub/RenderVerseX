@@ -260,8 +260,7 @@ def registered_run(prefix, api, shot, ledger, product):
     run = f"{prefix}-{shot}-adaptive-reuse-{api}"
     root = scene.CAPTURES/run
     study, pin = audit.registered(root/"study.json", ledger, run)
-    feature, = (f for f in ledger["features"] if f["id"] == "gfx-24")
-    task, = (v for v in feature["verification"] if v["id"] == run)
+    task, = (v for v in ledger["verification"] if v["id"] == run)
     expect(task, command=f"$env:RVX_CUT_RUN_ID='{run}'; & ./Samples/RenderVerseSamples/Tools/CaptureRealScenes.ps1 "
            f"-RunId {run} -BuildDir build/win_x64_release -Preset win_x64_release -Configuration Release "
            f"-Backend {api} -Scenes {name} -ShowcaseProfile realtime -Pipelines deferred -RenderPath direct "
@@ -389,7 +388,7 @@ def analyze(state, rows, records):
 def collect(result):
     prefix, api = result["prefix"], result["backend"]
     require(re.fullmatch("cut56[a-z0-9-]*", prefix) and api in scene.APIS, "Invalid capture label")
-    ledger = parse(checked_bytes(scene.ROOT/"feature_list.json"))
+    ledger = matrix.load_index(scene.ROOT)
     product = capture.first.product(prefix, api, ledger)
     files = parse(checked_bytes(Path(product["archive"])/"index.json", product["archiveSha256"]))["files"]
     require(len(files) == 353, "Expected 353 archived inputs")

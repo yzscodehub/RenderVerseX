@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 
 import gorge_history_repeat as history
-from matrix import checked_bytes, expect, parse, require
+from matrix import load_index, checked_bytes, expect, parse, require
 import pack_equivalence as inventory
 import scene_transport as scene
 import station_repeat as repeat
@@ -84,7 +84,7 @@ def summarize(pairs, expected, labels):
 def collect(result):
     prefix = result["prefix"]
     require(re.fullmatch("[A-Za-z0-9][A-Za-z0-9-]*", prefix), "Invalid prefix")
-    ledger = parse(checked_bytes(scene.ROOT/"feature_list.json"))
+    ledger = load_index(scene.ROOT)
     host = history.capture.first.product(prefix, "vulkan", ledger)
     exe = checked_bytes(Path(host["archive"])/inventory.HOST, host["executableSha256"])
     require(PREFIX in exe and not any(tag in exe for tag in PRIVATE), "Wrong observer host")

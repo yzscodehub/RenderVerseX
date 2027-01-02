@@ -1,125 +1,52 @@
-# Build Truth v3 Gate
+# Build Truth
 
-Build Truth is the authoritative local and CI validation entry point for
-architecture work. A run performs the module self-test, configures once, builds
-`RVXValidationAll` once, captures the complete CTest `json-v1` inventory, and
-then executes each required lane with an independent JUnit artifact.
+[Runner](../Scripts/run_build_truth.ps1) · [Required suite](../Scripts/run_required_suite.ps1)
+· [CI](../.github/workflows/ci.yml) · [Nightly](../.github/workflows/nightly.yml)
+· [Weekly](../.github/workflows/weekly.yml)
 
-Every discovered test must have exactly one primary `lane.*` label. A required
-lane fails on zero selected tests, a missing or malformed artifact, a disabled,
-skipped, or not-run case, a JUnit/inventory count mismatch, or any test failure.
-The runner also verifies that the tracked and non-ignored untracked source
-snapshot does not change while validation is running.
+## Architecture
 
-The Runtime presets set `RVX_BUILD_EDITOR=OFF`. Editor remains a deferred
-product and is not a Runtime correctness dependency.
-
-Windows Debug from an empty build directory:
+For an existing Windows Debug build, run the same required suite used in CI.
 
 ```powershell
-Scripts\run_build_truth.ps1 `
+pwsh -NoProfile -File ./Scripts/run_required_suite.ps1 `
+    -ConfigurePreset win_x64_debug -BuildPreset win_x64_debug `
+    -TestPreset win_x64_debug_architecture -Configuration Debug `
+    -BuildDir build/win_x64_debug -BuildTarget RVXValidationArchitecture `
+    -RequiredLabel lane.architecture -BaseRef master -SkipConfigure
+```
+
+Reports and JUnit files live under `build/<preset>/BuildTruth/`. Successful
+runs publish immutable `BuildTruth.<runId>.json` or `RequiredSuite.<runId>.json`
+receipts under `build/Verification/`. CI archives these by job. The latest
+pointer can change between runs. Use the run ID and SHA-256 for a stable reference.
+
+## Windows Debug
+
+```powershell
+./Scripts/run_build_truth.ps1 `
     -ConfigurePreset win_x64_debug `
     -BuildPreset win_x64_debug `
     -LaneTestPresets "win_x64_debug_architecture,win_x64_debug_unit,win_x64_debug_integration,win_x64_debug_native" `
-    -BuildDir build\win_x64_debug `
+    -BuildDir build/win_x64_debug `
     -Configuration Debug `
     -BaseRef master `
-    -RequiredNativeBackend DX12 `
-    -Fresh
+    -RequiredNativeBackend DX12
 ```
 
-Build Truth requires hardware by default. An authorized software run must pass
-`-AllowSoftwareAdapter` to `run_build_truth.ps1`. The switch controls both the
-test environment and the recorded permission. An inherited
-`RVX_NATIVE_ALLOW_SOFTWARE_ADAPTER` alone grants no permission to Build Truth.
-Hosted Windows and Linux Debug jobs in CI and nightly pass the switch. Metal
-and dedicated hardware jobs require hardware.
+## Render evidence
 
-Linux and macOS use the matching four lane presets and build directories. The
-same script runs under PowerShell 7 (`pwsh`) on every CI host. Vulkan is the
-required Linux native backend and Metal is the required macOS native backend.
-Linux runs under Xvfb with an explicitly selected Vulkan ICD and installed font
-fixtures required by the portable UI tests.
+Only offline capture and comparison tools that check registered runs need
+`build/Verification/RenderEvidence.json`. The [index reader](../Scripts/render_evidence.py)
+accepts `RVX.RenderEvidence` version 1. The `verification` array records run IDs,
+commands and expected artifacts. The `evidence` array links each result to
+its `verificationId`, command, exit code, artifact and SHA-256.
 
-The platform-primary Native preset selects only the production backend and the
-fixed lifecycle smoke: DX12 on Windows, Vulkan on Linux, and Metal on macOS.
-Selecting the Native lane requires `-RequiredNativeBackend`; omitting it is a
-fail-closed configuration error rather than a way to bypass native evidence.
-The lifecycle test writes raw evidence for the requested and actual backend,
-adapter identity, render-thread identity, present, resize, and shutdown. Build
-Truth wraps that evidence with the source commit, preset, fallback verdict, and
-software-adapter policy. Missing evidence, backend fallback, or an unapproved
-software adapter fails the gate.
+`python Scripts/render_evidence.py <capture-manifest.json> ...` assembles
+existing manifests into a new local index. It refuses duplicate IDs and
+existing outputs. Ordinary builds, Architecture and Shipping suites need no index.
 
-Successful execution writes these files below the selected build directory:
-
-- `BuildTruth/BuildTruth.json`
-- `BuildTruth/CTestInventory.json`
-- `BuildTruth/CTestInventory.<lane>.json`
-- `BuildTruth/JUnit.<lane>.xml`
-- `BuildTruth/NativeRenderLifecycle.raw.json` when Native evidence is requested
-- `BuildTruth/NativeEvidence.json` when Native evidence is requested
-
-`Scripts/run_architecture_baseline.ps1` remains a thin, label-driven entry point
-for running only the Architecture lane from an existing build. It does not own
-a separate hard-coded test-name baseline.
-
-ThreadSanitizer remains a separate focused Linux preset:
-
-```bash
-cmake --preset linux_x64_tsan
-pwsh -NoProfile -File ./Scripts/run_required_suite.ps1 \
-  -ConfigurePreset linux_x64_tsan \
-  -BuildPreset linux_x64_tsan \
-  -TestPreset linux_x64_tsan \
-  -BuildDir build/linux_x64_tsan \
-  -Configuration Debug \
-  -BuildTarget RenderConcurrencyTSAN \
-  -RequiredLabel lane.integration \
-  -SkipConfigure
-```
-
-Exit code `0` means every requested lane and evidence check passed. Build Truth
-does not replace Nightly qualification, broad compatibility-backend runtime
-coverage, visual parity, soak testing, or the later Shipping product gate.
-
-## Required PR and Scheduled Validation
-
-The required PR graph deliberately executes Architecture once on Ubuntu. The
-Windows, Linux, and macOS Debug jobs then run only Unit, Integration, and the
-platform-primary Native lane. Each platform also configures a separate PR-smoke
-tree that registers exactly the fixed `SceneLifecycle` Direct capture, image
-validator, and JSON report validator at 320x180, Low quality, and eight frames.
-
-Linux TSAN and the three-platform Shipping matrix are independent required
-jobs. `PR Verdict` depends on every required job and fails when any result is
-missing, cancelled, skipped, or unsuccessful. Shipping software adapters are
-permitted only through the explicit `RVX_NATIVE_ALLOW_SOFTWARE_ADAPTER` opt-in;
-the actual adapter and opt-in verdict remain part of the evidence.
-
-Nightly runs full three-platform validation, Windows qualification/parity,
-dedicated DX11/OpenGL compatibility smokes, a hash-pinned external real-asset
-library, and the complete TSAN Integration lane. The scheduled repository must
-provide `RVX_EXTERNAL_ASSET_URL` and `RVX_EXTERNAL_ASSET_SHA256` secrets; a
-missing secret, bad hash, or incomplete archive fails the Nightly run.
-
-The Windows Nightly qualification preset excludes only `suite.rtgi-transport`.
-That suite requires native DXR and runs in the Windows hardware job after its
-regular ray-tracing step. The follow-up reuses the same configured Release
-tree and requires exactly one registered transport test. On a DXR machine
-with the hardware preset already configured, run the same check locally
-with a local comparison ref.
-
-```powershell
-./Scripts/run_required_suite.ps1 `
-    -ConfigurePreset win_x64_gfx24_hardware_rt_release `
-    -BuildPreset win_x64_gfx24_hardware_rt_release `
-    -TestPreset win_x64_gfx24_hardware_rt_release_rtgi_transport `
-    -BuildDir build/win_x64_gfx24_hardware_rt_release `
-    -Configuration Release -BuildTarget RVXValidationSuiteRtgiTransport `
-    -RequiredLabel suite.rtgi-transport -ExpectedTestCount 1 `
-    -BaseRef master -SkipConfigure
-```
+## Archived DX12 experiment recipes
 
 The standalone probe experiment is registered only in the Windows DX12
 hardware ray-tracing configuration. It has its own internal test preset,
@@ -154,17 +81,15 @@ the order of paired spatial and readback comparisons for a separate run.
 The receiver-space tests require the CPU/GPU reduction paths to select
 identical sites and enforce the numerical and temporal acceptance checks.
 The original lower-density candidates remain diagnostic in these new cases.
-See the [probe study](../ArchitectureReview/G21.md) and
-[extended measurements](../ArchitectureReview/G24.md) for their limits.
 
 The same test additionally requires a 2560x1440 Win32 swap chain and
-a native Graphics timeline. The [resident probe trial](../ArchitectureReview/G25.md)
+a native Graphics timeline. The resident probe trial
 records DXR and compute passes through RenderGraph, presents a diagnostic
 receiver patch and compares the first and fourth qualified reads in each
 of 38 layouts. It checks abort, rejection, late presentation, intensity,
 invalidation and recovery from invalid GPU output. Only the test consumer
 reads full fields. The fixed path polls one four-byte result per solve.
-The [adaptive trial](../ArchitectureReview/G26.md) also measures classification,
+The adaptive trial also measures classification,
 compaction and one guarded overlapping batch. Classification returns one
 four-byte status/count. Refinement requires one more four-byte status.
 A process records 532 edits across 19 layouts and four schedules, checking
@@ -175,7 +100,7 @@ This does not qualify interactive scene lighting or frame time.
 
 **Opt-in G2.7 Hero camera experiment**
 
-The [camera study](../ArchitectureReview/G27.md) is an isolated Windows DX12
+The camera study is an isolated Windows DX12
 experiment. It reuses the local VS 2022 Release build logs, libraries and
 cooked-sample objects. It does not replace the ordinary executables, alter
 the installed shader package or register a new default CTest. The current
@@ -215,7 +140,7 @@ eliminate the parallel G1 reference rays or qualify arbitrary views.
 
 **G2.7.1 local temporal qualification**
 
-The [temporal study](../ArchitectureReview/G271.md) uses the same prerequisites
+The temporal study uses the same prerequisites
 as G2.7. Use one new host for all three arms. This preserves the same physical
 camera cut and probe invalidation rules. The default invocation of
 `temporal_suite.py` prints the 31 capture commands and the offline check.
@@ -239,7 +164,7 @@ replacement for the sample or shipping packages.
 
 **Opt-in G2.8 Northline RGB spot qualification**
 
-The [Northline study](../ArchitectureReview/G28.md) requires the configured
+The Northline study requires the configured
 Windows Release tree and its current cooked sample objects, local SDK,
 RVXCook, the pinned RoadsideStationCooked package, a DXR hardware adapter
 and the debug layer. From the checkout root use Python 3.11+ with NumPy.
@@ -273,14 +198,14 @@ Use a fresh prefix. The isolated 2K host, six DX12 shader packages and
 `build/G291/multibay-results.json`. A passing run needs at least one
 acceptable layout per panel. Individual layouts may still fail. Read
 `eligible`, each panel's `layouts` and `highSample` before drawing conclusions.
-The [study](../ArchitectureReview/G291.md) covers static receivers, the
+The G2.9.1 study covers static receivers, the
 selected lamp and 120 ticks. Report trace, reduction and composition times
 separately from end-to-end frame budgets. This optional study does not
 replace the RTGI transport or probe visibility suites.
 
 **Opt-in G2.9.2 moving occluder**
 
-The [tool-cart study](../ArchitectureReview/G292.md) uses the same DX12
+The tool-cart study uses the same DX12
 hardware and cooked assets as G2.9.1. Run from the checkout root. Leave
 10 GiB free for new output and choose a fresh prefix. This prints the plan.
 Append `--run` to execute it. Omit `--stills` to skip the two parked controls.
@@ -309,8 +234,7 @@ python -B Tests/ProbeVisibilityValidation/Northline/layer_suite.py thintrial
 The three variants under `build/G293` stop at unsupported materials, allow
 one actual thin layer, or test one uncovered fraction on the lamp segment.
 The output `thintrial-results.json` separates 12 controlled rays per tick
-from the measured receiver paths. The [study](../ArchitectureReview/G293.md)
-documents which cases were actually hit. The capture never installs a
+from the measured receiver paths. The capture log records which cases were hit. The capture never installs a
 shader, changes stock material handling or enables GI by default.
 
 **Opt-in G2.9.4 swept-volume and exact-pose checks**
@@ -326,7 +250,7 @@ python -B Tests/ProbeVisibilityValidation/Northline/reuse_suite.py returntrial
 The captures share G2.9.2's ABI and live in `build/G292/returntrial-*`.
 Reports are in `build/G294/returntrial-risk.json` and
 `build/G294/returntrial-returns.json`. The optional historical cross-check
-in the [study](../ArchitectureReview/G294.md) requires the same archived
+in the study requires the same archived
 G2.9.2 host, its acceptance file and original motion evidence. On that
 checkout only, replay its diagnostic set to a new name with the command
 below. A fresh qualification does not need the historical baseline.
@@ -346,7 +270,7 @@ benchmarks. The new-prefix path does not require historical captures.
 python -B Tests/ProbeVisibilityValidation/Northline/budget_suite.py trial
 ```
 
-The [measurement protocol](../ArchitectureReview/G295.md) binds 60 engine
+The measurement protocol binds 60 engine
 warmup frames and 120 measured frames to official benchmark series,
 per-run qualification and independent completion checks. Full-audit
 controls use `build/G292`. The compact controls and benchmark runs use
