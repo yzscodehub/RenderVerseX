@@ -125,7 +125,8 @@
         "RVX_BUILD_SAMPLES": "OFF",
         "RVX_BUILD_TESTS": "OFF",
         "RVX_ENABLE_FBX": "OFF",
-        "VCPKG_MANIFEST_FEATURES": ""
+        "VCPKG_MANIFEST_FEATURES": "developer",
+        "VCPKG_MANIFEST_NO_DEFAULT_FEATURES": "ON"
       }
     },
     {
@@ -144,7 +145,8 @@
         "RVX_BUILD_SAMPLES": "OFF",
         "RVX_BUILD_TESTS": "OFF",
         "RVX_ENABLE_FBX": "OFF",
-        "VCPKG_MANIFEST_FEATURES": ""
+        "VCPKG_MANIFEST_FEATURES": "developer",
+        "VCPKG_MANIFEST_NO_DEFAULT_FEATURES": "ON"
       }
     },
     {
@@ -167,7 +169,8 @@
         "RVX_BUILD_SAMPLES": "OFF",
         "RVX_BUILD_TESTS": "OFF",
         "RVX_ENABLE_FBX": "OFF",
-        "VCPKG_MANIFEST_FEATURES": ""
+        "VCPKG_MANIFEST_FEATURES": "",
+        "VCPKG_MANIFEST_NO_DEFAULT_FEATURES": "ON"
       }
     },
     {
@@ -190,7 +193,8 @@
         "RVX_BUILD_SAMPLES": "OFF",
         "RVX_BUILD_TESTS": "OFF",
         "RVX_ENABLE_FBX": "OFF",
-        "VCPKG_MANIFEST_FEATURES": ""
+        "VCPKG_MANIFEST_FEATURES": "",
+        "VCPKG_MANIFEST_NO_DEFAULT_FEATURES": "ON"
       }
     }
   ],

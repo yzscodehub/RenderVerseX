@@ -2,14 +2,11 @@
   "name": "renderversex",
   "version": "0.1.0",
   "description": "Real-time renderer for Windows and DX12",
-  "features": {
-    "fbx": {
-      "description": "Enable development-only static FBX import through ufbx",
-      "dependencies": [
-        "ufbx"
-      ]
-    }
-  },
+  "default-features": [
+    "developer",
+    "samples",
+    "tests"
+  ],
   "dependencies": [
     "spdlog",
     {
@@ -23,17 +20,9 @@
       "name": "glfw3",
       "platform": "!linux"
     },
-    "gtest",
     "glm",
     "mikktspace",
-    "tinygltf",
-    "stb",
-    "tinyexr",
-    "miniz",
-    {
-      "name": "vulkan",
-      "platform": "windows | linux"
-    },
+    "vulkan",
     {
       "name": "vulkan-loader",
       "features": [
@@ -43,22 +32,7 @@
       ],
       "platform": "linux"
     },
-    {
-      "name": "vulkan-memory-allocator",
-      "platform": "windows | linux"
-    },
-    {
-      "name": "spirv-reflect",
-      "platform": "windows | linux"
-    },
-    {
-      "name": "spirv-headers",
-      "platform": "windows | linux"
-    },
-    {
-      "name": "directx-dxc",
-      "platform": "windows"
-    },
+    "vulkan-memory-allocator",
     {
       "name": "directx12-agility",
       "platform": "windows"
@@ -67,14 +41,47 @@
       "name": "d3d12-memory-allocator",
       "platform": "windows"
     },
-    {
-      "name": "glslang",
-      "platform": "linux"
+    "joltphysics"
+  ],
+  "features": {
+    "developer": {
+      "description": "Import of source assets and shader compilation",
+      "dependencies": [
+        "tinygltf",
+        "stb",
+        "tinyexr",
+        "miniz",
+        "nlohmann-json",
+        "spirv-reflect",
+        "spirv-headers",
+        {
+          "name": "directx-dxc",
+          "platform": "windows"
+        },
+        {
+          "name": "glslang",
+          "platform": "linux"
+        }
+      ]
     },
-    {
-      "name": "joltphysics",
-      "platform": "windows | linux"
+    "samples": {
+      "description": "Viewer and samples",
+      "dependencies": [
+        "nlohmann-json"
+      ]
     },
-    "nlohmann-json"
-  ]
+    "tests": {
+      "description": "Validation tests",
+      "dependencies": [
+        "gtest",
+        "nlohmann-json"
+      ]
+    },
+    "fbx": {
+      "description": "Enable development-only static FBX import through ufbx",
+      "dependencies": [
+        "ufbx"
+      ]
+    }
+  }
 }
