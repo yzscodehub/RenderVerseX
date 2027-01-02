@@ -1,0 +1,19 @@
+{
+  "description": "Fixed frames compared by rvx.py. Tolerance is the largest accepted per-channel difference and mean difference.",
+  "captures": [
+    {"id": "shadows-deferred", "sample": "lighting-shadows", "pipeline": "deferred"},
+    {"id": "shadows-forward", "sample": "lighting-shadows", "pipeline": "forward-plus"},
+    {"id": "shadows-gpu-driven", "sample": "lighting-shadows", "pipeline": "deferred", "renderPath": "gpu-driven"},
+    {"id": "shadows-vulkan", "sample": "lighting-shadows", "pipeline": "deferred", "backend": "vulkan"},
+    {"id": "post-processing", "sample": "post-processing", "pipeline": "deferred"},
+    {"id": "transparent-deferred", "sample": "transparent-materials", "pipeline": "deferred"},
+    {"id": "transparent-forward", "sample": "transparent-materials", "pipeline": "forward-plus"},
+    {"id": "water", "sample": "water-surface", "pipeline": "forward-plus"},
+    {"id": "fire", "sample": "particle-fire", "pipeline": "forward-plus"},
+    {"id": "stylized", "sample": "stylized-materials", "pipeline": "forward-plus"},
+    {"id": "temporal-aa", "sample": "temporal-aa", "pipeline": "forward-plus", "tolerance": {"max": 255, "mean": 0.3}},
+    {"id": "render-pipeline", "sample": "render-pipeline", "pipeline": "forward-plus"},
+    {"id": "room", "sample": "authored-living-room", "pipeline": "deferred", "renderPath": "direct", "cooked": "AuthoredLivingRoomCooked", "width": 2560, "height": 1440, "args": ["--view", "hero", "--showcase-profile", "realtime", "--quality", "high", "--borderless-window"], "tolerance": {"max": 8, "mean": 0.001}},
+    {"id": "room-gpu-driven", "sample": "authored-living-room", "pipeline": "deferred", "renderPath": "gpu-driven", "cooked": "AuthoredLivingRoomCooked", "width": 2560, "height": 1440, "args": ["--view", "hero", "--showcase-profile", "realtime", "--quality", "high", "--borderless-window"], "tolerance": {"max": 64, "mean": 0.001}}
+  ]
+}

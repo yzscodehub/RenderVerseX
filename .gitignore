@@ -65,3 +65,4 @@ Thumbs.db
 .superpowers/
 .claude/settings.local.json
 .claude/worktrees/
+CMakeUserPresets.json

@@ -37,7 +37,8 @@
 ## 提交
 
 - 日常开发都在 `develop` 分支，一个提交只做一个功能点。实验除外，见“测试”一节。
-- 每个提交都要能编译，并且不新增失败的测试。
+- 提交前运行 `python Tools/rvx.py check`。它会编译、测试、渲染固定帧，并和基线对比。
+- 画面有意改变时，在提交说明里写明原因，再用 `python Tools/rvx.py baseline` 更新基线。
 - 路线图上每完成一步，就用一个 PR 合进 `master`，然后继续在 `develop` 上开发。
 - 提交信息写成 `type(scope): subject`，例如 `fix(render): keep depth state after clears`。
 
