@@ -166,7 +166,6 @@ namespace RVX::Tests
             capabilities.supportsExplicitResourceBarriers = true;
             capabilities.supportsDefaultQueueFenceSignal = mode == RHIQueueCompletionMode::NativeTimeline;
             capabilities.supportsExplicitQueueFenceSignal = mode == RHIQueueCompletionMode::NativeTimeline;
-            capabilities.emulatesQueueFences = mode == RHIQueueCompletionMode::CompatibilityWaitIdle;
             capabilities.supportsAsyncCompute = mapping[1] != mapping[0];
             capabilities.dx12.resourceBindingTier = 2;
             capabilities.queueTopology.completionMode = mode;
@@ -305,11 +304,9 @@ namespace RVX::Tests
         static_assert(static_cast<uint8>(GPUQueueDomain::Copy) == 2);
         static_assert(static_cast<uint8>(RHIQueueCompletionMode::None) == 0);
         static_assert(static_cast<uint8>(RHIQueueCompletionMode::NativeTimeline) == 1);
-        static_assert(static_cast<uint8>(RHIQueueCompletionMode::CompatibilityWaitIdle) == 2);
         static_assert(static_cast<uint8>(GPUCompletionStatus::Completed) == 0);
         static_assert(static_cast<uint8>(GPUCompletionStatus::Pending) == 1);
         static_assert(static_cast<uint8>(GPUCompletionStatus::Lost) == 2);
-        static_assert(static_cast<uint8>(GPUCompletionStatus::CompatibilityWaitIdle) == 3);
         static_assert(std::is_standard_layout_v<GPUCompletionPoint>);
         static_assert(std::is_trivially_copyable_v<GPUCompletionPoint>);
         static_assert(std::is_standard_layout_v<GPUCompletionToken>);
@@ -379,13 +376,6 @@ namespace RVX::Tests
             RHIQueueCompletionMode::NativeTimeline,
             {GPUQueueDomain::Graphics, GPUQueueDomain::Graphics, GPUQueueDomain::Graphics}, 1);
         EXPECT_FALSE(ValidateRHICapabilities(dx12));
-
-        RHICapabilities vulkan = MakeCapabilities(
-            RHIQueueCompletionMode::CompatibilityWaitIdle,
-            {GPUQueueDomain::Graphics, GPUQueueDomain::Graphics, GPUQueueDomain::Graphics}, 1);
-        vulkan.backendType = RHIBackendType::Vulkan;
-        vulkan.vulkan.apiVersion = 1;
-        EXPECT_FALSE(ValidateRHICapabilities(vulkan));
     }
 
     TEST(RenderSubmissionValidation, TrackerRejectsMismatchedAndUndeclaredBackendIdentityBeforeAllocation)

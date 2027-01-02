@@ -16,11 +16,7 @@ namespace RVX
             return static_cast<uint8>(domain);
         }
 
-        bool IsSatisfied(GPUCompletionStatus status)
-        {
-            return status == GPUCompletionStatus::Completed ||
-                   status == GPUCompletionStatus::CompatibilityWaitIdle;
-        }
+        bool IsSatisfied(GPUCompletionStatus status) { return status == GPUCompletionStatus::Completed; }
     } // namespace
 
     RenderRetirementQueue::~RenderRetirementQueue()
@@ -141,23 +137,14 @@ namespace RVX
 
         bool pending = false;
         bool lost = false;
-        bool usedCompatibility = false;
         static_assert(std::is_nothrow_move_assignable_v<RenderRetirementEntry>);
         auto retained = m_entries.begin();
         for (auto entry = m_entries.begin(); entry != m_entries.end(); ++entry)
         {
             GPUCompletionStatus status = m_tracker->Query(entry->completion);
-            if (status == GPUCompletionStatus::Pending &&
-                m_tracker->GetTopology().completionMode ==
-                    RHIQueueCompletionMode::CompatibilityWaitIdle)
-            {
-                status = m_tracker->Wait(entry->completion);
-            }
 
             if (IsSatisfied(status))
             {
-                usedCompatibility |=
-                    status == GPUCompletionStatus::CompatibilityWaitIdle;
                 // Release in query order, before inspecting the next token.
                 entry->object.Reset();
                 entry->deviceLease.reset();
@@ -182,9 +169,7 @@ namespace RVX
         {
             return GPUCompletionStatus::Pending;
         }
-        return usedCompatibility
-            ? GPUCompletionStatus::CompatibilityWaitIdle
-            : GPUCompletionStatus::Completed;
+        return GPUCompletionStatus::Completed;
     }
 
     GPUCompletionStatus RenderRetirementQueue::ForceDeviceLostTeardown()
@@ -227,8 +212,7 @@ namespace RVX
             {
                 const GPUCompletionPoint point = entry.completion.points[i];
                 const GPUCompletionStatus status = m_tracker->Query(point);
-                if (status == GPUCompletionStatus::Completed ||
-                    status == GPUCompletionStatus::CompatibilityWaitIdle)
+                if (status == GPUCompletionStatus::Completed)
                 {
                     continue;
                 }

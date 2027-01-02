@@ -32,7 +32,7 @@ namespace RVX
             while (!m_inFlight.empty())
             {
                 const GPUCompletionStatus status = submissions.Query(m_inFlight.front().submitted);
-                if (status != GPUCompletionStatus::Completed && status != GPUCompletionStatus::CompatibilityWaitIdle)
+                if (status != GPUCompletionStatus::Completed)
                     break;
                 m_completed = m_inFlight.front().revision;
                 m_inFlight.pop_front();

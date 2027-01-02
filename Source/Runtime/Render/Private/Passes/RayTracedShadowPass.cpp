@@ -1436,9 +1436,7 @@ namespace RVX
                 ++it;
                 continue;
             }
-            const bool completionSatisfied =
-                status == GPUCompletionStatus::Completed ||
-                status == GPUCompletionStatus::CompatibilityWaitIdle;
+            const bool completionSatisfied = status == GPUCompletionStatus::Completed;
             if (completionSatisfied &&
                 it->identity == owner.lastSubmittedIdentity &&
                 it->readbackBuffer && it->queryPool &&

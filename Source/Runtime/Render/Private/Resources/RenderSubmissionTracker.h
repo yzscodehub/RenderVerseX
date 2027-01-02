@@ -27,7 +27,6 @@ namespace RVX
         Completed = 0,
         Pending,
         Lost,
-        CompatibilityWaitIdle,
     };
 
     bool InsertGPUCompletionPoint(GPUCompletionToken& token,
@@ -80,11 +79,9 @@ namespace RVX
 
         DomainState* GetDomainState(GPUQueueDomain domain);
         const DomainState* GetDomainState(GPUQueueDomain domain) const;
-        GPUCompletionStatus QueryCompatibilityPoint(GPUCompletionPoint point) const;
 
         IRHIDevice* m_device = nullptr;
         RHIQueueTopology m_topology;
         std::array<DomainState, 3> m_domains;
     };
-
 } // namespace RVX

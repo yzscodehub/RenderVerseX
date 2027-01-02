@@ -2979,9 +2979,8 @@ void SceneRenderer::PollGPUSceneCullingQualificationCompletion(
     {
         const GPUCompletionStatus status =
             tracker.Query(*m_exposureProbeCompletion);
-        if ((status == GPUCompletionStatus::Completed ||
-             status == GPUCompletionStatus::CompatibilityWaitIdle) &&
-            m_exposureProbePresented && (m_defaultRenderComposition != nullptr && m_defaultRenderComposition->HasPostProcessPipeline()))
+        if (status == GPUCompletionStatus::Completed && m_exposureProbePresented &&
+            (m_defaultRenderComposition != nullptr && m_defaultRenderComposition->HasPostProcessPipeline()))
         {
             const RenderViewHistoryIdentity identity =
                 *m_exposureProbeHistoryIdentity;

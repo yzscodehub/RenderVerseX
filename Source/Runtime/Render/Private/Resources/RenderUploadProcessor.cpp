@@ -22,11 +22,7 @@ namespace
         return (value + alignment - 1U) & ~(alignment - 1U);
     }
 
-    bool IsCompletionSatisfied(GPUCompletionStatus status)
-    {
-        return status == GPUCompletionStatus::Completed ||
-               status == GPUCompletionStatus::CompatibilityWaitIdle;
-    }
+    bool IsCompletionSatisfied(GPUCompletionStatus status) { return status == GPUCompletionStatus::Completed; }
 
     bool IsRequestHeaderValid(const ResourceUploadRequest& request)
     {
@@ -1359,13 +1355,6 @@ namespace
         const GPUCompletionToken completion = m_registry->GetLastUse(handle);
         GPUCompletionStatus completionStatus =
             m_submissionTracker->Query(completion);
-        if (completionStatus == GPUCompletionStatus::Pending &&
-            m_submissionTracker->GetTopology().completionMode ==
-                RHIQueueCompletionMode::CompatibilityWaitIdle)
-        {
-            completionStatus = m_submissionTracker->Wait(completion);
-            ++m_stats.compatibilityWaits;
-        }
         if (completionStatus == GPUCompletionStatus::Pending)
         {
             m_pendingReleases.push_back(PendingRelease{handle, completion});
@@ -1394,14 +1383,6 @@ namespace
         {
             GPUCompletionStatus status =
                 m_submissionTracker->Query(m_inFlight[index].completion);
-            if (status == GPUCompletionStatus::Pending &&
-                m_submissionTracker->GetTopology().completionMode ==
-                    RHIQueueCompletionMode::CompatibilityWaitIdle)
-            {
-                status = m_submissionTracker->Wait(
-                    m_inFlight[index].completion);
-                ++m_stats.compatibilityWaits;
-            }
             if (status == GPUCompletionStatus::Pending)
             {
                 aggregate = GPUCompletionStatus::Pending;
@@ -1411,11 +1392,6 @@ namespace
             if (status == GPUCompletionStatus::Lost)
             {
                 aggregate = GPUCompletionStatus::Lost;
-            }
-            else if (status == GPUCompletionStatus::CompatibilityWaitIdle &&
-                     aggregate == GPUCompletionStatus::Completed)
-            {
-                aggregate = status;
             }
             CompleteInFlight(index, status);
             if (HasRetirementFailure())

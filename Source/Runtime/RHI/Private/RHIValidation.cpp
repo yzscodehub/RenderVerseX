@@ -296,7 +296,6 @@ namespace RVX
         switch (mode)
         {
             case RHIQueueCompletionMode::NativeTimeline: return "NativeTimeline";
-            case RHIQueueCompletionMode::CompatibilityWaitIdle: return "CompatibilityWaitIdle";
             case RHIQueueCompletionMode::None:
             default: return "Unknown";
         }
@@ -569,24 +568,6 @@ namespace RVX
             if (capabilities.emulatesQueueFences)
             {
                 fail("native queue timelines cannot use emulated queue fences");
-            }
-        }
-        else if (topology.completionMode == RHIQueueCompletionMode::CompatibilityWaitIdle)
-        {
-            if (topology.activeDomainCount != 1 ||
-                topology.logicalQueueDomains[0] != GPUQueueDomain::Graphics ||
-                topology.logicalQueueDomains[1] != GPUQueueDomain::Graphics ||
-                topology.logicalQueueDomains[2] != GPUQueueDomain::Graphics)
-            {
-                fail("compatibility completion requires one collapsed Graphics domain");
-            }
-            if (!capabilities.emulatesQueueFences)
-            {
-                fail("compatibility completion must declare emulated queue fences");
-            }
-            if (capabilities.supportsQueueFenceWait)
-            {
-                fail("compatibility completion cannot advertise native queue fence waits");
             }
         }
 

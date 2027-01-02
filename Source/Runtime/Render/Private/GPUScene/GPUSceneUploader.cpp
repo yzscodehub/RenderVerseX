@@ -374,7 +374,6 @@ namespace
         desc.debugName = "GPUScene.UploadStaging";
         return desc;
     }
-
 } // namespace
 
 class GPUSceneUploader::Impl
@@ -694,7 +693,7 @@ void GPUSceneUploader::PollBudgetCompletions() noexcept
             m_diagnostics.failureReason = GPUSceneUploadFailureReason::DeviceLost;
             return; // Keep charges until device-loss teardown.
         }
-        if (status == GPUCompletionStatus::Completed || status == GPUCompletionStatus::CompatibilityWaitIdle)
+        if (status == GPUCompletionStatus::Completed)
         {
             set.submittedStaging.Reset();
             set.uploadCompletion = {};
@@ -1097,8 +1096,7 @@ void GPUSceneUploader::BuildRenderGraph(
             m_diagnostics.failureReason = GPUSceneUploadFailureReason::DeviceLost;
             return false;
         }
-        return status == GPUCompletionStatus::Completed ||
-               status == GPUCompletionStatus::CompatibilityWaitIdle;
+        return status == GPUCompletionStatus::Completed;
     };
 
     uint32 selectedSet = RVX_INVALID_INDEX;
@@ -2102,5 +2100,4 @@ void GPUSceneUploader::ConfirmReclaimedThrough(uint64 version) noexcept
     }
     m_impl->reclaimedThrough = version;
 }
-
 } // namespace RVX

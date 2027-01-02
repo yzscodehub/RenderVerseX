@@ -385,10 +385,6 @@ namespace
                     return QualificationCaptureCompletionStatus::Pending;
                 case GPUCompletionStatus::Lost:
                     return QualificationCaptureCompletionStatus::Lost;
-                case GPUCompletionStatus::CompatibilityWaitIdle:
-                    // A qualification capture must be fence-completion-owned;
-                    // it may not acquire validity from a compatibility wait.
-                    return QualificationCaptureCompletionStatus::Rejected;
             }
             return QualificationCaptureCompletionStatus::Rejected;
         }

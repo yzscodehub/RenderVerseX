@@ -1614,8 +1614,7 @@ namespace RVX::Tests
         capabilities.supportsQueueSubmissionPlan = true;
         EXPECT_TRUE(ValidateRHICapabilities(capabilities));
 
-        capabilities.queueTopology.completionMode =
-            RHIQueueCompletionMode::CompatibilityWaitIdle;
+        capabilities.queueTopology.completionMode = RHIQueueCompletionMode::None;
         result = ValidateRHICapabilities(capabilities);
         EXPECT_FALSE(result);
         EXPECT_NE(result.message.find("queue submission plans"), std::string::npos);

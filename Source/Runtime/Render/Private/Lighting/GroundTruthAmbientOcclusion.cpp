@@ -33,7 +33,6 @@ namespace RVX
 
 namespace
 {
-
     using GTAOStage = GTAOPipelineStage;
 
     struct GTAOGPUConstants
@@ -161,8 +160,7 @@ namespace
     [[nodiscard]] bool IsCompletionSatisfied(
         GPUCompletionStatus status) noexcept
     {
-        return status == GPUCompletionStatus::Completed ||
-               status == GPUCompletionStatus::CompatibilityWaitIdle;
+        return status == GPUCompletionStatus::Completed;
     }
 
     [[nodiscard]] RGTextureViewHandle AddTextureSRV(

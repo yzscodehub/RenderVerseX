@@ -9,7 +9,6 @@
 
 namespace RVX
 {
-
 FrameSynchronizer::FrameSynchronizer() = default;
 
 FrameSynchronizer::~FrameSynchronizer()
@@ -85,8 +84,7 @@ bool FrameSynchronizer::WaitForFrame(uint32_t frameIndex)
                        frameIndex);
         return false;
     }
-    return status == GPUCompletionStatus::Completed ||
-           status == GPUCompletionStatus::CompatibilityWaitIdle;
+    return status == GPUCompletionStatus::Completed;
 }
 
 void FrameSynchronizer::SignalFrame(uint32_t frameIndex, GPUCompletionPoint submittedPoint)
@@ -134,8 +132,7 @@ bool FrameSynchronizer::IsFrameComplete(uint32_t frameIndex) const
         return true;
 
     const GPUCompletionStatus status = m_submissionTracker->Query(point);
-    return status == GPUCompletionStatus::Completed ||
-           status == GPUCompletionStatus::CompatibilityWaitIdle;
+    return status == GPUCompletionStatus::Completed;
 }
 
 GPUCompletionPoint FrameSynchronizer::SubmitGraphics(RHICommandContext* context)
@@ -156,5 +153,4 @@ GPUCompletionPoint FrameSynchronizer::SubmitQueuePlan(
     }
     return m_submissionTracker->Submit(plan);
 }
-
 } // namespace RVX

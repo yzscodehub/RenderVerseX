@@ -70,11 +70,7 @@ namespace RVX
             return {std::max(native, desc.size), native < desc.size};
         }
 
-        bool IsCompletionSatisfied(GPUCompletionStatus status)
-        {
-            return status == GPUCompletionStatus::Completed ||
-                   status == GPUCompletionStatus::CompatibilityWaitIdle;
-        }
+        bool IsCompletionSatisfied(GPUCompletionStatus status) { return status == GPUCompletionStatus::Completed; }
 
         bool SameBufferAllocation(const RHIBufferDesc& left, const RHIBufferDesc& right) noexcept
         {
@@ -669,12 +665,6 @@ namespace RVX
             }
 
             GPUCompletionStatus status = submissionTracker->Query(token);
-            if (status == GPUCompletionStatus::Pending &&
-                submissionTracker->GetTopology().completionMode ==
-                    RHIQueueCompletionMode::CompatibilityWaitIdle)
-            {
-                status = submissionTracker->Wait(token);
-            }
             return IsCompletionSatisfied(status);
         }
 

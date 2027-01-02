@@ -114,8 +114,7 @@ namespace
     [[nodiscard]] bool IsCompletionSatisfied(
         GPUCompletionStatus status) noexcept
     {
-        return status == GPUCompletionStatus::Completed ||
-               status == GPUCompletionStatus::CompatibilityWaitIdle;
+        return status == GPUCompletionStatus::Completed;
     }
 
     [[nodiscard]] uint64 HashBytes(uint64 hash,
