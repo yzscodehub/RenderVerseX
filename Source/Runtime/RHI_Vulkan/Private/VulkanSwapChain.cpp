@@ -125,7 +125,7 @@ namespace RVX
         }
         m_device->SetPrimarySwapChain(this);
 
-        RVX_RHI_INFO("Vulkan SwapChain created: {}x{}, {} buffers, format: {}", 
+        RVX_RHI_INFO("Vulkan SwapChain created: {}x{}, {} buffers, format: {}",
                      m_width, m_height, m_backBuffers.size(), static_cast<int>(m_format));
     }
 
@@ -378,7 +378,7 @@ namespace RVX
         {
             return {requestedVkFormat, formats.front().colorSpace};
         }
-        
+
         // First, try to find exact match for the requested format
         for (const auto& format : formats)
         {
@@ -400,7 +400,7 @@ namespace RVX
         // Fallback to BGRA8 SRGB
         for (const auto& format : formats)
         {
-            if (format.format == VK_FORMAT_B8G8R8A8_SRGB && 
+            if (format.format == VK_FORMAT_B8G8R8A8_SRGB &&
                 format.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR)
             {
                 return format;

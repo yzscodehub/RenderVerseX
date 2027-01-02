@@ -103,7 +103,7 @@ void UICanvas::SetSize(float width, float height)
 {
     m_width = width;
     m_height = height;
-    
+
     if (m_root)
     {
         m_root->SetSize(width, height);
