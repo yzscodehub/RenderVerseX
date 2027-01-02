@@ -113,13 +113,20 @@ def test(config: str) -> dict:
 def capture_one(config: str, item: dict, folder: Path) -> str:
     """Render one fixed frame. Returns an empty string, or the reason it failed."""
     tree = ROOT / "build" / preset(config)
+    image = folder / f"{item['id']}.ppm"
+    image.unlink(missing_ok=True)
+    log = folder / f"{item['id']}.log"
+    if "scene" in item:
+        host = tree / "Samples/Viewer" / config.capitalize()
+        command = [str(host / "RenderVerseViewer.exe"), str(ROOT / "Samples/Scenes" / f"{item['scene']}.json"),
+                   "--capture", str(image), "--pipeline", item.get("pipeline", "deferred"),
+                   "--backend", item.get("backend", "dx12"), "--render-path", item.get("renderPath", "direct")]
+        return run_capture(command, host, image, log)
     host = tree / "Samples/RenderVerseSamples" / config.capitalize()
     cooked = item.get("cooked")
     if cooked and not (host / "Assets" / cooked).is_dir():
         return f"skipped: package {cooked} is not staged"
     tick = item.get("tick", 120)
-    image = folder / f"{item['id']}.ppm"
-    image.unlink(missing_ok=True)
     command = [str(host / ("RenderVerseSamplesCooked.exe" if cooked else "RenderVerseSamples.exe")),
                "--sample", item["sample"], "--backend", item.get("backend", "dx12"),
                "--pipeline", item["pipeline"], "--width", str(item.get("width", 1280)),
@@ -131,7 +138,10 @@ def capture_one(config: str, item: dict, folder: Path) -> str:
         command += ["--render-path", item["renderPath"]]
     if cooked:
         command += ["--cooked-shader-root", str(tree / "Tests/Fixtures/Gfx25CandidateShaders/DX12")]
-    log = folder / f"{item['id']}.log"
+    return run_capture(command, host, image, log)
+
+
+def run_capture(command: list[str], host: Path, image: Path, log: Path) -> str:
     with log.open("wb") as stream:
         try:
             # The shader cache lives in the working directory. Sample tests run here too.
