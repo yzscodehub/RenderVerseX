@@ -39,6 +39,8 @@ namespace RVX::Viewer
         std::vector<std::filesystem::path> models;
         /** HDR image that lights the scene. Empty when @ref sky is used instead. */
         std::filesystem::path environment;
+        /** Limits the sun inside the HDR image, because the scene has its own. Zero keeps it. */
+        float32 environmentMaxBrightness = 0.0f;
         std::optional<SceneECS::Skybox> sky;
         RenderPostProcessSettings postProcess;
         RenderShadowSettings shadows;

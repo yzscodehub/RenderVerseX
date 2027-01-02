@@ -13,7 +13,7 @@ RenderVerseViewer Samples/Scenes/materials.json --capture out.ppm --pipeline for
 |---|---|
 | `title`、`shows` | 标题；这个场景检验什么，画面上应该看到什么 |
 | `camera` | `position`、`target`、`fov`、`near`、`far` |
-| `environment` | `hdr`（贴图，会照亮场景），或 `color`，或 `zenith`/`horizon`/`ground`（后两种只作背景） |
+| `environment` | `hdr`（贴图，会照亮场景；`maxBrightness` 压暗贴图里的太阳，避免和场景的太阳光重复），或 `color`，或 `zenith`/`horizon`/`ground`（后两种只作背景） |
 | `lights` | `type` 为 `sun`（`direction`、`lux`）、`point` 或 `spot`（`position`、`lumens` 或 `candela`、`range`，聚光另有 `target`、`innerAngle`、`outerAngle`）；`color`、`shadows` |
 | `settings` | `ev100`、`antialiasing`（`taa`/`fxaa`/`none`）、`bloom`、`ambientOcclusion`、`shadowDistance`、`contrast`、`saturation` |
 | `materials` | 命名材质：`color`、`alpha`、`metallic`、`roughness`、`emissive`、`emissiveStrength`、`clearcoat`、`clearcoatRoughness`、`specular`、`ior`、`transmission`、`thickness`、`attenuationColor`、`attenuationDistance`、`doubleSided` |

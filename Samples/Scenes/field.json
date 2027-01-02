@@ -2,10 +2,10 @@
   "title": "Field of 10,000 objects",
   "shows": "Many objects with few shapes and materials. Measures culling, batching and the cost of each draw.",
   "camera": {"position": [0, 12, 86], "target": [0, 1, 20], "fov": 42, "far": 400},
-  "environment": {"hdr": "../RenderVerseSamples/Assets/environments/kloofendal-48d-partly-cloudy-pure-sky/kloofendal_48d_partly_cloudy_puresky_2k.hdr"},
-  "settings": {"ev100": 0, "shadowDistance": 150},
+  "environment": {"hdr": "../RenderVerseSamples/Assets/environments/kloofendal-48d-partly-cloudy-pure-sky/kloofendal_48d_partly_cloudy_puresky_2k.hdr", "maxBrightness": 50},
+  "settings": {"ev100": 0.7, "shadowDistance": 150},
   "lights": [
-    {"type": "sun", "direction": [-0.6, -0.55, -0.5], "lux": 3.5, "color": "#ffe6c0"}
+    {"type": "sun", "direction": [-0.6, -0.55, -0.5], "lux": 7, "color": "#ffe6c0"}
   ],
   "materials": {
     "ground": {"color": "#6f7468", "roughness": 0.95},

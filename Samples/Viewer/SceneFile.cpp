@@ -477,16 +477,19 @@ namespace
     void ReadEnvironment(const Json& node, const std::filesystem::path& folder, SceneFile& scene)
     {
         const std::string where = "environment";
-        CheckNames(node, where, {"hdr", "zenith", "horizon", "ground", "color"});
+        CheckNames(node, where, {"hdr", "maxBrightness", "zenith", "horizon", "ground", "color"});
         if (node.contains("hdr"))
         {
-            if (node.size() != 1)
-                Fail(where, "hdr cannot be combined with other names");
+            scene.environmentMaxBrightness = ReadNumber(node, "maxBrightness", 0.0f, where);
+            if (node.size() != 1 + node.count("maxBrightness"))
+                Fail(where, "hdr can only be combined with maxBrightness");
             scene.environment = (folder / ReadText(node["hdr"], where + ".hdr")).lexically_normal();
             if (!std::filesystem::is_regular_file(scene.environment))
                 Fail(where + ".hdr", "file not found: " + scene.environment.string());
             return;
         }
+        if (node.contains("maxBrightness"))
+            Fail(where, "maxBrightness needs hdr");
         SceneECS::Skybox sky;
         if (node.contains("color"))
         {

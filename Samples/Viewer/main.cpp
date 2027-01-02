@@ -261,7 +261,8 @@ namespace
                 desc.expectedSceneRuntimeId = runtime;
                 Resource::ResourceLoadError problem;
                 desc.preparationState = Resource::EnvironmentLoader::CreatePreparationState(
-                    {}, desc.resourceOptions.importOptionsHash, problem);
+                    {.quality = Resource::HDRIBLQualityProfile::High, .maxRadiance = scene.environmentMaxBrightness},
+                    desc.resourceOptions.importOptionsHash, problem);
                 if (!desc.preparationState)
                     throw std::runtime_error("environment: " + problem.message);
                 m_environment = m_services->RequestEnvironment(std::move(desc), error);

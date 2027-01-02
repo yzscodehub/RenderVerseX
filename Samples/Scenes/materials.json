@@ -2,10 +2,10 @@
   "title": "Materials",
   "shows": "Roughness rises from left to right. Rows from back to front: gold, red plastic, clear coat, white. The color chart in front checks exposure and tone mapping.",
   "camera": {"position": [0, 3.6, 10.5], "target": [0, 0.75, 0], "fov": 36},
-  "environment": {"hdr": "../RenderVerseSamples/Assets/environments/kloofendal-48d-partly-cloudy-pure-sky/kloofendal_48d_partly_cloudy_puresky_2k.hdr"},
-  "settings": {"ev100": 0},
+  "environment": {"hdr": "../RenderVerseSamples/Assets/environments/kloofendal-48d-partly-cloudy-pure-sky/kloofendal_48d_partly_cloudy_puresky_2k.hdr", "maxBrightness": 50},
+  "settings": {"ev100": 0.6},
   "lights": [
-    {"type": "sun", "direction": [-0.5, -0.9, -0.45], "lux": 2.0, "color": "#fff4e2"}
+    {"type": "sun", "direction": [-0.5, -0.9, -0.45], "lux": 5, "color": "#fff4e2"}
   ],
   "materials": {
     "floor": {"color": "#8a8a8c", "roughness": 0.75},

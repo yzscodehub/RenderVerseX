@@ -29,6 +29,7 @@ vcpkg_installed/
 
 # Shader cache
 ShaderCache/
+SceneCache/
 *.cso
 *.dxil
 *.spv
