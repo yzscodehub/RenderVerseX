@@ -48,9 +48,15 @@ namespace RVX
         const DX12DescriptorHandle& GetSRVHandle() const { return m_srvHandle; }
         const DX12DescriptorHandle& GetUAVHandle() const { return m_uavHandle; }
         bool AreRequiredViewsValid() const { return m_requiredViewsValid; }
+        /** @brief Write a view of a part of the buffer. Returns false if the part does not start and end at an element.
+         */
+        [[nodiscard]] bool CreatePartialView(bool unorderedAccess, uint64 offset, uint64 size,
+                                             D3D12_CPU_DESCRIPTOR_HANDLE destination) const;
 
     private:
         void CreateViews();
+        [[nodiscard]] D3D12_SHADER_RESOURCE_VIEW_DESC MakeSRVDesc(uint64 offset, uint64 size) const;
+        [[nodiscard]] D3D12_UNORDERED_ACCESS_VIEW_DESC MakeUAVDesc(uint64 offset, uint64 size) const;
         [[nodiscard]] bool IsHostAccessReady() const noexcept;
         void* BeginMappedAccess();
         void* MapWriteRangeImpl(uint64 offset, uint64 size) override;

@@ -974,12 +974,6 @@ namespace RVX
         createInfo.enabledExtensionCount = static_cast<uint32>(enabledExtensions.size());
         createInfo.ppEnabledExtensionNames = enabledExtensions.data();
 
-        if (m_validationEnabled)
-        {
-            createInfo.enabledLayerCount = static_cast<uint32>(s_validationLayers.size());
-            createInfo.ppEnabledLayerNames = s_validationLayers.data();
-        }
-
         VkResult result = vkCreateDevice(m_physicalDevice, &createInfo, nullptr, &m_device);
         if (result != VK_SUCCESS)
         {

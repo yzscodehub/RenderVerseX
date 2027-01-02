@@ -331,26 +331,7 @@ namespace RVX
                 return;
             }
 
-            D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
-            srvDesc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
-            srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-
-            if (HasFlag(m_desc.usage, RHIBufferUsage::Structured) && m_desc.stride > 0)
-            {
-                srvDesc.Format = DXGI_FORMAT_UNKNOWN;
-                srvDesc.Buffer.FirstElement = 0;
-                srvDesc.Buffer.NumElements = static_cast<UINT>(m_desc.size / m_desc.stride);
-                srvDesc.Buffer.StructureByteStride = m_desc.stride;
-                srvDesc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_NONE;
-            }
-            else
-            {
-                srvDesc.Format = DXGI_FORMAT_R32_TYPELESS;
-                srvDesc.Buffer.FirstElement = 0;
-                srvDesc.Buffer.NumElements = static_cast<UINT>(m_desc.size / 4);
-                srvDesc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
-            }
-
+            const D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc = MakeSRVDesc(0, m_desc.size);
             if (!TryCreateDX12CpuDescriptor(m_srvHandle, [&](D3D12_CPU_DESCRIPTOR_HANDLE cpuHandle) {
                     d3dDevice->CreateShaderResourceView(m_resource.Get(), &srvDesc, cpuHandle);
                 }))
@@ -371,25 +352,7 @@ namespace RVX
                 return;
             }
 
-            D3D12_UNORDERED_ACCESS_VIEW_DESC uavDesc = {};
-            uavDesc.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
-
-            if (HasFlag(m_desc.usage, RHIBufferUsage::Structured) && m_desc.stride > 0)
-            {
-                uavDesc.Format = DXGI_FORMAT_UNKNOWN;
-                uavDesc.Buffer.FirstElement = 0;
-                uavDesc.Buffer.NumElements = static_cast<UINT>(m_desc.size / m_desc.stride);
-                uavDesc.Buffer.StructureByteStride = m_desc.stride;
-                uavDesc.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_NONE;
-            }
-            else
-            {
-                uavDesc.Format = DXGI_FORMAT_R32_TYPELESS;
-                uavDesc.Buffer.FirstElement = 0;
-                uavDesc.Buffer.NumElements = static_cast<UINT>(m_desc.size / 4);
-                uavDesc.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
-            }
-
+            const D3D12_UNORDERED_ACCESS_VIEW_DESC uavDesc = MakeUAVDesc(0, m_desc.size);
             if (!TryCreateDX12CpuDescriptor(m_uavHandle, [&](D3D12_CPU_DESCRIPTOR_HANDLE cpuHandle) {
                     d3dDevice->CreateUnorderedAccessView(m_resource.Get(), nullptr, &uavDesc, cpuHandle);
                 }))
@@ -398,6 +361,61 @@ namespace RVX
                 return;
             }
         }
+    }
+
+    D3D12_SHADER_RESOURCE_VIEW_DESC DX12Buffer::MakeSRVDesc(uint64 offset, uint64 size) const
+    {
+        D3D12_SHADER_RESOURCE_VIEW_DESC desc = {};
+        desc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+        desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        const bool structured = HasFlag(m_desc.usage, RHIBufferUsage::Structured) && m_desc.stride > 0;
+        const uint32 elementSize = structured ? m_desc.stride : 4;
+        desc.Format = structured ? DXGI_FORMAT_UNKNOWN : DXGI_FORMAT_R32_TYPELESS;
+        desc.Buffer.FirstElement = offset / elementSize;
+        desc.Buffer.NumElements = static_cast<UINT>(size / elementSize);
+        desc.Buffer.StructureByteStride = structured ? elementSize : 0;
+        desc.Buffer.Flags = structured ? D3D12_BUFFER_SRV_FLAG_NONE : D3D12_BUFFER_SRV_FLAG_RAW;
+        return desc;
+    }
+
+    D3D12_UNORDERED_ACCESS_VIEW_DESC DX12Buffer::MakeUAVDesc(uint64 offset, uint64 size) const
+    {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC desc = {};
+        desc.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+        const bool structured = HasFlag(m_desc.usage, RHIBufferUsage::Structured) && m_desc.stride > 0;
+        const uint32 elementSize = structured ? m_desc.stride : 4;
+        desc.Format = structured ? DXGI_FORMAT_UNKNOWN : DXGI_FORMAT_R32_TYPELESS;
+        desc.Buffer.FirstElement = offset / elementSize;
+        desc.Buffer.NumElements = static_cast<UINT>(size / elementSize);
+        desc.Buffer.StructureByteStride = structured ? elementSize : 0;
+        desc.Buffer.Flags = structured ? D3D12_BUFFER_UAV_FLAG_NONE : D3D12_BUFFER_UAV_FLAG_RAW;
+        return desc;
+    }
+
+    bool DX12Buffer::CreatePartialView(bool unorderedAccess, uint64 offset, uint64 size,
+                                       D3D12_CPU_DESCRIPTOR_HANDLE destination) const
+    {
+        const bool structured = HasFlag(m_desc.usage, RHIBufferUsage::Structured) && m_desc.stride > 0;
+        const uint64 elementSize = structured ? m_desc.stride : 4;
+        const uint64 alignment = structured ? elementSize : D3D12_RAW_UAV_SRV_BYTE_ALIGNMENT;
+        if (size == 0 || offset > m_desc.size || size > m_desc.size - offset || offset % alignment != 0 ||
+            size % elementSize != 0)
+        {
+            RVX_RHI_ERROR("DX12: bytes {} to {} of buffer '{}' cannot be bound, its elements have {} bytes", offset,
+                          offset + size, GetDebugName(), elementSize);
+            return false;
+        }
+        if (unorderedAccess)
+        {
+            const D3D12_UNORDERED_ACCESS_VIEW_DESC desc = MakeUAVDesc(offset, size);
+            m_device->GetD3DDevice()->CreateUnorderedAccessView(m_resource.Get(), nullptr, &desc, destination);
+        }
+        else
+        {
+            const D3D12_SHADER_RESOURCE_VIEW_DESC desc = MakeSRVDesc(offset, size);
+            m_device->GetD3DDevice()->CreateShaderResourceView(m_resource.Get(), &desc, destination);
+        }
+        return true;
     }
 
     bool DX12Buffer::IsHostAccessReady() const noexcept

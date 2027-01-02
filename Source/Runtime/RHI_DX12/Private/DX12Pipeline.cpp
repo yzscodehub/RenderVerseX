@@ -1695,7 +1695,19 @@ namespace RVX
                 {
                     D3D12_CPU_DESCRIPTOR_HANDLE dst = m_cbvSrvUavHandle.cpuHandle;
                     dst.ptr += static_cast<SIZE_T>(dstIndex + binding.arrayElement) * cbvSrvUavSize;
-                    d3dDevice->CopyDescriptorsSimple(1, dst, srcHandle->cpuHandle, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                    const uint64 bufferSize = dx12Buffer->GetSize();
+                    const uint64 rest = bufferSize - std::min(binding.offset, bufferSize);
+                    const uint64 range = binding.range == RVX_WHOLE_SIZE ? rest : binding.range;
+                    if (binding.offset == 0 && range == bufferSize)
+                    {
+                        d3dDevice->CopyDescriptorsSimple(1, dst, srcHandle->cpuHandle,
+                                                         D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                    }
+                    else if (!dx12Buffer->CreatePartialView(entry->type != RHIBindingType::ShaderResourceBuffer,
+                                                            binding.offset, range, dst))
+                    {
+                        return false;
+                    }
                 }
                 else
                 {
