@@ -65,6 +65,13 @@ class CompareResultsTests(unittest.TestCase):
         self.assertIn("changed", self.problems(before, {"captures": {"room": "ok"}})[0])
         self.assertIn("no longer renders", self.problems(before, {"captures": {"room": "crash"}})[0])
 
+    def test_failures_count_when_there_is_no_baseline(self) -> None:
+        with tempfile.TemporaryDirectory() as folder, \
+                mock.patch.object(rvx, "BASELINE", Path(folder) / "missing"):
+            after = {"tests": {"unit": {"total": 1, "failed": ["a"], "notRun": ["b"]}},
+                     "captures": {"room": "crash", "water": "ok"}}
+            self.assertEqual(rvx.compare(after), ["test fails: a", "capture room: crash"])
+
     def test_capture_that_never_worked_is_not_a_regression(self) -> None:
         self.assertEqual(self.problems({"captures": {"room": "crash"}},
                                        {"captures": {"room": "crash"}}), [])

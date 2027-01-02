@@ -21,7 +21,7 @@ LEGACY_ROOTS = (
     "RHI_DX11", "RHI_DX12", "RHI_Metal", "RHI_OpenGL", "RHI_Vulkan",
     "Runtime", "Scene", "SceneAdapters", "SceneTypes", "Scripting",
     "ShaderCompiler", "ShaderContracts", "ShaderRuntime", "Spatial", "Terrain",
-    "Tools", "UI", "Water", "World",
+    "UI", "Water", "World",
 )
 
 LEGACY_TARGETS = frozenset({

@@ -85,8 +85,17 @@ def run_lane(config: str, lane: str, jobs: int) -> dict:
     return read_junit(report)
 
 
+def discover(config: str) -> None:
+    """Let one CTest process write the test lists. Parallel lanes would write them at once."""
+    listing = subprocess.run(["ctest", "--preset", f"{preset(config)}_unit", "-N"],
+                             cwd=ROOT, capture_output=True, text=True, errors="replace")
+    if listing.returncode:
+        sys.exit(f"test discovery failed:\n{(listing.stderr or listing.stdout).strip()[:1000]}")
+
+
 def test(config: str) -> dict:
     LATEST.mkdir(parents=True, exist_ok=True)
+    discover(config)
     results = {}
     for group in LANE_GROUPS:
         start = time.monotonic()
@@ -194,8 +203,13 @@ def compare(results: dict) -> list[str]:
     """List regressions against the baseline. Known failures are not regressions."""
     path = BASELINE / "result.json"
     if not path.is_file():
+        failures = [f"test fails: {name}" for result in results.get("tests", {}).values()
+                    for name in result["failed"]]
+        failures += [f"capture {name}: {state}" for name, state in results.get("captures", {}).items()
+                     if state != "ok"]
         print("compare: no baseline yet, run 'rvx.py baseline' to accept these results")
-        return []
+        print("".join(f"  {failure}\n" for failure in failures), end="")
+        return failures
     known = json.loads(path.read_text(encoding="utf-8"))
     problems = []
     for lane, result in results.get("tests", {}).items():
@@ -266,7 +280,9 @@ def main() -> int:
     else:
         if not build(options.config, targets):
             return 1
-        results = save(options.config, tests=test(options.config), captures=capture(options.config, []))
+        # Captures come first: they fill the shader cache, and some tests time out without it.
+        captures = capture(options.config, [])
+        results = save(options.config, tests=test(options.config), captures=captures)
     return 1 if compare(results) else 0
 
 
