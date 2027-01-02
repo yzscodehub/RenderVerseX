@@ -242,6 +242,7 @@ namespace RVX
         bool EnsureFrameExposureFallbackBuffer();
         bool EnsureFrameAmbientOcclusionFallbackResources();
         bool EnsureFrameFroxelVolumetricLightingFallbackResources();
+        [[nodiscard]] RHIBufferRef AllocateViewConstantBuffer() const;
         bool UpdateDefaultFrameDescriptorSet();
         RHIDescriptorSetRef CreateFrameDescriptorSet();
         Ref<FrameDescriptorBindingOwners>
