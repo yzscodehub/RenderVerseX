@@ -246,19 +246,18 @@ struct EcsRenderEntityRetirementCoordinator::State
         switch (proof.state)
         {
             case EcsSceneAssetRetirementProofState::Pending:
-            case EcsSceneAssetRetirementProofState::AppliedNotPresented:
+            case EcsSceneAssetRetirementProofState::AwaitingGpu:
                 return false;
             case EcsSceneAssetRetirementProofState::BackendDrained:
-                if (proof.appliedRenderSceneRevision != 0 ||
-                    proof.presentedFrameSequence != 0)
+                if (proof.appliedRenderSceneRevision != 0)
                 {
                     ++diagnostics.retirementQueryFailureCount;
-                    MarkDiagnostic("Terminal backend proof carried a presentation identity.");
+                    MarkDiagnostic("Terminal backend proof carried a scene revision.");
                     return false;
                 }
                 entry.state = EntryState::AwaitingSceneAcknowledgement;
                 return false;
-            case EcsSceneAssetRetirementProofState::Presented:
+            case EcsSceneAssetRetirementProofState::Completed:
                 entry.state = EntryState::AwaitingSceneAcknowledgement;
                 return false;
             case EcsSceneAssetRetirementProofState::NeverPublished:

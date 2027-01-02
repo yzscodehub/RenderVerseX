@@ -4,6 +4,7 @@
 #include "Resources/RenderResourceRegistry.h"
 #include "Resources/RenderRetirementQueue.h"
 #include "Resources/RenderSubmissionTracker.h"
+#include "Resources/SceneRevisionTracker.h"
 #include "RHI/RHICapabilities.h"
 #include "RHI/RHICommandContext.h"
 #include "RHI/RHIDevice.h"
@@ -632,6 +633,31 @@ namespace RVX::Tests
         device.GetFence(2)->Complete(copyPoint.value);
         EXPECT_EQ(tracker.Query(token), GPUCompletionStatus::Completed);
         EXPECT_EQ(tracker.GetLastCompletedValue(GPUQueueDomain::Copy), copyPoint.value);
+    }
+
+    TEST(RenderSubmissionValidation, SceneRevisionWaitsForTheWorkSubmittedBeforeIt)
+    {
+        FakeDevice device(MakeCapabilities(RHIQueueCompletionMode::NativeTimeline,
+                                           {GPUQueueDomain::Graphics, GPUQueueDomain::Compute, GPUQueueDomain::Copy},
+                                           3));
+        RenderSubmissionTracker submissions;
+        ASSERT_TRUE(submissions.Initialize(&device));
+        FakeCommandContext graphics(RHICommandQueueType::Graphics);
+        SceneRevisionTracker revisions;
+
+        EXPECT_EQ(revisions.Update(1, submissions), 1u) << "Nothing was submitted yet";
+        const GPUCompletionPoint first = submissions.Submit(&graphics);
+        EXPECT_EQ(revisions.Update(2, submissions), 1u);
+        const GPUCompletionPoint second = submissions.Submit(&graphics);
+        EXPECT_EQ(revisions.Update(3, submissions), 1u);
+        EXPECT_EQ(revisions.Update(4, submissions), 1u);
+        EXPECT_TRUE(revisions.HasPending());
+
+        device.GetFence(0)->Complete(first.value);
+        EXPECT_EQ(revisions.Update(4, submissions), 2u);
+        device.GetFence(0)->Complete(second.value);
+        EXPECT_EQ(revisions.Update(4, submissions), 4u) << "Revisions without new work share one wait";
+        EXPECT_FALSE(revisions.HasPending());
     }
 
     TEST(RenderSubmissionValidation, TokenWaitRequiresEveryPhysicalDomain)

@@ -393,32 +393,18 @@ void Engine::Shutdown()
     }
     if (!deviceLostBeforeWorldDrain && !m_worlds.empty() && m_ecsRenderComposition)
     {
-        if (const auto* render = GetSubsystem<RenderSubsystem>())
+        // Removing a World needs scene updates to reach Render. Without a surface or
+        // a device there are none, so stop Render and let that retire the rest.
+        const bool deviceLost = m_ecsRenderComposition->IsRenderDeviceLost();
+        if (deviceLost || m_ecsRenderComposition->IsPresentationSurfaceUnavailable())
         {
-            const auto diagnostics = render->GetDiagnosticsSnapshot();
-            const bool presentationWasRejected =
-                diagnostics.lastUnpresentedFrameSequence >
-                diagnostics.lastPresentedFrameSequence;
-            // A failed diagnostic graph may never reach submission. Only the
-            // normal StopRender and confirmed backend drain below can then
-            // retire pending ECS proofs. No Present is synthesized.
-            const bool diagnosticGraphRejected =
-                m_config.renderRuntime.graphicsOnlyForPassDiagnostics &&
-                diagnostics.HasUnsubmittedGraphFailure();
-            const bool deviceLost = m_ecsRenderComposition->IsRenderDeviceLost();
-            if (deviceLost || presentationWasRejected || diagnosticGraphRejected ||
-                m_ecsRenderComposition->IsPresentationSurfaceUnavailable())
+            const bool drained = deviceLost ? m_ecsRenderComposition->TryDrainDeviceLostRender()
+                                            : m_ecsRenderComposition->TryDrainUnavailablePresentation();
+            if (drained)
             {
-                const bool drained = deviceLost
-                    ? m_ecsRenderComposition->TryDrainDeviceLostRender()
-                    : m_ecsRenderComposition->TryDrainUnavailablePresentation();
-                if (drained)
-                {
-                    ShutdownWorlds();
-                }
-                shutdown.render =
-                    m_ecsRenderComposition->GetStats().lastShutdownResult;
+                ShutdownWorlds();
             }
+            shutdown.render = m_ecsRenderComposition->GetStats().lastShutdownResult;
         }
     }
     shutdown.worldCountAfterShutdown = m_worlds.size();

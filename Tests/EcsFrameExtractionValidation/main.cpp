@@ -629,7 +629,6 @@ TEST(EcsFrameExtractionValidation,
     const auto resolution = extractor.ResolveLastPublication(EcsFramePublicationDisposition::Accepted);
     ASSERT_EQ(resolution.bindingCount, 1U);
     EXPECT_EQ(resolution.bindings[0].correlation.value, 815U);
-    EXPECT_EQ(resolution.bindings[0].minimumFrameSequence, 4U);
 }
 
 TEST(EcsFrameExtractionValidation,
@@ -909,7 +908,6 @@ TEST(EcsFrameExtractionValidation,
     ASSERT_EQ(resolution.bindingCount, 1u);
     EXPECT_EQ(resolution.bindings[0].correlation.value, 7001u);
     EXPECT_EQ(resolution.bindings[0].targetSceneRevision, 2u);
-    EXPECT_EQ(resolution.bindings[0].minimumFrameSequence, 2u);
 }
 
 TEST(EcsFrameExtractionValidation,
@@ -1146,7 +1144,9 @@ TEST(EcsFrameExtractionValidation,
         extractor.ResolveLastPublication(
             EcsFramePublicationDisposition::SceneUpdateAcceptedWithoutFrame);
     EXPECT_TRUE(sceneOnly);
-    EXPECT_TRUE(sceneOnly.Empty());
+    ASSERT_EQ(sceneOnly.bindingCount, 1U);
+    EXPECT_EQ(sceneOnly.bindings[0].correlation.value, 701U);
+    EXPECT_EQ(sceneOnly.bindings[0].targetSceneRevision, 2U);
     EXPECT_EQ(extractor.GetAcceptedSceneRevision(), 2U);
     EXPECT_EQ(extractor.GetAcceptedFrameSequence(), 1U);
 
@@ -1166,58 +1166,8 @@ TEST(EcsFrameExtractionValidation,
     const EcsRenderSceneRetirementResolution recovered =
         extractor.ResolveLastPublication(EcsFramePublicationDisposition::Accepted);
     ASSERT_TRUE(recovered);
-    ASSERT_EQ(recovered.bindingCount, 1U);
-    EXPECT_EQ(recovered.bindings[0].correlation.value, 701U);
-    EXPECT_EQ(recovered.bindings[0].targetSceneRevision, 2U);
-    EXPECT_EQ(recovered.bindings[0].minimumFrameSequence, 3U);
+    EXPECT_TRUE(recovered.Empty());
     EXPECT_EQ(extractor.GetAcceptedFrameSequence(), 3U);
-}
-
-TEST(EcsFrameExtractionValidation,
-     SceneOnlyRemovalReappearingBeforePresentationRearmsTheExactBarrier)
-{
-    TestAssetResolver resolver = MakeResolver();
-    EcsFrameExtractor extractor;
-    const ECS::SceneRuntimeId runtime{126};
-    const EcsRenderSceneRetirementMember meshMember{
-        ECS::EntityHandle::Create(11, 1),
-        EcsRenderSceneRetainedMemberType::Mesh};
-
-    ASSERT_TRUE(extractor.Extract(MakeInput(resolver, 1),
-                                  MakeBridgeOutput(runtime, 1))
-                    .IsComplete());
-    ASSERT_TRUE(extractor.ResolveLastPublication(
-        EcsFramePublicationDisposition::Accepted));
-    ASSERT_TRUE(extractor.SubmitRetirementBarrier(
-                    MakeBarrier(runtime, 706, {meshMember}))
-                    .IsAccepted());
-
-    EcsFrozenSceneBridgeOutput removed = MakeBridgeOutput(runtime, 2);
-    RemoveMesh(removed, 101);
-    ASSERT_TRUE(extractor.Extract(MakeInput(resolver, 2), removed).IsComplete());
-    const EcsRenderSceneRetirementResolution sceneOnly =
-        extractor.ResolveLastPublication(
-            EcsFramePublicationDisposition::SceneUpdateAcceptedWithoutFrame);
-    ASSERT_TRUE(sceneOnly.resolvedCandidate);
-    EXPECT_TRUE(sceneOnly.Empty());
-
-    ASSERT_TRUE(extractor.Extract(MakeInput(resolver, 3),
-                                  MakeBridgeOutput(runtime, 3))
-                    .IsComplete());
-    const EcsRenderSceneRetirementResolution reintroduced =
-        extractor.ResolveLastPublication(EcsFramePublicationDisposition::Accepted);
-    EXPECT_TRUE(reintroduced.resolvedCandidate);
-    EXPECT_TRUE(reintroduced.Empty());
-
-    EcsFrozenSceneBridgeOutput removedAgain = MakeBridgeOutput(runtime, 4);
-    RemoveMesh(removedAgain, 101);
-    ASSERT_TRUE(extractor.Extract(MakeInput(resolver, 4), removedAgain).IsComplete());
-    const EcsRenderSceneRetirementResolution released =
-        extractor.ResolveLastPublication(EcsFramePublicationDisposition::Accepted);
-    ASSERT_EQ(released.bindingCount, 1U);
-    EXPECT_EQ(released.bindings[0].correlation.value, 706U);
-    EXPECT_EQ(released.bindings[0].targetSceneRevision, 4U);
-    EXPECT_EQ(released.bindings[0].minimumFrameSequence, 4U);
 }
 
 TEST(EcsFrameExtractionValidation,
@@ -1301,7 +1251,6 @@ TEST(EcsFrameExtractionValidation,
     ASSERT_EQ(resolution.bindingCount, 1U);
     EXPECT_EQ(resolution.bindings[0].correlation.value, 711U);
     EXPECT_EQ(resolution.bindings[0].targetSceneRevision, 2U);
-    EXPECT_EQ(resolution.bindings[0].minimumFrameSequence, 2U);
 }
 
 TEST(EcsFrameExtractionValidation,
@@ -1345,11 +1294,9 @@ TEST(EcsFrameExtractionValidation,
     ASSERT_EQ(result.bindingCount, 1U);
     EXPECT_EQ(result.bindings[0].correlation.value, 712U);
     EXPECT_EQ(result.bindings[0].targetSceneRevision, 3U);
-    EXPECT_EQ(result.bindings[0].minimumFrameSequence, 5U);
 }
 
-TEST(EcsFrameExtractionValidation,
-     SceneOnlySkyboxReplacementRearmsOnReappearanceAndWaitsForAcceptedFrame)
+TEST(EcsFrameExtractionValidation, SceneOnlySkyboxReplacementReleasesItsBarrierWithoutAFrame)
 {
     TestAssetResolver resolver = MakeResolver();
     EcsFrameExtractor extractor;
@@ -1366,34 +1313,22 @@ TEST(EcsFrameExtractionValidation,
     ASSERT_TRUE(extractor.SubmitRetirementBarrier(MakeBarrier(
         runtime, 713, {{first, EcsRenderSceneRetainedMemberType::Skybox}})).IsAccepted());
 
-    for (uint64 sequence : {2u, 4u})
-    {
-        const auto replacement = extract(sequence, second);
-        ASSERT_TRUE(replacement.IsComplete());
-        ASSERT_NE(replacement.sceneUpdate, nullptr);
-        EXPECT_FALSE(replacement.sceneUpdate->fullReset);
-        const auto sceneOnly = extractor.ResolveLastPublication(
-            EcsFramePublicationDisposition::SceneUpdateAcceptedWithoutFrame);
-        ASSERT_TRUE(sceneOnly.resolvedCandidate);
-        EXPECT_TRUE(sceneOnly.Empty());
+    const auto replacement = extract(2, second);
+    ASSERT_TRUE(replacement.IsComplete());
+    ASSERT_NE(replacement.sceneUpdate, nullptr);
+    EXPECT_FALSE(replacement.sceneUpdate->fullReset);
+    const auto sceneOnly =
+        extractor.ResolveLastPublication(EcsFramePublicationDisposition::SceneUpdateAcceptedWithoutFrame);
+    ASSERT_EQ(sceneOnly.bindingCount, 1U);
+    EXPECT_EQ(sceneOnly.bindings[0].correlation.value, 713U);
+    EXPECT_EQ(sceneOnly.bindings[0].targetSceneRevision, 2U);
 
-        const bool reappears = sequence == 2;
-        const auto reset = extract(sequence + 1, reappears ? first : second);
-        ASSERT_TRUE(reset.IsComplete());
-        ASSERT_NE(reset.sceneUpdate, nullptr);
-        EXPECT_TRUE(reset.sceneUpdate->fullReset);
-        const auto result = extractor.ResolveLastPublication(EcsFramePublicationDisposition::Accepted);
-        if (reappears)
-        {
-            EXPECT_TRUE(result.Empty());
-            continue;
-        }
-        ASSERT_EQ(result.bindingCount, 1U);
-        EXPECT_EQ(result.bindings[0].correlation.value, 713U);
-        EXPECT_EQ(result.bindings[0].targetSceneRevision, 4U);
-        EXPECT_EQ(result.bindings[0].minimumFrameSequence, 5U);
-    }
-    ASSERT_TRUE(extract(6, second).IsFrameOnly());
+    const auto reset = extract(3, second);
+    ASSERT_TRUE(reset.IsComplete());
+    ASSERT_NE(reset.sceneUpdate, nullptr);
+    EXPECT_TRUE(reset.sceneUpdate->fullReset);
+    EXPECT_TRUE(extractor.ResolveLastPublication(EcsFramePublicationDisposition::Accepted).Empty());
+    ASSERT_TRUE(extract(4, second).IsFrameOnly());
     EXPECT_TRUE(extractor.ResolveLastPublication(EcsFramePublicationDisposition::Accepted).Empty());
 }
 
@@ -1457,7 +1392,6 @@ TEST(EcsFrameExtractionValidation,
     ASSERT_EQ(resolution.bindingCount, 1U);
     EXPECT_EQ(resolution.bindings[0].correlation.value, 721U);
     EXPECT_EQ(resolution.bindings[0].targetSceneRevision, 2U);
-    EXPECT_EQ(resolution.bindings[0].minimumFrameSequence, 2U);
 }
 
 TEST(EcsFrameExtractionValidation,

@@ -1690,6 +1690,8 @@ namespace RVX
         uint64 lastSubmittedFrameSequence = 0;
         uint64 lastPresentedFrameSequence = 0;
         uint64 lastUnpresentedFrameSequence = 0;
+        /** Newest scene revision whose earlier GPU work has finished. Does not depend on presentation. */
+        uint64 gpuCompletedSceneRevision = 0;
         RenderFrameTransportDiagnostics frameTransport{};
         RenderUploadTransportDiagnostics uploadTransport{};
         RenderReleaseTransportDiagnostics releaseTransport{};

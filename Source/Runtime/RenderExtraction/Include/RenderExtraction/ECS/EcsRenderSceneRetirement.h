@@ -109,18 +109,13 @@ namespace RVX
         [[nodiscard]] bool IsStructurallyValid() const noexcept;
     };
 
-    /** @brief Proof released after both removal and an accepted presentation frame. */
+    /** @brief Released once the scene update that removes every member was accepted. */
     struct EcsRenderSceneRetirementBinding
     {
         EcsRenderSceneRetirementCorrelationId correlation;
         uint64 targetSceneRevision = 0;
-        uint64 minimumFrameSequence = 0;
 
-        [[nodiscard]] bool IsValid() const noexcept
-        {
-            return correlation.IsValid() && targetSceneRevision != 0 &&
-                   minimumFrameSequence != 0;
-        }
+        [[nodiscard]] bool IsValid() const noexcept { return correlation.IsValid() && targetSceneRevision != 0; }
     };
 
     inline constexpr uint32 RVX_ECS_RENDER_SCENE_RETIREMENT_MAX_BINDINGS = 64;

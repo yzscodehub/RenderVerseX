@@ -617,23 +617,20 @@ TEST(EcsRenderRuntimeCompositionValidation,
         effectClock.Tick(*composition, &removed, 0.01f, 2.0f);
     ASSERT_TRUE(removedResult.has_value());
     ASSERT_EQ(removedResult->code, EcsRenderFramePipelineCode::Published);
-    EXPECT_EQ(proof.QueryRetirementProof(begin.token).state,
-              EcsSceneAssetRetirementProofState::AppliedNotPresented);
+    EXPECT_EQ(proof.QueryRetirementProof(begin.token).state, EcsSceneAssetRetirementProofState::AwaitingGpu);
 
-    // Frame 2 can be replaced. Publish frame 3 with the entity still absent
-    // before observing its presentation. Progress alone cannot prove a frame.
+    // Another frame without the entity does not show that the GPU is done.
     services->completedProgress = services->transport.progress;
     FrozenSceneSnapshot successor = MakeSnapshot(runtime, 3, 1, false);
     const auto successorResult = effectClock.Tick(*composition, &successor, 0.01f, 2.5f);
     ASSERT_TRUE(successorResult.has_value());
     ASSERT_EQ(successorResult->code, EcsRenderFramePipelineCode::Published);
     ASSERT_EQ(services->transport.lastHeader.sequence, 3u);
-    EXPECT_EQ(proof.QueryRetirementProof(begin.token).state,
-              EcsSceneAssetRetirementProofState::AppliedNotPresented);
-    services->completedProgress = {.appliedRenderSceneRevision = 3,
-                                   .presentedFrameSequence = 3};
+    EXPECT_EQ(proof.QueryRetirementProof(begin.token).state, EcsSceneAssetRetirementProofState::AwaitingGpu);
+    services->completedProgress = {
+        .appliedRenderSceneRevision = 3, .presentedFrameSequence = 3, .gpuCompletedSceneRevision = 3};
     EXPECT_FALSE(effectClock.Tick(*composition, nullptr, 0.01f, 3.0f).has_value());
-    EXPECT_EQ(proof.QueryRetirementProof(begin.token).presentedFrameSequence, 3u);
+    EXPECT_EQ(proof.QueryRetirementProof(begin.token).state, EcsSceneAssetRetirementProofState::Completed);
     EXPECT_EQ(composition->GetStats().completedProgress.presentedFrameSequence, 3U);
     services->completedProgress = {.appliedRenderSceneRevision = 2,
                                    .presentedFrameSequence = 2};
@@ -649,8 +646,7 @@ TEST(EcsRenderRuntimeCompositionValidation,
     services->completedProgress = {.appliedRenderSceneRevision = 2,
                                    .presentedFrameSequence = 2};
     EXPECT_FALSE(effectClock.Tick(*composition, nullptr, 0.01f, 2.5f).has_value());
-    EXPECT_EQ(proof.QueryRetirementProof(begin.token).state,
-              EcsSceneAssetRetirementProofState::Presented);
+    EXPECT_EQ(proof.QueryRetirementProof(begin.token).state, EcsSceneAssetRetirementProofState::Completed);
     EXPECT_TRUE(composition->HasOutstandingProofs());
 
     ASSERT_TRUE(proof.AcknowledgeRetirementProof(begin.token));
@@ -1042,7 +1038,6 @@ TEST(EcsRenderRuntimeCompositionValidation,
     EXPECT_EQ(proof.QueryRetirementProof(begin.token).state,
               EcsSceneAssetRetirementProofState::BackendDrained);
     EXPECT_EQ(proof.QueryRetirementProof(begin.token).appliedRenderSceneRevision, 0U);
-    EXPECT_EQ(proof.QueryRetirementProof(begin.token).presentedFrameSequence, 0U);
     EXPECT_EQ(composition->GetStats().completedProgress.presentedFrameSequence, 0U);
     EXPECT_TRUE(proof.AcknowledgeRetirementProof(begin.token));
 
@@ -1208,7 +1203,6 @@ TEST(EcsRenderRuntimeCompositionValidation,
     const auto terminal = proof.QueryRetirementProof(begin.token);
     EXPECT_EQ(terminal.state, EcsSceneAssetRetirementProofState::BackendDrained);
     EXPECT_EQ(terminal.appliedRenderSceneRevision, 0u);
-    EXPECT_EQ(terminal.presentedFrameSequence, 0u);
     EXPECT_EQ(composition->GetStats().completedProgress.presentedFrameSequence, 1u);
     EXPECT_FALSE(composition->TryShutdown());
     EXPECT_TRUE(proof.AcknowledgeRetirementProof(begin.token));

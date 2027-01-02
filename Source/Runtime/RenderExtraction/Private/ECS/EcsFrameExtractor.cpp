@@ -1921,10 +1921,8 @@ EcsRenderSceneRetirementResolution EcsFrameExtractor::ResolveLastPublication(
             {
                 if (identityStillRetained(identity))
                 {
-                    // A scene-only removal of one feature is insufficient if
-                    // that exact identity returns before presentation. Other
-                    // feature identities on the same entity retain their own
-                    // independent removal evidence.
+                    // The identity is still there, or it came back while other
+                    // identities of this barrier were not removed yet.
                     identity.removalSceneRevision = 0;
                 }
                 else if (identity.removalSceneRevision == 0 &&
@@ -1937,49 +1935,37 @@ EcsRenderSceneRetirementResolution EcsFrameExtractor::ResolveLastPublication(
 
         m_forceFullReset = !frameAccepted || sceneCheckpointRequested;
 
-        // A scene-only acknowledgement proves removal from RenderScene but not
-        // presentation of the paired frame.  Therefore only an accepted frame
-        // may release satisfied barriers with a frame-sequence proof.
         if (frameAccepted)
-        {
             m_acceptedFrameSequence = m_candidateSequence;
-            size_t writeIndex = 0;
-            for (size_t readIndex = 0;
-                 readIndex < m_pendingRetirementBarriers.size();
-                 ++readIndex)
+
+        // The scene update alone removes an identity. Whether the paired frame
+        // was accepted or reached the screen does not matter.
+        size_t writeIndex = 0;
+        for (size_t readIndex = 0; readIndex < m_pendingRetirementBarriers.size(); ++readIndex)
+        {
+            PendingRetirementBarrier& pending = m_pendingRetirementBarriers[readIndex];
+            const bool allIdentitiesRemoved = std::all_of(pending.identities.begin(), pending.identities.end(),
+                                                          [](const PendingRetirementIdentity& identity)
+                                                          { return identity.removalSceneRevision != 0; });
+            if (allIdentitiesRemoved)
             {
-                PendingRetirementBarrier& pending =
-                    m_pendingRetirementBarriers[readIndex];
-                const bool allIdentitiesRemoved = std::all_of(
-                    pending.identities.begin(), pending.identities.end(),
-                    [](const PendingRetirementIdentity& identity)
-                    { return identity.removalSceneRevision != 0; });
-                if (allIdentitiesRemoved)
+                uint64 latestRemovalSceneRevision = 0;
+                for (const PendingRetirementIdentity& identity : pending.identities)
                 {
-                    uint64 latestRemovalSceneRevision = 0;
-                    for (const PendingRetirementIdentity& identity :
-                         pending.identities)
-                    {
-                        latestRemovalSceneRevision = std::max(
-                            latestRemovalSceneRevision,
-                            identity.removalSceneRevision);
-                    }
-                    EcsRenderSceneRetirementBinding& binding =
-                        resolution.bindings[resolution.bindingCount++];
-                    binding.correlation = pending.correlation;
-                    binding.targetSceneRevision = latestRemovalSceneRevision;
-                    binding.minimumFrameSequence = m_candidateSequence;
-                    continue;
+                    latestRemovalSceneRevision = std::max(latestRemovalSceneRevision, identity.removalSceneRevision);
                 }
-                if (writeIndex != readIndex)
-                {
-                    m_pendingRetirementBarriers[writeIndex] =
-                        std::move(m_pendingRetirementBarriers[readIndex]);
-                }
-                ++writeIndex;
+                EcsRenderSceneRetirementBinding& binding = resolution.bindings[resolution.bindingCount++];
+                binding.correlation = pending.correlation;
+                binding.targetSceneRevision = latestRemovalSceneRevision;
+                continue;
             }
-            m_pendingRetirementBarriers.resize(writeIndex);
+            if (writeIndex != readIndex)
+            {
+                m_pendingRetirementBarriers[writeIndex] = std::move(m_pendingRetirementBarriers[readIndex]);
+            }
+            ++writeIndex;
         }
+        m_pendingRetirementBarriers.resize(writeIndex);
 
         m_acceptedScene = std::move(m_candidateScene);
         m_acceptedSceneRuntimeId = m_candidateSceneRuntimeId;

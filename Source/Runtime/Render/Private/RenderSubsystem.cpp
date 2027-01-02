@@ -19,6 +19,7 @@
 #include "Resources/RenderSubmissionTracker.h"
 #include "Resources/RenderUploadAdmission.h"
 #include "Resources/RenderUploadProcessor.h"
+#include "Resources/SceneRevisionTracker.h"
 #include "Runtime/DedicatedRenderExecutor.h"
 #include "Runtime/RenderThreadPlatform.h"
 #include "Runtime/RenderThreadRuntime.h"
@@ -683,34 +684,28 @@ namespace
             static_cast<void>(m_retirementQueue.Poll());
         }
 
+        [[nodiscard]] uint64 ResolveGpuCompletedSceneRevision(uint64 appliedRevision) override
+        {
+            const auto* const submissions =
+                m_context ? RenderContextInternalAccess::GetSubmissionTracker(*m_context) : nullptr;
+            return submissions ? m_sceneRevisions.Update(appliedRevision, *submissions)
+                               : m_sceneRevisions.GetCompleted();
+        }
+
         [[nodiscard]] bool HasPendingCompletionWork() const noexcept override
         {
-            return m_uploadProcessor.HasPendingCompletionWork() ||
-                   (m_workBudget && m_sceneRenderer && m_sceneRenderer->HasPendingGPUSceneBudgetCompletion()) ||
-                   m_retirementQueue.GetDiagnostics().entryCount != 0U ||
-                   (m_sceneRenderer != nullptr &&
-                    m_sceneRenderer
-                        ->HasPendingGPUSceneCullingQualificationCompletion()) ||
-                   (m_sceneRenderer != nullptr &&
-                    m_sceneRenderer
-                        ->HasPendingDirectOpaqueRasterReadbackQualificationCompletion()) ||
-                   (m_sceneRenderer != nullptr &&
-                    m_sceneRenderer->HasPendingQualificationCaptureCompletion()) ||
-                   (m_sceneRenderer != nullptr &&
-                    m_sceneRenderer
-                        ->HasPendingRenderQualityPerformanceCompletion()) ||
-                   (m_sceneRenderer != nullptr &&
-                    m_sceneRenderer
-                        ->HasPendingExposureQualificationCompletion()) ||
-                   (m_sceneRenderer != nullptr &&
-                    m_sceneRenderer
-                        ->HasPendingAmbientOcclusionQualificationCompletion()) ||
-                   (m_sceneRenderer != nullptr &&
-                    m_sceneRenderer
-                        ->HasPendingToonOutlineQualificationCompletion()) ||
-                   (m_sceneRenderer != nullptr &&
-                    m_sceneRenderer
-                        ->HasPendingHiZReflectionQualificationCompletion());
+            return m_uploadProcessor.HasPendingCompletionWork() || m_sceneRevisions.HasPending() ||
+                m_retirementQueue.GetDiagnostics().entryCount != 0U ||
+                (m_sceneRenderer != nullptr &&
+                 ((m_workBudget && m_sceneRenderer->HasPendingGPUSceneBudgetCompletion()) ||
+                  m_sceneRenderer->HasPendingGPUSceneCullingQualificationCompletion() ||
+                  m_sceneRenderer->HasPendingDirectOpaqueRasterReadbackQualificationCompletion() ||
+                  m_sceneRenderer->HasPendingQualificationCaptureCompletion() ||
+                  m_sceneRenderer->HasPendingRenderQualityPerformanceCompletion() ||
+                  m_sceneRenderer->HasPendingExposureQualificationCompletion() ||
+                  m_sceneRenderer->HasPendingAmbientOcclusionQualificationCompletion() ||
+                  m_sceneRenderer->HasPendingToonOutlineQualificationCompletion() ||
+                  m_sceneRenderer->HasPendingHiZReflectionQualificationCompletion()));
         }
 
         void PopulateDiagnostics(
@@ -2702,6 +2697,7 @@ namespace
         uint64 m_deferredUploads = 0;
         std::unique_ptr<SceneRenderer> m_sceneRenderer;
         RenderRetirementQueue m_retirementQueue;
+        SceneRevisionTracker m_sceneRevisions;
         RenderResourceRegistry m_resourceRegistry;
         RenderUploadProcessor m_uploadProcessor;
         RenderFrameCaptureResult m_lastCaptureResult{};

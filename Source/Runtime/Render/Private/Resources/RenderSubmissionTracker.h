@@ -18,6 +18,8 @@ namespace RVX
     {
         std::array<GPUCompletionPoint, 3> points{};
         uint8 count = 0;
+
+        bool operator==(const GPUCompletionToken&) const = default;
     };
 
     enum class GPUCompletionStatus : uint8

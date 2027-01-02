@@ -51,8 +51,8 @@
 
 | 编号 | 内容 | 状态 |
 | --- | --- | --- |
-| 4.1 | 删除认证流程，以及已被新场景替换的五个旧样例：`lighting-shadows`、`pbr-materials`、`gpu-driven`、`interior-rendering`、`post-processing` | 进行中 |
-| 4.2 | 销毁 World 只等待 GPU 完成，不等待画面呈现。现在窗口被完全遮住时会卡住，影响每次检查 | 未开始 |
+| 4.1 | 删除认证流程，以及已被新场景替换的五个旧样例：`lighting-shadows`、`pbr-materials`、`gpu-driven`、`interior-rendering`、`post-processing` | 已完成 |
+| 4.2 | 窗口被遮住或屏幕关闭时照常渲染。销毁 World 只等待 GPU 完成，不等待画面呈现 | 已完成 |
 | 4.3 | 移出 DX11、OpenGL 和 Metal | 未开始 |
 | 4.4 | 移出音频、脚本、UI、地形、AI、网络和编辑器 | 未开始 |
 | 4.5 | 角色场景，替换旧的 `animation-character` 和 `temporal-aa`，这样物理不再有样例依赖 | 未开始 |

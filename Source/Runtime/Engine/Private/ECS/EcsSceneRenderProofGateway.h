@@ -26,8 +26,11 @@ namespace RVX
      */
     struct EcsSceneRenderPublicationProgress
     {
+        /** Scene revision of the newest presented frame. */
         uint64 appliedRenderSceneRevision = 0;
         uint64 presentedFrameSequence = 0;
+        /** Scene revision whose earlier GPU work has finished, presented or not. */
+        uint64 gpuCompletedSceneRevision = 0;
         bool deviceLost = false;
     };
 
@@ -148,7 +151,6 @@ namespace RVX
         {
             RenderedMember member;
             uint64 renderSceneRevision = 0;
-            uint64 carryingFrameSequence = 0;
         };
 
         struct RetirementEntry
@@ -160,10 +162,8 @@ namespace RVX
             ResourceSceneAdapters::EcsSceneAssetRetirementProofState state =
                 ResourceSceneAdapters::EcsSceneAssetRetirementProofState::Pending;
             uint64 appliedRenderSceneRevision = 0;
-            uint64 requiredPresentedFrameSequence = 0;
             bool awaitingExtractorBarrier = false;
             std::vector<RenderedMember> barrierMembers;
-            std::vector<RenderedMember> awaitingUnpresentedRemovals;
             std::string diagnostic;
         };
 
@@ -189,8 +189,7 @@ namespace RVX
             const EcsSceneRenderPublicationProgress& progress) const noexcept;
         void ApplyProgress(EcsSceneRenderPublicationProgress progress) noexcept;
         void UpdateMembershipHistory(const Candidate& candidate,
-                                     std::span<const MemberIdentity> observedIdentities,
-                                     bool frameAccepted) noexcept;
+                                     std::span<const MemberIdentity> observedIdentities) noexcept;
         void RecordReliableCandidate(Candidate&& candidate,
                                      std::span<const MemberIdentity> observedIdentities,
                                      bool frameAccepted) noexcept;
@@ -218,7 +217,6 @@ namespace RVX
         // sorted key set has filled and can no longer grow or reorder.
         std::vector<uint8> m_incompleteEntityHistory;
         std::vector<RemovalEvidence> m_removalEvidence;
-        std::vector<RenderedMember> m_unpresentedRemovals;
         std::vector<Candidate> m_presentedCandidates;
         std::vector<RetirementEntry> m_retirements;
         EcsSceneRenderPublicationProgress m_progress;

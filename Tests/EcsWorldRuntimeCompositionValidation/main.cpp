@@ -53,6 +53,7 @@ namespace
             receipt.completedProgress = {
                 .appliedRenderSceneRevision = candidate.targetRenderSceneRevision,
                 .presentedFrameSequence = presentsFrames ? candidate.frameSequence : 0,
+                .gpuCompletedSceneRevision = presentsFrames ? candidate.targetRenderSceneRevision : 0,
             };
             return receipt;
         }
