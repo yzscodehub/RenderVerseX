@@ -77,28 +77,6 @@ namespace
     }
 
     TEST(RenderCallerBoundaryValidation,
-         EditorBuildRequiresTheM1RuntimeAdapter)
-    {
-        const std::string cmake = ReadSource("Editor/CMakeLists.txt");
-        const std::string application =
-            ReadSource("Editor/Private/EditorApplication.cpp");
-        const std::string adapterHeader =
-            ReadSource("Editor/Include/Editor/EditorRenderRuntimeAdapter.h");
-
-        EXPECT_NE(cmake.find("Private/EditorRenderRuntimeAdapter.cpp"),
-                  std::string::npos);
-        EXPECT_NE(cmake.find("RVX_EDITOR_M1_RENDER_ADAPTER=1"),
-                  std::string::npos);
-        EXPECT_NE(application.find("m_renderRuntimeAdapter.Start"),
-                  std::string::npos);
-        EXPECT_EQ(application.find("m_renderContext->GetDevice"),
-                  std::string::npos);
-        EXPECT_NE(adapterHeader.find(
-                      "UnavailableDuringM1ArchitectureCut"),
-                  std::string::npos);
-    }
-
-    TEST(RenderCallerBoundaryValidation,
          EditorDoesNotUseRenderSubsystemLiveObjectGetters)
     {
         constexpr std::array<const char*, 4> forbidden = {

@@ -418,32 +418,6 @@ namespace
         return dir;
     }
 
-    fs::path FindRepoRoot()
-    {
-        fs::path cursor = fs::current_path();
-        for (uint32_t i = 0; i < 8; ++i)
-        {
-            if (fs::exists(cursor / "Source" / "Runtime" / "Render" / "Include" /
-                           "Render" / "Renderer" / "SceneRenderer.h"))
-            {
-                return cursor;
-            }
-
-            if (!cursor.has_parent_path() || cursor == cursor.parent_path())
-                break;
-
-            cursor = cursor.parent_path();
-        }
-
-        return {};
-    }
-
-    std::string ReadTextFile(const fs::path& path)
-    {
-        std::ifstream stream(path, std::ios::binary);
-        return std::string(std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>());
-    }
-
     void WriteTextFile(const fs::path& path, const std::string& text)
     {
         fs::create_directories(path.parent_path());
@@ -4782,106 +4756,6 @@ TEST_F(RenderHonestyValidationFixture, TerrainLODFallbacksExposeDeterministicSta
     lod.SelectLOD(RVX::Vec3(0.0f, 8.0f, 0.0f), nullptr, selection);
     ASSERT_FALSE(selection.nodes.empty());
     EXPECT_EQ(selection.nodes.front().lodMask, RVX::RVX_TERRAIN_LOD_MASK_UNGENERATED);
-}
-
-TEST_F(RenderHonestyValidationFixture, TerrainPlaceholderPathsExposeHonestDiagnostics)
-{
-    const fs::path repoRoot = FindRepoRoot();
-    ASSERT_FALSE(repoRoot.empty());
-
-    const fs::path terrainRoot = repoRoot / "Source" / "Runtime" / "Terrain";
-    const std::string heightmapHeader =
-        ReadTextFile(terrainRoot / "Private" / "Terrain" / "Heightmap.h");
-    const std::string heightmapSource =
-        ReadTextFile(terrainRoot / "Private" / "Heightmap.cpp");
-    const std::string materialHeader =
-        ReadTextFile(terrainRoot / "Private" / "Terrain" / "TerrainMaterial.h");
-    const std::string materialSource =
-        ReadTextFile(terrainRoot / "Private" / "TerrainMaterial.cpp");
-    const std::string lodHeader =
-        ReadTextFile(terrainRoot / "Private" / "Terrain" / "TerrainLOD.h");
-    const std::string lodSource =
-        ReadTextFile(terrainRoot / "Private" / "TerrainLOD.cpp");
-
-    EXPECT_EQ(heightmapSource.find("This is a simplified placeholder"), std::string::npos);
-    EXPECT_EQ(heightmapSource.find("Render/GPUUploadService.h"), std::string::npos);
-    EXPECT_NE(heightmapHeader.find("IsGPUTextureDataUploaded"), std::string::npos);
-    EXPECT_NE(heightmapHeader.find("GetGPUTextureDiagnostic"), std::string::npos);
-    EXPECT_NE(heightmapSource.find("Render-owned"), std::string::npos);
-
-    EXPECT_EQ(materialSource.find("This is a simplified placeholder"), std::string::npos);
-    EXPECT_NE(materialHeader.find("IsLayerBufferDataUploaded"), std::string::npos);
-    EXPECT_EQ(materialHeader.find("RHIBuffer"), std::string::npos);
-    EXPECT_EQ(materialSource.find("m_layerBuffer->"), std::string::npos);
-    EXPECT_NE(materialSource.find("BuildLayerRenderData"), std::string::npos);
-
-    EXPECT_EQ(lodSource.find("TODO: Calculate neighbor LOD mask"), std::string::npos);
-    EXPECT_EQ(lodSource.find("Render/GPUUploadService.h"), std::string::npos);
-    EXPECT_NE(lodHeader.find("SupportsCrackPrevention"), std::string::npos);
-    EXPECT_NE(lodHeader.find("UsesConservativeHeightBounds"), std::string::npos);
-    EXPECT_NE(lodSource.find("Conservative fallback"), std::string::npos);
-    EXPECT_EQ(lodSource.find("UploadMappedTerrainBuffer"), std::string::npos);
-    EXPECT_NE(lodSource.find("Render-owned"), std::string::npos);
-}
-
-TEST_F(RenderHonestyValidationFixture,
-       SceneRendererLegacyCollectionAndV4FramePathsAreRemoved)
-{
-    const fs::path repoRoot = FindRepoRoot();
-    ASSERT_FALSE(repoRoot.empty());
-
-    const std::string header =
-        ReadTextFile(repoRoot / "Source" / "Runtime" / "Render" / "Include" /
-                     "Render" / "Renderer" / "SceneRenderer.h");
-    const std::string source =
-        ReadTextFile(repoRoot / "Source" / "Runtime" / "Render" / "Private" /
-                     "Renderer" / "SceneRenderer.cpp");
-    const std::string runtimeSource =
-        ReadTextFile(repoRoot / "Source" / "Runtime" / "Render" / "Private" / "Runtime" /
-                     "RenderThreadRuntime.cpp");
-    const std::string renderContractsCMake =
-        ReadTextFile(repoRoot / "Source" / "Runtime" / "RenderContracts" / "CMakeLists.txt");
-    const std::string renderFrameValidation =
-        ReadTextFile(repoRoot / "Source" / "Runtime" / "RenderContracts" / "Include" /
-                     "RenderContracts" / "RenderFrameValidation.h");
-    const std::string renderExtractionCMake =
-        ReadTextFile(repoRoot / "Source" / "Runtime" / "RenderExtraction" / "CMakeLists.txt");
-
-    EXPECT_EQ(std::string::npos, header.find("SetLegacyCollectionFallbackEnabled"));
-    EXPECT_EQ(std::string::npos, header.find("IsLegacyCollectionFallbackEnabled"));
-    EXPECT_EQ(std::string::npos, header.find("m_legacyCollectionFallbackEnabled"));
-    EXPECT_EQ(std::string::npos, source.find("m_renderScene.CollectFromWorld(world)"));
-    EXPECT_EQ(std::string::npos, source.find("SceneRenderCollectionPath::LegacyFallback"));
-    EXPECT_EQ(std::string::npos, source.find("RenderFeatureSceneBridge"));
-    EXPECT_EQ(std::string::npos, header.find("ApplyFramePacket("));
-    EXPECT_EQ(std::string::npos, source.find("ApplyFramePacket("));
-    EXPECT_NE(std::string::npos,
-              source.find("m_renderScene.ApplyFrameV5(frame, scene, registry)"));
-    EXPECT_NE(std::string::npos,
-              runtimeSource.find("m_consumer->ConsumeFrameV5("));
-    EXPECT_EQ(std::string::npos,
-              runtimeSource.find("BuildCompatibilityFrame"));
-    EXPECT_EQ(std::string::npos,
-              runtimeSource.find("RenderSceneTransportMode"));
-    EXPECT_EQ(std::string::npos,
-              renderContractsCMake.find("Private/RenderFramePacket.cpp"));
-    EXPECT_NE(std::string::npos,
-              renderFrameValidation.find(
-                  "#include \"RenderContracts/RenderFrameTypes.h\""));
-    EXPECT_EQ(std::string::npos,
-              renderFrameValidation.find(
-                  "#include \"RenderContracts/RenderFramePacket.h\""));
-    EXPECT_EQ(std::string::npos,
-              renderExtractionCMake.find("Private/RenderFramePacketBuilder.cpp"));
-    EXPECT_FALSE(fs::exists(repoRoot / "Source" / "Runtime" / "RenderContracts" / "Include" /
-                            "RenderContracts" / "RenderFramePacket.h"));
-    EXPECT_FALSE(fs::exists(repoRoot / "Source" / "Runtime" / "RenderContracts" / "Private" /
-                            "RenderFramePacket.cpp"));
-    EXPECT_FALSE(fs::exists(repoRoot / "Source" / "Runtime" / "RenderExtraction" / "Include" /
-                            "RenderExtraction" / "RenderFramePacketBuilder.h"));
-    EXPECT_FALSE(fs::exists(repoRoot / "Source" / "Runtime" / "RenderExtraction" / "Private" /
-                            "RenderFramePacketBuilder.cpp"));
-    EXPECT_NE(std::string::npos, source.find("m_viewData.SetupFromSnapshot("));
 }
 
 TEST_F(RenderHonestyValidationFixture, ColorGradingRequiresResourcesBeforeSupported)

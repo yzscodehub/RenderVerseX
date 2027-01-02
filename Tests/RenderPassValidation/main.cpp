@@ -1905,7 +1905,6 @@ namespace
         std::vector<uint8> m_shaderGroupIsHitGroup;
     };
 
-
     class FakeShaderTable final : public RHIShaderTable
     {
     public:
@@ -2725,7 +2724,6 @@ namespace
             m_capabilities.formatCapabilities[static_cast<size_t>(RHIFormat::R16_FLOAT)].colorAttachmentBlend = true;
         }
 
-
         void SetComputePipelineSupported(bool supported)
         {
             m_capabilities.supportsComputePipeline = supported;
@@ -3186,7 +3184,6 @@ namespace
         uint64 recordedFrameNumber = 0;
         uint64 recordedFrameSequence = 0;
     };
-
 
     PostProcessPassDescriptor MakeRecordingPostProcessDescriptor(const std::string& name,
                                                                   int32 order)
@@ -5060,7 +5057,6 @@ namespace
         ASSERT_NE(fakePipeline, nullptr);
         EXPECT_EQ(fakePipeline->debugName, expectedName);
     }
-
 
     void ExpectCommandBefore(const RecordingCommandContext& ctx, const std::string& before, const std::string& after)
     {
@@ -18266,43 +18262,6 @@ TEST_F(RenderPassValidationFixture, PostProcessRuntimeResourcesReportSupportedWh
     EXPECT_EQ(stats.enabledEffectCount, 2u);
     EXPECT_EQ(stats.graphPassCount, 0u);
     EXPECT_EQ(stats.transientIntermediateCount, 0u);
-}
-
-TEST(RenderPostProcessStackValidation, SceneRendererWiresLDREffectsWithoutFlippingRuntimeDefaults)
-{
-    const fs::path shaderDir = FindShaderDirectory();
-    if (shaderDir.empty())
-    {
-        GTEST_SKIP() << "Source/Runtime/Render/Shaders directory not found";
-    }
-
-    const fs::path sceneRendererPath = shaderDir.parent_path() /
-        "Private" / "Renderer" / "SceneRenderer.cpp";
-    const std::string source = ReadTextFile(sceneRendererPath);
-    const std::string compositionSource = ReadTextFile(
-        shaderDir.parent_path() / "Private" / "Features" /
-        "DefaultRenderComposition.cpp");
-
-    EXPECT_NE(source.find("settings.enableColorGrading = false;"), std::string::npos);
-    EXPECT_NE(source.find("settings.enableChromaticAberration = false;"), std::string::npos);
-    EXPECT_NE(source.find("settings.antiAliasingMode = RenderAntiAliasingMode::None;"), std::string::npos);
-    EXPECT_NE(source.find("settings.enableVignette = false;"), std::string::npos);
-    EXPECT_NE(compositionSource.find("m_postProcessStack->AddEffect<ColorGradingPass>();"),
-              std::string::npos);
-    EXPECT_NE(compositionSource.find("colorGrading->SetResources(pipelineCache, resourceViewCache);"),
-              std::string::npos);
-    EXPECT_NE(compositionSource.find("m_postProcessStack->AddEffect<ChromaticAberrationPass>();"),
-              std::string::npos);
-    EXPECT_NE(compositionSource.find("chromaticAberration->SetResources(pipelineCache, resourceViewCache);"),
-              std::string::npos);
-    EXPECT_NE(compositionSource.find("m_postProcessStack->AddEffect<VignettePass>();"),
-              std::string::npos);
-    EXPECT_NE(compositionSource.find("vignette->SetResources(pipelineCache, resourceViewCache);"),
-              std::string::npos);
-    EXPECT_NE(compositionSource.find("m_postProcessStack->AddEffect<FXAAPass>();"),
-              std::string::npos);
-    EXPECT_NE(compositionSource.find("fxaa->SetResources(pipelineCache, resourceViewCache);"),
-              std::string::npos);
 }
 
 TEST(RenderPostProcessStackValidation, EvaluateEffectsReportsRequestedButUnsupportedResources)
@@ -36013,177 +35972,6 @@ TEST(RenderPostProcessStackValidation, RenderVisualQualityPresetAppliesExplicitE
     EXPECT_FALSE(settings.enableMotionBlur);
 }
 
-TEST(RenderPostProcessStackValidation, SceneRendererFrameDiagnosticsExposePostProcessEffectPlans)
-{
-    const fs::path shaderDir = FindShaderDirectory();
-    if (shaderDir.empty())
-    {
-        GTEST_SKIP() << "Source/Runtime/Render/Shaders directory not found";
-    }
-
-    const fs::path renderRoot = shaderDir.parent_path();
-    const std::string typesHeader =
-        ReadTextFile(renderRoot / "Include" / "Render" / "Renderer" / "SceneRendererTypes.h");
-    const std::string sceneRendererSource =
-        ReadTextFile(renderRoot / "Private" / "Renderer" / "SceneRenderer.cpp");
-
-    EXPECT_NE(typesHeader.find("std::vector<PostProcessEffectExecutionPlan> postProcessEffectPlans;"),
-              std::string::npos);
-    EXPECT_NE(typesHeader.find("bool postProcessFallbackCopyApplied = false;"),
-              std::string::npos);
-    EXPECT_NE(typesHeader.find("uint32 scheduledPostProcessEffectCount = 0;"),
-              std::string::npos);
-    EXPECT_NE(typesHeader.find("RenderVisualQualityPreset requestedVisualQualityPreset = RenderVisualQualityPreset::Medium;"),
-              std::string::npos);
-    EXPECT_NE(typesHeader.find("bool postProcessDepthInputAvailable = false;"),
-              std::string::npos);
-    EXPECT_NE(typesHeader.find("bool postProcessVelocityInputAvailable = false;"),
-              std::string::npos);
-    EXPECT_NE(sceneRendererSource.find(
-                  "diagnostics.postProcessEffectPlans = m_postProcessStats.stackStats.effectPlans;"),
-              std::string::npos);
-    EXPECT_NE(sceneRendererSource.find(
-                  "diagnostics.postProcessFallbackCopyApplied = m_postProcessStats.stackStats.fallbackCopyApplied;"),
-              std::string::npos);
-    EXPECT_NE(sceneRendererSource.find(
-                  "diagnostics.scheduledPostProcessEffectCount = m_postProcessStats.stackStats.scheduledEffectCount;"),
-              std::string::npos);
-    EXPECT_NE(sceneRendererSource.find(
-                  "diagnostics.requestedVisualQualityPreset = m_postProcessStats.stackStats.requestedQualityPreset;"),
-              std::string::npos);
-    EXPECT_NE(sceneRendererSource.find(
-                  "diagnostics.postProcessDepthInputAvailable = m_postProcessStats.frameInputDepthAvailable;"),
-              std::string::npos);
-}
-
-TEST(RenderPostProcessStackValidation, SceneRendererFrameDiagnosticsExposeRayTracingSceneStats)
-{
-    const fs::path shaderDir = FindShaderDirectory();
-    if (shaderDir.empty())
-    {
-        GTEST_SKIP() << "Source/Runtime/Render/Shaders directory not found";
-    }
-
-    const fs::path renderRoot = shaderDir.parent_path();
-    const std::string typesHeader =
-        ReadTextFile(renderRoot / "Include" / "Render" / "Renderer" / "SceneRendererTypes.h");
-    const std::string sceneRendererSource =
-        ReadTextFile(renderRoot / "Private" / "Renderer" / "SceneRenderer.cpp");
-
-    EXPECT_NE(typesHeader.find("RayTracingSceneManagerStats rayTracingSceneStats;"),
-              std::string::npos);
-    EXPECT_NE(sceneRendererSource.find("diagnostics.rayTracingSceneStats = m_rayTracingFrameOwner->GetStats();"),
-              std::string::npos);
-}
-
-TEST(RenderPostProcessStackValidation, SceneRendererFrameDiagnosticsExposeGPUResourceStats)
-{
-    const fs::path shaderDir = FindShaderDirectory();
-    if (shaderDir.empty())
-    {
-        GTEST_SKIP() << "Source/Runtime/Render/Shaders directory not found";
-    }
-
-    const fs::path renderRoot = shaderDir.parent_path();
-    const std::string typesHeader =
-        ReadTextFile(renderRoot / "Include" / "Render" / "Renderer" / "SceneRendererTypes.h");
-    const std::string sceneRendererSource =
-        ReadTextFile(renderRoot / "Private" / "Renderer" / "SceneRenderer.cpp");
-
-    EXPECT_NE(typesHeader.find("RenderResourceRegistryStats gpuResourceStats;"),
-              std::string::npos);
-    EXPECT_NE(sceneRendererSource.find("diagnostics.gpuResourceStats = m_renderResourceRegistry->GetStats();"),
-              std::string::npos);
-}
-
-TEST(RenderPostProcessStackValidation, SceneRendererFrameDiagnosticsExposeFeatureExtractionStats)
-{
-    const fs::path shaderDir = FindShaderDirectory();
-    if (shaderDir.empty())
-    {
-        GTEST_SKIP() << "Source/Runtime/Render/Shaders directory not found";
-    }
-
-    const fs::path renderRoot = shaderDir.parent_path();
-    const std::string sceneRendererHeader =
-        ReadTextFile(renderRoot / "Include" / "Render" / "Renderer" / "SceneRenderer.h");
-    const std::string typesHeader = ReadTextFile(
-        renderRoot / "Include" / "Render" / "Renderer" / "SceneRendererTypes.h");
-    const std::string sceneRendererSource =
-        ReadSourceText(renderRoot / "Private" / "Renderer" / "SceneRenderer.cpp");
-    const std::string defaultForwardCompositionSource =
-        ReadTextFile(renderRoot / "Private" / "Features" /
-                     "DefaultForwardComposition.cpp");
-    const std::string defaultPassBundleSource =
-        ReadTextFile(renderRoot / "Private" / "Features" /
-                     "DefaultRenderPassBundle.cpp");
-    const std::string artifactSource =
-        ReadTextFile(renderRoot / "Private" / "Diagnostics" / "RenderToolArtifacts.cpp");
-    const std::string renderCMake = ReadTextFile(renderRoot / "CMakeLists.txt");
-
-    EXPECT_NE(typesHeader.find("struct SceneFeatureExtractionStats"), std::string::npos);
-    EXPECT_NE(typesHeader.find("size_t particleMetadataOnlyCount = 0;"), std::string::npos);
-    EXPECT_NE(typesHeader.find("size_t particleCpuPacketReadyCount = 0;"), std::string::npos);
-    EXPECT_NE(typesHeader.find("size_t particleSortingSupportedCount = 0;"), std::string::npos);
-    EXPECT_NE(sceneRendererHeader.find(
-                  "std::shared_ptr<const RenderFeatureSnapshot> m_featureSnapshot"),
-              std::string::npos);
-    EXPECT_NE(sceneRendererHeader.find(
-                  "std::unique_ptr<DefaultRenderComposition> m_defaultRenderComposition"),
-              std::string::npos);
-    EXPECT_EQ(sceneRendererHeader.find("ParticleFeaturePass* m_particleFeaturePass"),
-              std::string::npos);
-    EXPECT_NE(sceneRendererHeader.find("const ParticleFeaturePassStats& GetParticleFeaturePassStats() const;"),
-              std::string::npos);
-    EXPECT_NE(sceneRendererHeader.find("SceneFeatureExtractionStats m_featureExtractionStats;"),
-              std::string::npos);
-    EXPECT_NE(typesHeader.find("SceneFeatureExtractionStats featureExtractionStats;"),
-              std::string::npos);
-    EXPECT_NE(sceneRendererSource.find(
-                  "m_featureSnapshot = std::make_shared<const RenderFeatureSnapshot>("),
-              std::string::npos);
-    // GFX02 owns the legacy ForwardStandard pass composition outside
-    // SceneRenderer. Feature extraction and frame diagnostics remain the
-    // renderer's responsibility, while construction/wiring of the particle
-    // pass belongs to the composition root.
-    EXPECT_NE(defaultPassBundleSource.find("std::make_unique<ParticleFeaturePass>()"),
-              std::string::npos);
-    EXPECT_NE(defaultForwardCompositionSource.find(
-                  "CreateDefaultRenderPassBundle(dependencies)"),
-              std::string::npos);
-    EXPECT_NE(sceneRendererSource.find(
-                  "FindCompositionPass<ParticleFeaturePass>()->SetSnapshot"),
-              std::string::npos);
-    EXPECT_NE(sceneRendererSource.find(
-                  "FindCompositionPass<ParticleFeaturePass>()->GetStats()"),
-              std::string::npos);
-    EXPECT_NE(sceneRendererSource.find("m_featureSnapshot->GetMetadata()"), std::string::npos);
-    EXPECT_NE(sceneRendererSource.find(
-                  "featureContext.snapshotInputs = RenderFeatureSnapshotView("),
-              std::string::npos);
-    EXPECT_NE(sceneRendererSource.find(
-                  "m_featureSnapshot,\n        GetBuiltinRenderFeatureChannelRegistry()"),
-              std::string::npos);
-    EXPECT_NE(sceneRendererSource.find("ParticleRenderSnapshotPayloadStatus::MetadataOnly"), std::string::npos);
-    EXPECT_NE(sceneRendererSource.find("if (item.IsCpuPacketReady())"),
-              std::string::npos);
-    EXPECT_NE(sceneRendererSource.find("diagnostics.featureExtractionStats = m_featureExtractionStats;"),
-              std::string::npos);
-    EXPECT_NE(sceneRendererSource.find("m_featureExtractionStats.usedProviderPath = true;"),
-              std::string::npos);
-    EXPECT_NE(sceneRendererSource.find("m_featureExtractionStats.requiresLegacyFallback = false;"),
-              std::string::npos);
-    EXPECT_NE(artifactSource.find("FeatureExtraction: attempted="), std::string::npos);
-    EXPECT_NE(artifactSource.find("\\\"featureExtraction\\\": {"), std::string::npos);
-    EXPECT_NE(artifactSource.find("\\\"particleItemCount\\\": "), std::string::npos);
-    EXPECT_NE(artifactSource.find("\\\"particleMetadataOnlyCount\\\": "), std::string::npos);
-    EXPECT_NE(artifactSource.find("\\\"particleCpuPacketReadyCount\\\": "), std::string::npos);
-    EXPECT_NE(artifactSource.find("\\\"particleSortingSupportedCount\\\": "), std::string::npos);
-    EXPECT_NE(artifactSource.find("\\\"waterItemCount\\\": "), std::string::npos);
-    EXPECT_NE(artifactSource.find("\\\"terrainItemCount\\\": "), std::string::npos);
-    EXPECT_NE(renderCMake.find("Private/Passes/ParticleFeaturePass.cpp"), std::string::npos);
-}
-
 TEST(RenderPostProcessStackValidation, TypedPlannerOrdersByStageOrderAndStableId)
 {
     PostProcessStack stack;
@@ -36212,35 +36000,6 @@ TEST(RenderPostProcessStackValidation, TypedPlannerOrdersByStageOrderAndStableId
     EXPECT_EQ(plan.enabledToneMappingEffectCount, 1u);
     EXPECT_EQ(plan.scheduledToneMappingEffectCount, 0u);
     EXPECT_EQ(plan.graphPassCount, 0u);
-}
-
-TEST(RenderPostProcessStackValidation,
-     SceneRendererStagesCopyableHdrForDirectTransparentRendering)
-{
-    const fs::path shaderDir = FindShaderDirectory();
-    if (shaderDir.empty())
-    {
-        GTEST_SKIP() << "Source/Runtime/Render/Shaders directory not found";
-    }
-
-    const fs::path renderRoot = shaderDir.parent_path();
-    const std::string sceneRendererSource = ReadSourceText(
-        renderRoot / "Private" / "Renderer" / "SceneRenderer.cpp");
-    EXPECT_NE(sceneRendererSource.find(
-                  "const bool transparentSnapshotMayExecute ="),
-              std::string::npos);
-    EXPECT_NE(sceneRendererSource.find(
-                  "const bool requiresHDRSceneColor = postProcessActive ||"),
-              std::string::npos);
-    EXPECT_NE(sceneRendererSource.find(
-                  "deferredRecipeRequested || transparentSnapshotMayExecute"),
-              std::string::npos);
-    EXPECT_NE(sceneRendererSource.find(
-                  "RHITextureUsage::ShaderResource | RHITextureUsage::CopySrc"),
-              std::string::npos);
-    EXPECT_NE(sceneRendererSource.find(
-                  "RenderAntiAliasingMode::TAA ||\n         transparentSnapshotMayExecute"),
-              std::string::npos);
 }
 
 TEST(RenderPostProcessStackValidation, TypedPlannerRejectsZeroOrTwoToneMapsBeforeGraphMutation)

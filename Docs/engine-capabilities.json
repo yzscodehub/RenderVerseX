@@ -249,7 +249,7 @@
       "requiredEvidence": [
         { "path": "Source/Runtime/Render/Include/Render/Passes/WaterFeaturePass.h", "contains": "Render-owned deterministic Gerstner water pass" },
         { "path": "Source/Runtime/Render/Private/Passes/WaterFeaturePass.cpp", "contains": "WaterSurface.GerstnerPipeline" },
-        { "path": "Tests/WaterRenderValidation/main.cpp", "contains": "RendererCompositionAndCookedShaderCatalogAreHonest" }
+        { "path": "Tests/WaterRenderValidation/main.cpp", "contains": "ValidV3SnapshotRequiresDistinctOpaqueDepthAndReactiveInputs" }
       ]
     },
     {

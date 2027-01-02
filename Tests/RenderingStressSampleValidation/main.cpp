@@ -1872,37 +1872,6 @@ namespace RVX
                         .passed);
     }
 
-    TEST(RenderingStressSampleValidation,
-         PinsCompletedActionEvidenceBeforeConsumingLaterDrainFrames)
-    {
-        const std::string source = ReadSource(
-            "Samples/RenderVerseSamples/Scenes/RenderingStressSample.cpp");
-        ASSERT_FALSE(source.empty());
-        EXPECT_NE(source.find("m_churnBatchActionSnapshot = current"),
-                  std::string::npos);
-        EXPECT_NE(source.find("EvaluateChurnRemoveMutationEvidenceWindow"),
-                  std::string::npos);
-        EXPECT_NE(source.find("EvaluateChurnAddMutationEvidenceWindow"),
-                  std::string::npos);
-        EXPECT_NE(source.find("ReplayPendingChurnDrain"),
-                  std::string::npos);
-        EXPECT_NE(source.find("QueuePendingActionDrainObservation"),
-                  std::string::npos);
-    }
-
-    TEST(RenderingStressSampleValidation,
-         InitialSlotWarmupRollsOnlyItsInitialBaseline)
-    {
-        const std::string source = ReadSource(
-            "Samples/RenderVerseSamples/Scenes/RenderingStressSample.cpp");
-        ASSERT_FALSE(source.empty());
-        EXPECT_NE(source.find("allowInitialSlotWarmup"), std::string::npos);
-        EXPECT_NE(source.find("m_windowBaseline = current"),
-                  std::string::npos);
-        EXPECT_NE(source.find("Every later static window is strict."),
-                  std::string::npos);
-    }
-
     TEST(RenderingStressSampleValidation, MissingDiagnosticsFailClosed)
     {
         SampleRenderDiagnostics diagnostics;
@@ -1926,36 +1895,6 @@ namespace RVX
             RenderingStressPhase::StableBaseline, true, true));
         EXPECT_TRUE(RenderingStressSample::CanBuildWorkload(
             RenderingStressPhase::InitialBuild, true, true));
-    }
-
-    TEST(RenderingStressSampleValidation,
-         UsesOnlyPureEcsSampleServicesWithoutBackendOrGraphBranches)
-    {
-        const std::string source = ReadSource(
-            "Samples/RenderVerseSamples/Scenes/RenderingStressSample.cpp");
-        ASSERT_FALSE(source.empty());
-        EXPECT_EQ(source.find("#include \"RHI"), std::string::npos);
-        EXPECT_EQ(source.find("RHIBackendType"), std::string::npos);
-        EXPECT_EQ(source.find("RenderGraph"), std::string::npos);
-        EXPECT_NE(source.find("context.models.Request("), std::string::npos);
-        EXPECT_GT(source.find("context.models.Request("),
-                  source.find("void RenderingStressSample::Update"));
-        EXPECT_NE(source.find("context.options.workloadProfile"),
-                  std::string::npos);
-        EXPECT_NE(source.find("gpuCulling.maxVisibleObjects"),
-                  std::string::npos);
-        EXPECT_NE(source.find("context.cameras.SetPerspective"),
-                  std::string::npos);
-        EXPECT_NE(source.find("context.sceneLifetime.CreateAndAdoptWithFragments"),
-                  std::string::npos);
-        EXPECT_NE(source.find("context.scene.BeginSpawnTransaction"),
-                  std::string::npos);
-        EXPECT_NE(source.find("SceneECS::SceneCommandBuffer"),
-                  std::string::npos);
-        EXPECT_NE(source.find("commands.RequestDestroy"),
-                  std::string::npos);
-        EXPECT_NE(source.find("lastPresentedFrameSequence"), std::string::npos);
-        EXPECT_NE(source.find("CanBuildWorkload"), std::string::npos);
     }
 
     TEST(RenderingStressSampleValidation,

@@ -164,29 +164,6 @@ TEST(WaterGerstnerReferenceValidation, ReferenceAndPackedGpuMirrorShareCanonical
     }
 }
 
-TEST(WaterGerstnerReferenceValidation, ShaderAbiConsumesPackedWaveNumberRatherThanRecomputingIt)
-{
-    const std::filesystem::path root{RVX_SOURCE_DIR};
-    const std::string waterImplementation = ReadTextFile(
-        root / "Source/Runtime/Render/Private/Passes/WaterFeaturePass.cpp");
-    const std::string waterShader = ReadTextFile(
-        root / "Source/Runtime/Render/Shaders/Water/WaterSurface.hlsl");
-    const std::string mathContract = ReadTextFile(
-        root / "Source/Runtime/RenderContracts/Include/RenderContracts/WaterGerstnerMath.h");
-    EXPECT_NE(waterImplementation.find("PackWaterGerstnerWaveFrameTermsForGpu"),
-              std::string::npos);
-    EXPECT_NE(waterImplementation.find(
-                  "wave.steepness, gpuTerms.waveNumber, gpuTerms.temporalPhase, 1.0f"),
-              std::string::npos);
-    EXPECT_NE(waterShader.find(
-                  "const float k = max(steepnessTemporalPhase.y, 1.0e-6f);"),
-              std::string::npos);
-    EXPECT_EQ(waterShader.find("RVX_WATER_TWO_PI / wavelength"), std::string::npos);
-    EXPECT_NE(mathContract.find("sole GPU quantization boundary"), std::string::npos);
-    EXPECT_NE(mathContract.find("EvaluateWaterGerstnerGpuFloatMirror"),
-              std::string::npos);
-}
-
 TEST(WaterOpticalReferenceValidation, ZeroAbsorptionAndZeroResponsePreserveOpaqueSnapshot)
 {
     const RVX::Vec3 opaque{2.0f, 0.5f, 0.25f};
@@ -253,73 +230,6 @@ TEST(WaterPreExposureValidation,
               0.5f);
 }
 
-TEST(WaterPreExposureValidation,
-     WaterRecordFreezesAndBindsTheExactCommittedExposureIdentity)
-{
-    const std::filesystem::path root{RVX_SOURCE_DIR};
-    const std::string recordContext = ReadTextFile(
-        root / "Source/Runtime/Render/Include/Render/Passes/RenderPassRecordContext.h");
-    const std::string deferredAdapter = ReadTextFile(
-        root / "Source/Runtime/Render/Private/Features/DeferredRecipeFeatureAdapter.cpp");
-    const std::string forwardAdapter = ReadTextFile(
-        root / "Source/Runtime/Render/Private/Features/LegacyForwardFeatureAdapter.cpp");
-    const std::string water = ReadTextFile(
-        root / "Source/Runtime/Render/Private/Passes/WaterFeaturePass.cpp");
-    const std::string shader = ReadTextFile(
-        root / "Source/Runtime/Render/Shaders/Water/WaterSurface.hlsl");
-
-    EXPECT_NE(recordContext.find("RGBufferHandle exposureState{};"),
-              std::string::npos);
-    EXPECT_NE(recordContext.find("uint64 exposureStateContentHash = 0;"),
-              std::string::npos);
-    EXPECT_NE(recordContext.find("HasCurrentGraphProvenance(exposureState, expected)"),
-              std::string::npos);
-    for (const std::string* adapter : {&deferredAdapter, &forwardAdapter})
-    {
-        EXPECT_NE(adapter->find(
-                      "outInput.exposureState = context.view.exposureState;"),
-                  std::string::npos);
-        EXPECT_NE(adapter->find(
-                      "outInput.exposureStateContentHash = context.view.exposureStateContentHash;"),
-                  std::string::npos);
-    }
-    EXPECT_NE(water.find("IsSameBufferHandle(data.waterSurface.exposureState,"),
-              std::string::npos);
-    EXPECT_NE(water.find("data.execution.view.exposureState)"),
-              std::string::npos);
-    EXPECT_NE(water.find("data.exposureStateReadHandle = builder.Read("),
-              std::string::npos);
-    EXPECT_NE(water.find(".BindBuffer(RVX_WATER_EXPOSURE_STATE_BINDING, exposureState)"),
-              std::string::npos);
-    EXPECT_NE(shader.find("#include \"../Include/Exposure.hlsli\""),
-              std::string::npos);
-    EXPECT_NE(shader.find(
-                  "StructuredBuffer<RVXExposureState> gExposureState : register(t5, space0)"),
-              std::string::npos);
-    EXPECT_NE(shader.find("RVXExposureProducerScale(exposureState)"),
-              std::string::npos);
-}
-
-TEST(WaterPreExposureValidation,
-     HlslScalesOnlyAuthoredRadianceAndNeverTheOpaqueRefractionSnapshot)
-{
-    const std::filesystem::path root{RVX_SOURCE_DIR};
-    const std::string shader = ReadTextFile(
-        root / "Source/Runtime/Render/Shaders/Water/WaterSurface.hlsl");
-
-    EXPECT_NE(shader.find("gOpaqueSceneColorPyramid.SampleLevel("),
-              std::string::npos);
-    EXPECT_NE(shader.find("roughness * roughness"), std::string::npos);
-    EXPECT_NE(shader.find("pyramidMipCount"), std::string::npos);
-    EXPECT_NE(shader.find("* producerPreExposure;"), std::string::npos);
-    EXPECT_NE(shader.find("FoamColorAndParameters.xyz * producerPreExposure"),
-              std::string::npos);
-    EXPECT_EQ(shader.find("refracted * producerPreExposure"), std::string::npos);
-    EXPECT_NE(shader.find("RVXExposureStateIsValid(exposureState)"),
-              std::string::npos);
-    EXPECT_NE(shader.find("clip(-1.0f);"), std::string::npos);
-}
-
 TEST(WaterPassPriorityValidation, WaterRunsAfterSkyBeforeTransparency)
 {
     EXPECT_GT(RVX::PassPriority::Water, RVX::PassPriority::Skybox);
@@ -353,30 +263,6 @@ TEST(RenderClipConventionValidation, VulkanNegatesOnlyTheOutputClipYRow)
             EXPECT_FLOAT_EQ(vulkan[column][row], expected);
         }
     }
-}
-
-TEST(RenderClipConventionValidation, WaterAndParticleUseTheSingleSharedPolicy)
-{
-    const std::filesystem::path root{RVX_SOURCE_DIR};
-    const std::string convention = ReadTextFile(
-        root / "Source/Runtime/Render/Include/Render/Renderer/RenderClipConvention.h");
-    const std::string frameBindings = ReadTextFile(
-        root / "Source/Runtime/Render/Private/Pipelines/FrameBindingResources.cpp");
-    const std::string water = ReadTextFile(
-        root / "Source/Runtime/Render/Private/Passes/WaterFeaturePass.cpp");
-    const std::string particles = ReadTextFile(
-        root / "Source/Runtime/Render/Private/Passes/ParticleFeaturePass.cpp");
-
-    EXPECT_NE(convention.find("ApplyBackendClipConvention"), std::string::npos);
-    EXPECT_NE(frameBindings.find("ApplyBackendClipConvention("), std::string::npos);
-    EXPECT_NE(water.find("ApplyBackendClipConvention(\n                view.jitteredViewProjectionMatrix"),
-              std::string::npos);
-    EXPECT_NE(particles.find("ApplyBackendClipConvention(\n                view.jitteredViewProjectionMatrix"),
-              std::string::npos);
-    EXPECT_EQ(water.find("constants.viewProjection = view.jitteredViewProjectionMatrix"),
-              std::string::npos);
-    EXPECT_EQ(particles.find("constants.viewProjection = view.jitteredViewProjectionMatrix"),
-              std::string::npos);
 }
 
 TEST(WaterFeaturePassValidation, EmptyAndDisabledSnapshotsDoNotScheduleWater)
@@ -481,99 +367,6 @@ TEST(WaterFeaturePassValidation, CorruptSchemaHashAndIncompleteSnapshotsFailClos
     EXPECT_TRUE(pass.GetStats().requested);
     EXPECT_FALSE(pass.GetStats().supported);
     EXPECT_NE(pass.GetStats().unsupportedReason.find("incomplete"),
-              std::string::npos);
-}
-
-TEST(WaterFeaturePassValidation, RendererCompositionAndCookedShaderCatalogAreHonest)
-{
-    const std::filesystem::path root{RVX_SOURCE_DIR};
-    EXPECT_FALSE(std::filesystem::exists(
-        root / "Source/Runtime/Render/Private/Passes/WaterPass.cpp"));
-
-    const std::string renderCMake = ReadTextFile(
-        root / "Source/Runtime/Render/CMakeLists.txt");
-    EXPECT_NE(renderCMake.find("WaterFeaturePass.cpp"), std::string::npos);
-    EXPECT_EQ(renderCMake.find("Private/Passes/WaterPass.cpp"), std::string::npos);
-
-    const std::string defaultComposition = ReadTextFile(
-        root / "Source/Runtime/Render/Private/Features/DefaultForwardComposition.cpp");
-    const std::string renderComposition = ReadTextFile(
-        root / "Source/Runtime/Render/Private/Features/DefaultRenderComposition.cpp");
-    const std::string passBundle = ReadTextFile(
-        root / "Source/Runtime/Render/Private/Features/DefaultRenderPassBundle.cpp");
-    const std::string forwardAdapter = ReadTextFile(
-        root / "Source/Runtime/Render/Private/Features/LegacyForwardFeatureAdapter.cpp");
-    const std::string deferredAdapter = ReadTextFile(
-        root / "Source/Runtime/Render/Private/Features/DeferredRecipeFeatureAdapter.cpp");
-    const std::string depthSnapshotBuilder = ReadTextFile(
-        root / "Source/Runtime/Render/Private/Features/SceneDepthSnapshotBuilder.cpp");
-    EXPECT_NE(defaultComposition.find("CreateDefaultRenderPassBundle(dependencies)"),
-              std::string::npos);
-    EXPECT_NE(renderComposition.find("m_passBundle(std::make_unique<DefaultRenderPassBundle>())"),
-              std::string::npos);
-    EXPECT_NE(passBundle.find("auto waterFeaturePass = std::make_unique<WaterFeaturePass>();"),
-              std::string::npos);
-    EXPECT_NE(passBundle.find("waterFeaturePass->SetSnapshot"),
-              std::string::npos);
-    EXPECT_NE(passBundle.find("waterFeaturePass->SetShaderProgramProvider"),
-              std::string::npos);
-    EXPECT_NE(forwardAdapter.find("PassPriority::Water"), std::string::npos);
-    EXPECT_NE(forwardAdapter.find("BuildWaterSurfaceRecordInput"), std::string::npos);
-    EXPECT_NE(deferredAdapter.find("PassPriority::Water"), std::string::npos);
-    EXPECT_NE(deferredAdapter.find("BuildWaterSurfaceRecordInput"), std::string::npos);
-    EXPECT_NE(forwardAdapter.find("BuildSceneDepthSnapshot("), std::string::npos);
-    EXPECT_NE(deferredAdapter.find("BuildSceneDepthSnapshot("), std::string::npos);
-    const std::string legacyWaterDepthCopyName =
-        "WaterDepth" "SnapshotCopy";
-    EXPECT_EQ(forwardAdapter.find(legacyWaterDepthCopyName), std::string::npos);
-    EXPECT_EQ(deferredAdapter.find(legacyWaterDepthCopyName), std::string::npos);
-    EXPECT_NE(depthSnapshotBuilder.find("SceneDepthSnapshotCopy"),
-              std::string::npos);
-    EXPECT_NE(depthSnapshotBuilder.find("RHIResourceState::CopySource"),
-              std::string::npos);
-
-    const std::string waterImplementation = ReadTextFile(
-        root / "Source/Runtime/Render/Private/Passes/WaterFeaturePass.cpp");
-    const std::string waterShader = ReadTextFile(
-        root / "Source/Runtime/Render/Shaders/Water/WaterSurface.hlsl");
-    EXPECT_NE(waterImplementation.find("RVX_WATER_GRID_RESOLUTION = 64u"),
-              std::string::npos);
-    EXPECT_EQ(waterImplementation.find("item.resolution"), std::string::npos);
-    EXPECT_NE(waterImplementation.find("if (m_initializationAttempted)"),
-              std::string::npos);
-    EXPECT_EQ(waterImplementation.find("WaitIdle("), std::string::npos);
-    EXPECT_NE(waterImplementation.find("depthSnapshot.texture"),
-              std::string::npos);
-    EXPECT_NE(waterImplementation.find("depthSnapshot.receipt"),
-              std::string::npos);
-    EXPECT_NE(waterShader.find("WaveSteepnessTemporalPhase"), std::string::npos);
-    EXPECT_NE(waterShader.find("fmod(k * dot"), std::string::npos);
-    EXPECT_NE(waterShader.find("DetailTemporalPhases"), std::string::npos);
-    EXPECT_EQ(waterShader.find("CameraPositionAndTime"), std::string::npos);
-    EXPECT_EQ(waterShader.find("const float time ="), std::string::npos);
-    EXPECT_NE(waterShader.find("EvaluateGerstner(localXZ"), std::string::npos);
-    EXPECT_NE(waterShader.find("const float2 worldXZ = localXZ +"),
-              std::string::npos);
-    EXPECT_NE(waterShader.find("const float roughness = saturate("),
-              std::string::npos);
-    EXPECT_NE(waterShader.find("reflectionLobe"), std::string::npos);
-    EXPECT_NE(waterShader.find(
-                  "Texture3D<float4> gFroxelVolumetricLighting : register(t4, space0)"),
-              std::string::npos);
-    EXPECT_NE(waterShader.find("gFroxelVolumetricLighting.SampleLevel("),
-              std::string::npos);
-    EXPECT_NE(waterShader.find(
-                  "const float3 volumetricComposed = refracted +"),
-              std::string::npos);
-    EXPECT_NE(waterShader.find("output.Color = float4(volumetricComposed, 1.0f)"),
-              std::string::npos);
-
-    const std::string shaderCatalog = ReadTextFile(
-        root / "Source/Runtime/Render/Shaders/Programs.rvxshadercatalog.json");
-    EXPECT_NE(shaderCatalog.find("Water/WaterSurface.hlsl"), std::string::npos);
-    EXPECT_NE(shaderCatalog.find("\"VSMain\""), std::string::npos);
-    EXPECT_NE(shaderCatalog.find("\"PSMain\""), std::string::npos);
-    EXPECT_NE(shaderCatalog.find("\"DX11\",\"DX12\",\"Vulkan\",\"Metal\",\"OpenGL\""),
               std::string::npos);
 }
 

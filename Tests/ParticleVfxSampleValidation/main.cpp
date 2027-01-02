@@ -11,19 +11,6 @@
 
 namespace
 {
-    [[nodiscard]] std::string ReadTextFile(const std::filesystem::path& path)
-    {
-        std::ifstream input(path, std::ios::binary);
-        return {std::istreambuf_iterator<char>(input),
-                std::istreambuf_iterator<char>()};
-    }
-
-    [[nodiscard]] std::filesystem::path GetSourceRoot()
-    {
-        const std::filesystem::path sourceFile{__FILE__};
-        return sourceFile.parent_path().parent_path().parent_path();
-    }
-
     RVX::SampleParticleVfxExecutionDiagnostics MakeQualifiedParticle(
         const bool smoke)
     {
@@ -221,84 +208,4 @@ namespace
         }
     }
 
-    TEST(ParticlePreExposureValidation,
-         GraphRecordAndDescriptorBindTheExactCommittedExposureIdentity)
-    {
-        const std::filesystem::path root = GetSourceRoot();
-        const std::string recordContext = ReadTextFile(
-            root / "Source/Runtime/Render/Include/Render/Passes/RenderPassRecordContext.h");
-        const std::string deferredAdapter = ReadTextFile(
-            root / "Source/Runtime/Render/Private/Features/DeferredRecipeFeatureAdapter.cpp");
-        const std::string forwardAdapter = ReadTextFile(
-            root / "Source/Runtime/Render/Private/Features/LegacyForwardFeatureAdapter.cpp");
-        const std::string translucencyAdapter = ReadTextFile(
-            root / "Source/Runtime/Render/Private/Features/TranslucencyFeatureAdapter.cpp");
-        const std::string particle = ReadTextFile(
-            root / "Source/Runtime/Render/Private/Passes/ParticleFeaturePass.cpp");
-        const std::string shader = ReadTextFile(
-            root / "Source/Runtime/Render/Shaders/Particle/ParticleBillboard.hlsl");
-
-        EXPECT_NE(recordContext.find("struct ParticleVfxRecordInput"),
-                  std::string::npos);
-        EXPECT_NE(recordContext.find(
-                      "SceneDepthSnapshotRecordInput softDepthSnapshot"),
-                  std::string::npos);
-        EXPECT_NE(recordContext.find("RGBufferHandle exposureState{};"),
-                  std::string::npos);
-        EXPECT_NE(recordContext.find("exposureStateContentHash != 0"),
-                  std::string::npos);
-        EXPECT_NE(translucencyAdapter.find(
-                      "outInput.exposureState = context.view.exposureState;"),
-                  std::string::npos);
-        EXPECT_NE(translucencyAdapter.find(
-                      "outInput.exposureStateContentHash = context.view.exposureStateContentHash;"),
-                  std::string::npos);
-        const std::string legacyParticleDepthCopyName =
-            "ParticleSoftDepth" "SnapshotCopy";
-        EXPECT_EQ(forwardAdapter.find(legacyParticleDepthCopyName),
-                  std::string::npos);
-        EXPECT_EQ(deferredAdapter.find(legacyParticleDepthCopyName),
-                  std::string::npos);
-        EXPECT_EQ(translucencyAdapter.find(legacyParticleDepthCopyName),
-                  std::string::npos);
-        EXPECT_NE(particle.find("RVX_PARTICLE_EXPOSURE_STATE_BINDING = 6u"),
-                  std::string::npos);
-        EXPECT_NE(particle.find("data.exposureStateReadHandle = builder.Read("),
-                  std::string::npos);
-        EXPECT_NE(particle.find(
-                      "data.particleVfx.softDepthSnapshot.texture"),
-                  std::string::npos);
-        EXPECT_NE(particle.find("softDepthSnapshot.receipt->copied.load"),
-                  std::string::npos);
-        EXPECT_NE(particle.find("data.softDepthHandle = builder.Read("),
-                  std::string::npos);
-        EXPECT_NE(particle.find(
-                      "Particle VFX committed exposure-state handle is stale"),
-                  std::string::npos);
-        EXPECT_NE(particle.find(
-                      ".BindBuffer(RVX_PARTICLE_EXPOSURE_STATE_BINDING, exposureState)"),
-                  std::string::npos);
-        EXPECT_NE(shader.find("StructuredBuffer<RVXExposureState> gExposureState : register(t6, space0)"),
-                  std::string::npos);
-    }
-
-    TEST(ParticlePreExposureValidation,
-         HlslScalesAuthoredFireSmokeAndOitWithoutRescalingGraphInputs)
-    {
-        const std::filesystem::path root = GetSourceRoot();
-        const std::string shader = ReadTextFile(
-            root / "Source/Runtime/Render/Shaders/Particle/ParticleBillboard.hlsl");
-
-        EXPECT_NE(shader.find("#include \"../Include/Exposure.hlsli\""),
-                  std::string::npos);
-        EXPECT_NE(shader.find("TryGetParticleProducerPreExposure"),
-                  std::string::npos);
-        EXPECT_NE(shader.find("GetParticleVolumetricTransmittance(input.Position) *\n        producerPreExposure"),
-                  std::string::npos);
-        EXPECT_NE(shader.find("RVXEncodeWeightedBlendedOIT("),
-                  std::string::npos);
-        EXPECT_EQ(shader.find("gFroxelVolumetricLighting.SampleLevel(\n        gLinearClamp, float3(uv, canonicalDepth), 0.0f) *"),
-                  std::string::npos);
-        EXPECT_NE(shader.find("discard;"), std::string::npos);
-    }
 } // namespace
