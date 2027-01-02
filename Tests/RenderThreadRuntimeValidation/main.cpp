@@ -3849,13 +3849,16 @@ namespace
             waitHook);
         ASSERT_EQ(runtime.Start().code, RenderRuntimeCode::Running);
         waitHook->Arm();
-        runtime.Wake();
+        // The render thread may already be inside the hook, holding the wait
+        // lock. Waking from this thread would then block before the release.
+        std::thread rearm([&runtime]() { runtime.Wake(); });
 
         const bool waitWindowEntered =
             waitHook->WaitUntilEntered(RVX_TEST_TIMEOUT);
         if (!waitWindowEntered)
         {
             waitHook->Release();
+            rearm.join();
             EXPECT_EQ(runtime.Stop().code, RenderShutdownCode::Completed);
             FAIL() << "Render thread did not enter the guarded wait window";
             return;
@@ -3870,6 +3873,7 @@ namespace
         const bool completedBeforeWaitRelease =
             wakeComplete.Wait(100ms);
         waitHook->Release();
+        rearm.join();
         waker.join();
 
         EXPECT_FALSE(completedBeforeWaitRelease);
