@@ -2,8 +2,6 @@
 # to them. Registrations themselves remain in their canonical lane files.
 option(RVX_ENABLE_EXTERNAL_ASSET_TESTS
     "Register opt-in rendering tests backed by a developer or CI asset library" OFF)
-option(RVX_ENABLE_EXTERNAL_ENVIRONMENT_TESTS
-    "Register opt-in PBR/IBL tests backed by cataloged external environments" OFF)
 set(RVX_EXTERNAL_TEST_ASSET_ROOT "" CACHE PATH
     "Asset library root used by enabled external asset test suites")
 

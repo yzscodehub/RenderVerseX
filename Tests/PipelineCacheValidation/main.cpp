@@ -7707,7 +7707,8 @@ TEST_F(PipelineCacheValidationFixture, RayTracingResourceBindingsMatchBetweenCpp
     ASSERT_FALSE(shaderDir.empty()) << "Source/Runtime/Render/Shaders directory not found";
 
     const fs::path renderRoot = shaderDir.parent_path();
-    const std::string cppBindings = ReadTextFile(renderRoot / "Include" / "Render" / "RayTracing" / "RayTracingResourceBindings.h");
+    const std::string cppBindings =
+        ReadTextFile(renderRoot / "Include" / "Render" / "RayTracing" / "RayTracingResourceBindings.h");
     const std::string hlslBindings = ReadTextFile(shaderDir / "RayTracing" / "RayTracingResourceBindings.hlsli");
 
     EXPECT_NE(cppBindings.find("namespace RayTracingResourceBindings"), std::string::npos);
@@ -7767,10 +7768,8 @@ TEST_F(PipelineCacheValidationFixture, RayTracingResourceBindingsMatchBetweenCpp
     }
 
     const char* capacityExpectations[] = {
-        "RVX_RT_SHADOW_MAX_MATERIAL_TEXTURES",
-        "RVX_RT_SHADOW_MAX_ALPHA_TEXTURES",
-        "RVX_RT_SHADOW_MAX_ALPHA_GEOMETRY_BUFFERS",
-        "RVX_RT_REFLECTION_MAX_MATERIAL_TEXTURES",
+        "RVX_RT_SHADOW_MAX_MATERIAL_TEXTURES",      "RVX_RT_SHADOW_MAX_ALPHA_TEXTURES",
+        "RVX_RT_SHADOW_MAX_ALPHA_GEOMETRY_BUFFERS", "RVX_RT_REFLECTION_MAX_MATERIAL_TEXTURES",
         "RVX_RT_REFLECTION_MAX_GEOMETRY_BUFFERS",
     };
 
@@ -7790,7 +7789,8 @@ TEST_F(PipelineCacheValidationFixture, RayTracingSceneMetadataConstantsMatchBetw
     ASSERT_FALSE(shaderDir.empty()) << "Source/Runtime/Render/Shaders directory not found";
 
     const fs::path renderRoot = shaderDir.parent_path();
-    const std::string sceneHeader = ReadTextFile(renderRoot / "Include" / "Render" / "RayTracing" / "RayTracingScene.h");
+    const std::string sceneHeader =
+        ReadTextFile(renderRoot / "Include" / "Render" / "RayTracing" / "RayTracingScene.h");
     const std::string sceneManagerHeader =
         ReadTextFile(renderRoot / "Include" / "Render" / "RayTracing" / "RayTracingSceneManager.h");
     const std::string sceneSource = ReadTextFile(renderRoot / "Private" / "RayTracing" / "RayTracingScene.cpp");
@@ -7816,14 +7816,16 @@ TEST_F(PipelineCacheValidationFixture, RayTracingSceneMetadataConstantsMatchBetw
         {"Transparent", "RT_MATERIAL_TRANSPARENT", CppConstantSource::SceneHeader, true},
         {"DoubleSided", "RT_MATERIAL_DOUBLE_SIDED", CppConstantSource::SceneHeader, true},
         {"HasBaseColorTexture", "RT_MATERIAL_HAS_BASE_COLOR_TEXTURE", CppConstantSource::SceneHeader, true},
-        {"HasMetallicRoughnessTexture", "RT_MATERIAL_HAS_METALLIC_ROUGHNESS_TEXTURE", CppConstantSource::SceneHeader, true},
+        {"HasMetallicRoughnessTexture", "RT_MATERIAL_HAS_METALLIC_ROUGHNESS_TEXTURE", CppConstantSource::SceneHeader,
+         true},
         {"HasNormalTexture", "RT_MATERIAL_HAS_NORMAL_TEXTURE", CppConstantSource::SceneHeader, true},
         {"HasEmissiveTexture", "RT_MATERIAL_HAS_EMISSIVE_TEXTURE", CppConstantSource::SceneHeader, true},
         {"Unlit", "RT_MATERIAL_UNLIT", CppConstantSource::SceneHeader, true},
         {"ShadowCaster", "RT_MATERIAL_SHADOW_CASTER", CppConstantSource::SceneHeader, true},
         {"AlphaTestEnabled", "RT_ALPHA_TEST_ENABLED", CppConstantSource::SceneManagerHeader, true},
         {"HasBaseColorTexture", "RT_ALPHA_HAS_BASE_COLOR_TEXTURE", CppConstantSource::SceneManagerHeader, true},
-        {"HasResolvedBaseColorTexture", "RT_ALPHA_HAS_RESOLVED_BASE_COLOR_TEXTURE", CppConstantSource::SceneManagerHeader, true},
+        {"HasResolvedBaseColorTexture", "RT_ALPHA_HAS_RESOLVED_BASE_COLOR_TEXTURE",
+         CppConstantSource::SceneManagerHeader, true},
         {"HasUVBuffer", "RT_ALPHA_HAS_UV_BUFFER", CppConstantSource::SceneManagerHeader, true},
         {"HasIndexBuffer", "RT_ALPHA_HAS_INDEX_BUFFER", CppConstantSource::SceneManagerHeader, true},
         {"IndexFormatUInt32", "RT_ALPHA_INDEX_FORMAT_UINT32", CppConstantSource::SceneManagerHeader, true},

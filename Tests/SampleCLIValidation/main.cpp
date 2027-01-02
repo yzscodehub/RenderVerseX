@@ -739,8 +739,7 @@ namespace
 
     TEST(SampleCLIValidation, SceneCaptureDefaultsToQHD)
     {
-        const char* argv[] = {"RenderVerseSamples", "--sample", "pbr-materials",
-                              "--screenshot", "scene.ppm"};
+        const char* argv[] = {"RenderVerseSamples", "--sample", "stylized-materials", "--screenshot", "scene.ppm"};
         RVX::SampleRunnerCLIOptions options;
         std::string error;
         ASSERT_TRUE(RVX::ParseSampleRunnerCLI(
@@ -2673,9 +2672,9 @@ namespace
             RVX::SampleRunnerCLIOptions options;
             EXPECT_FALSE(parse(invalid, options)) << value;
         }
-        for (const auto& change : {std::pair{2, "pbr-materials"}, std::pair{4, "forward-plus"},
-                                   std::pair{6, "low"}, std::pair{8, "dx11"}, std::pair{10, "auto"},
-                                   std::pair{12, "other"}})
+        for (const auto& change :
+             {std::pair{2, "stylized-materials"}, std::pair{4, "forward-plus"}, std::pair{6, "low"},
+              std::pair{8, "dx11"}, std::pair{10, "auto"}, std::pair{12, "other"}})
         {
             auto invalid = common;
             invalid[change.first] = change.second;
@@ -5057,7 +5056,7 @@ namespace
         EXPECT_FALSE(parse("authored-living-room", "deferred", "beauty", false, true, noGI));
         EXPECT_FALSE(parse("authored-living-room", "deferred", "raw", true, true, wrongView));
         EXPECT_FALSE(parse("authored-living-room", "forward-plus", "beauty", true, true, wrongPipeline));
-        EXPECT_FALSE(parse("post-processing", "deferred", "beauty", true, true, wrongScene));
+        EXPECT_FALSE(parse("model-viewer", "deferred", "beauty", true, true, wrongScene));
     }
 
     TEST(SampleCLIValidation, RoomGISsrReportFieldsRequireExplicitIntentAndCurrentSchema)

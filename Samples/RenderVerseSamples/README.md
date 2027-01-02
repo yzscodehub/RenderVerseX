@@ -78,20 +78,16 @@ for prerequisites and the complete execution checks.
 ## Internal regression fixtures
 
 `RenderVerseSamples --list` enumerates stable development IDs. Automation
-uses these fixtures for controlled workloads and negative cases. For example,
-the parameter grid checks known metallic and roughness combinations, while
-the fixed instance set isolates culling and indirect command generation.
+uses these fixtures for controlled workloads and negative cases. Materials, lights,
+glass and large scenes live in [Samples/Scenes](../Scenes/README.md).
 
 | Id | Purpose | Asset behavior |
 |---|---|---|
 | `model-rendering` | Minimal production model-to-scene rendering | Compatible catalog override |
 | `model-viewer` | User model loading, bounds framing, orbit inspection, optional HDR/EXR environment | Catalog asset or `--model` |
-| `pbr-materials` | 5x5x5 metallic/roughness/base-color parameter cube under texture IBL | PBR model plus required environment |
 | `asset-gallery` | Static multi-model catalog gallery through the production resource path | Three hermetic defaults; `--asset`/`--model` focuses one item |
-| `lighting-shadows` | Directional light and engine-owned cascaded shadow sampling | Fixed caster/receiver fixture |
 | `render-pipeline` | Engine-owned shadow, scene, sky, bloom, and tone-mapping Pass chain | Fixed pipeline fixture |
 | `rendering-stress` | Deterministic retained-scene/GPU-scene stress with fixed object churn profile | `r7-triangle` plus PR workload (`1k` objects, dirty `10`, churn `100`) |
-| `gpu-driven` | Direct/GPU-driven parity over identical scene semantics | Select with `--render-path` |
 | `particle-fire` | Cooked CPU billboard fire: HDR flipbook, additive blend, distortion, reactive mask, and one bounded light hint | Fixed package-only `.rvxvfx` |
 | `particle-smoke` | Cooked CPU billboard smoke: premultiplied blend, required soft depth, and reactive mask | Fixed package-only `.rvxvfx` |
 
@@ -99,13 +95,6 @@ the fixed instance set isolates culling and indirect command generation.
 Per-run selection remains deterministic until scene destruction and Resource
 unloading are qualified together; the report marks `RuntimeAssetSwitching` as
 unsupported rather than hiding the limitation.
-
-`pbr-materials` uses a true 5x5x5 validation layout: X varies metallic, Y
-varies perceptual roughness, and Z selects five fixed base-color families. The
-default factor cube and the optional `pbr-material-texture-cube` asset preserve
-identical scene semantics while exercising factor-driven and texture-driven
-metallic/roughness input in separate runs. Automation compares their captures
-instead of consuming a material-parameter axis for implementation provenance.
 
 ## Asset contract
 
@@ -133,7 +122,7 @@ missing files fail closed.
 Finite automation can use bounded warm-up:
 
 ```text
-RenderVerseSamples --sample pbr-materials --backend dx12 --smoke \
+RenderVerseSamples --sample model-viewer --backend dx12 --smoke \
   --frames 1 --wait-ready --ready-timeout-ms 30000 \
   --ready-max-frames 64 --screenshot actual.ppm --report report.json
 ```

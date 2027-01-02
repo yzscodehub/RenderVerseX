@@ -215,7 +215,7 @@ if(TARGET RenderVerseSamples)
     rvx_add_validation_test(
         LANE integration
         NAME RenderVerseSamplesUnknownEnvironmentFailsClosed
-        COMMAND $<TARGET_FILE:RenderVerseSamples> --sample pbr-materials --environment definitely-unknown --backend auto --frames 1
+        COMMAND $<TARGET_FILE:RenderVerseSamples> --sample model-viewer --environment definitely-unknown --backend auto --frames 1
         BUILD_TARGETS RenderVerseSamples
         TAGS product.samples subsystem.resource suite.cli
         TIMEOUT 30
@@ -225,7 +225,7 @@ if(TARGET RenderVerseSamples)
     rvx_add_validation_test(
         LANE integration
         NAME RenderVerseSamplesEnvironmentKindMismatchFailsClosed
-        COMMAND $<TARGET_FILE:RenderVerseSamples> --sample pbr-materials --environment pbr-material-grid --backend auto --frames 1
+        COMMAND $<TARGET_FILE:RenderVerseSamples> --sample model-viewer --environment pbr-material-grid --backend auto --frames 1
         BUILD_TARGETS RenderVerseSamples
         TAGS product.samples subsystem.resource suite.cli
         TIMEOUT 30
@@ -245,7 +245,7 @@ if(TARGET RenderVerseSamples)
     rvx_add_validation_test(
         LANE integration
         NAME RenderVerseSamplesMissingEnvironmentFileFailsClosed
-        COMMAND $<TARGET_FILE:RenderVerseSamples> --sample pbr-materials --environment-file "${CMAKE_CURRENT_BINARY_DIR}/DefinitelyMissing/environment.exr" --backend auto --frames 1
+        COMMAND $<TARGET_FILE:RenderVerseSamples> --sample model-viewer --environment-file "${CMAKE_CURRENT_BINARY_DIR}/DefinitelyMissing/environment.exr" --backend auto --frames 1
         BUILD_TARGETS RenderVerseSamples
         TAGS product.samples subsystem.resource suite.cli
         TIMEOUT 30
@@ -510,29 +510,6 @@ rvx_add_gtest(
         ${CMAKE_SOURCE_DIR}/Samples/RenderVerseSamples
     DEFINES RVX_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
     TAGS product.samples subsystem.resource
-    TIMEOUT 30
-)
-endif()
-
-if(TARGET RVX_SampleCommon)
-rvx_add_gtest(
-    NAME InteriorRenderingSampleValidation
-    LANE integration
-    SOURCES
-        InteriorRenderingSampleValidation/main.cpp
-        ${CMAKE_SOURCE_DIR}/Samples/RenderVerseSamples/Scenes/InteriorRenderingSample.cpp
-    LIBS
-        RVX::Core
-        RVX::RenderContracts
-        RVX::ResourceRuntime
-        RVX::ResourceSceneAdapters
-        RVX::SampleCommon
-        RVX::Scene
-        RVX::World
-    INCLUDES
-        ${CMAKE_SOURCE_DIR}/Samples/RenderVerseSamples
-    DEFINES RVX_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
-    TAGS product.samples subsystem.render
     TIMEOUT 30
 )
 endif()

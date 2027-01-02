@@ -34,9 +34,8 @@ namespace
             "renderSubsystem->Present",
             "TickWithoutRender",
         };
-        constexpr std::array<const char*, 2> samples = {
+        constexpr std::array<const char*, 1> samples = {
             "Samples/RenderVerseSamples/Scenes/ModelViewerSample.cpp",
-            "Samples/RenderVerseSamples/Scenes/GPUDrivenShowcaseSample.cpp",
         };
 
         for (const char* sample : samples)

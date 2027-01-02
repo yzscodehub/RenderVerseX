@@ -21,9 +21,8 @@ namespace
     [[nodiscard]] bool IsAllowedCookedSample(
         std::string_view sampleId) noexcept
     {
-        return sampleId == "render-quality-lab" || sampleId == "model-viewer" || sampleId == "pbr-materials" ||
-            sampleId == "authored-living-room" || sampleId == "roadside-station" || sampleId == "bistro-showcase" ||
-            sampleId == "rainfall-gorge";
+        return sampleId == "render-quality-lab" || sampleId == "model-viewer" || sampleId == "authored-living-room" ||
+            sampleId == "roadside-station" || sampleId == "bistro-showcase" || sampleId == "rainfall-gorge";
     }
 
     [[nodiscard]] bool IsProductOverride(std::string_view argument) noexcept

@@ -9,13 +9,9 @@ add_executable(RenderVerseSamples
     Scenes/AutoExposureSample.cpp
     Scenes/AssetGalleryShowcaseSample.cpp
     Scenes/AssetStreamingSample.cpp
-    Scenes/GPUDrivenShowcaseSample.cpp
-    Scenes/InteriorRenderingSample.cpp
-    Scenes/LightingShadowShowcaseSample.cpp
     Scenes/ModelRenderingSample.cpp
     Scenes/PhysicsSandboxSample.cpp
     Scenes/PhysicalExposureSample.cpp
-    Scenes/PostProcessingShowcaseSample.cpp
     Scenes/RenderPipelineShowcaseSample.cpp
     Scenes/RenderingStressSample.cpp
     Scenes/SceneLifecycleSample.cpp
@@ -252,14 +248,13 @@ function(rvx_configure_gorge_profile)
 endfunction()
 rvx_configure_gorge_profile()
 
-# GFX25 contains the model and PBR scenarios in the same narrow scenario
+# GFX25 contains the model and showcase scenarios in one narrow scenario
 # boundary. They author public scene/resource contracts only; the executable
 # host remains responsible for renderer/backend composition and cooked assets.
 add_library(RVX_Gfx25SampleScenarios STATIC
     Scenes/AuthoredLivingRoomSample.cpp
     Scenes/BistroShowcaseSample.cpp
     Scenes/ModelViewerSample.cpp
-    Scenes/PBRMaterialsSample.cpp
     "${CMAKE_CURRENT_BINARY_DIR}/generated/GorgeLayout.cpp"
     Scenes/RainfallGorgeSample.cpp
     Scenes/RoadsideStationSample.cpp
@@ -502,8 +497,6 @@ rvx_assert_gfx_sample_scenario_closure(
         "${CMAKE_CURRENT_SOURCE_DIR}/Scenes/RainfallGorgeSample.h"
         "${CMAKE_CURRENT_SOURCE_DIR}/Scenes/ModelViewerSample.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/Scenes/ModelViewerSample.h"
-        "${CMAKE_CURRENT_SOURCE_DIR}/Scenes/PBRMaterialsSample.cpp"
-        "${CMAKE_CURRENT_SOURCE_DIR}/Scenes/PBRMaterialsSample.h"
         "${CMAKE_CURRENT_SOURCE_DIR}/../Common/Include/Samples/SampleContext.h"
         "${CMAKE_CURRENT_SOURCE_DIR}/../Common/Include/Samples/SampleFeatureReporter.h"
         "${CMAKE_CURRENT_SOURCE_DIR}/../Common/Include/Samples/SampleEnvironmentLoader.h"

@@ -6,16 +6,11 @@
 #include "Scenes/AutoExposureSample.h"
 #include "Scenes/AssetStreamingSample.h"
 #include "Scenes/AssetGalleryShowcaseSample.h"
-#include "Scenes/GPUDrivenShowcaseSample.h"
-#include "Scenes/InteriorRenderingSample.h"
-#include "Scenes/LightingShadowShowcaseSample.h"
 #include "Scenes/ModelRenderingSample.h"
 #include "Scenes/ModelViewerSample.h"
-#include "Scenes/PBRMaterialsSample.h"
 #include "Scenes/PhysicsSandboxSample.h"
 #include "Scenes/PhysicalExposureSample.h"
 #include "Scenes/ParticleVfxSamples.h"
-#include "Scenes/PostProcessingShowcaseSample.h"
 #include "Scenes/RenderPipelineShowcaseSample.h"
 #include "Scenes/RenderQualityLabSample.h"
 #include "Scenes/RenderingStressSample.h"
@@ -86,23 +81,13 @@ namespace RVX
                    manifest, registry, outError) &&
                RegisterBuiltInSample<ModelViewerSample>(
                    manifest, registry, outError) &&
-               RegisterBuiltInSample<PBRMaterialsSample>(
-                   manifest, registry, outError) &&
-               RegisterBuiltInSample<GPUDrivenShowcaseSample>(
-                   manifest, registry, outError) &&
-               RegisterBuiltInSample<LightingShadowShowcaseSample>(
-                   manifest, registry, outError) &&
                RegisterBuiltInSample<AssetGalleryShowcaseSample>(
-                   manifest, registry, outError) &&
-               RegisterBuiltInSample<PostProcessingShowcaseSample>(
                    manifest, registry, outError) &&
                RegisterBuiltInSample<RenderPipelineShowcaseSample>(
                    manifest, registry, outError) &&
                RegisterBuiltInSample<SceneLifecycleSample>(
                    manifest, registry, outError) &&
                RegisterBuiltInSample<AssetStreamingSample>(
-                   manifest, registry, outError) &&
-               RegisterBuiltInSample<InteriorRenderingSample>(
                    manifest, registry, outError) &&
                RegisterBuiltInSample<PhysicsSandboxSample>(
                    manifest, registry, outError) &&
