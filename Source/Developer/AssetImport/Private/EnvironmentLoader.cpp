@@ -43,7 +43,8 @@ bool EnvironmentPreparationState::IsValid() const
     const HDRLoadOptions expected = ResolveHDRIBLQualityProfile(
         sourceOptions.quality,
         sourceOptions.exposure,
-        sourceOptions.applyGamma);
+        sourceOptions.applyGamma,
+        sourceOptions.maxRadiance);
     return importOptionsHash ==
                EnvironmentLoader::ComputeImportOptionsHash(sourceOptions) &&
            importOptionsHash != 0 && hdrOptions.generateCubemap && hdrOptions.generateIBL &&
@@ -60,7 +61,8 @@ bool EnvironmentPreparationState::IsValid() const
            hdrOptions.brdfLUTResolution == expected.brdfLUTResolution &&
            hdrOptions.convolutionSamples == expected.convolutionSamples &&
            hdrOptions.applyGamma == expected.applyGamma &&
-           hdrOptions.exposure == expected.exposure;
+           hdrOptions.exposure == expected.exposure &&
+           hdrOptions.maxRadiance == expected.maxRadiance;
 }
 
 EnvironmentLoader::EnvironmentLoader(EnvironmentLoadOptions options)
@@ -257,7 +259,8 @@ EnvironmentPreparationState EnvironmentLoader::CapturePreparationState() const
     state.sourceOptions = options;
     state.hdrOptions = ResolveHDRIBLQualityProfile(options.quality,
                                                     options.exposure,
-                                                    options.applyGamma);
+                                                    options.applyGamma,
+                                                    options.maxRadiance);
     if (!ValidateHDRLoadOptions(state.hdrOptions))
     {
         return {};
@@ -278,6 +281,7 @@ uint64 EnvironmentLoader::ComputeImportOptionsHash(const EnvironmentLoadOptions&
     HashInteger(hash, static_cast<uint32>(options.quality));
     HashInteger(hash, std::bit_cast<uint32>(options.exposure));
     HashInteger(hash, options.applyGamma ? uint8{1} : uint8{0});
+    HashInteger(hash, std::bit_cast<uint32>(options.maxRadiance));
     return hash == 0 ? 1 : hash;
 }
 
@@ -299,7 +303,8 @@ ResourceLoadPreparationStateRef EnvironmentLoader::CreatePreparationState(
     state->hdrOptions = ResolveHDRIBLQualityProfile(
         options.quality,
         options.exposure,
-        options.applyGamma);
+        options.applyGamma,
+        options.maxRadiance);
     state->importOptionsHash = ComputeImportOptionsHash(options);
     if (!state->IsValid())
     {
@@ -376,7 +381,8 @@ bool EnvironmentLoader::ValidatePreparationState(
 bool EnvironmentLoader::ValidateOptions(const EnvironmentLoadOptions& options)
 {
     return options.quality <= HDRIBLQualityProfile::High &&
-           std::isfinite(options.exposure) && options.exposure > 0.0f;
+           std::isfinite(options.exposure) && options.exposure > 0.0f &&
+           std::isfinite(options.maxRadiance) && options.maxRadiance >= 0.0f;
 }
 
 bool EnvironmentLoader::ValidateHDRLoadOptions(const HDRLoadOptions& options)
@@ -385,7 +391,8 @@ bool EnvironmentLoader::ValidateHDRLoadOptions(const HDRLoadOptions& options)
            options.cubemapResolution != 0 && options.irradianceResolution != 0 &&
            options.prefilteredResolution != 0 && options.prefilteredMipLevels != 0 &&
            options.brdfLUTResolution != 0 && options.convolutionSamples != 0 &&
-           std::isfinite(options.exposure) && options.exposure > 0.0f;
+           std::isfinite(options.exposure) && options.exposure > 0.0f &&
+           std::isfinite(options.maxRadiance) && options.maxRadiance >= 0.0f;
 }
 
 std::string EnvironmentLoader::BuildDependencyIdentity(

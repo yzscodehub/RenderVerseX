@@ -464,6 +464,47 @@ TEST(HDRTextureLoaderValidation, SmallBrightSunLightsEveryNormalByItsCosine)
     }
 }
 
+TEST(HDRTextureLoaderValidation, SmallSunKeepsItsEnergyAtEveryCubemapSize)
+{
+    // A dark sky with a 4x4 pixel sun that most single samples would miss.
+    constexpr uint32 width = 1024;
+    constexpr uint32 height = 512;
+    constexpr float radiance = 50000.0f;
+    std::vector<float> sky(size_t{width} * height * 4, 0.0f);
+    double expected = 0.0;
+    for (uint32 y = 130; y < 134; ++y)
+    {
+        for (uint32 x = 400; x < 404; ++x)
+        {
+            sky[(size_t{y} * width + x) * 4] = radiance;
+            const double elevation = (0.5 - (y + 0.5) / height) * glm::pi<double>();
+            expected += radiance * std::cos(elevation) * (glm::pi<double>() / height) *
+                        (glm::two_pi<double>() / width);
+        }
+    }
+
+    HDRTextureLoader loader;
+    for (const uint32 size : {16u, 64u, 128u, 256u})
+    {
+        const CubemapFaces cubemap = loader.EquirectangularToCubemap(sky.data(), width, height, size);
+        double actual = 0.0;
+        for (const auto& face : cubemap.faces)
+        {
+            for (uint32 y = 0; y < size; ++y)
+            {
+                for (uint32 x = 0; x < size; ++x)
+                {
+                    const double u = (x + 0.5) / size * 2.0 - 1.0;
+                    const double v = (y + 0.5) / size * 2.0 - 1.0;
+                    actual += face[(size_t{y} * size + x) * 4] * 4.0 / (size * size) /
+                              std::pow(1.0 + u * u + v * v, 1.5);
+                }
+            }
+        }
+        EXPECT_NEAR(actual, expected, expected * 0.1) << size;
+    }
+}
+
 TEST(HDRTextureLoaderValidation, PrefilteredMapHandlesZeroSamplesAndOneMip)
 {
     HDRTextureLoader loader;

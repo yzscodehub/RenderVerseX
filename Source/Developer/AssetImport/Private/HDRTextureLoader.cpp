@@ -29,13 +29,15 @@ namespace RVX::Resource
     HDRLoadOptions ResolveHDRIBLQualityProfile(
         HDRIBLQualityProfile profile,
         float exposure,
-        bool applyGamma)
+        bool applyGamma,
+        float maxRadiance)
     {
         HDRLoadOptions options;
         options.generateCubemap = true;
         options.generateIBL = true;
         options.applyGamma = applyGamma;
         options.exposure = exposure;
+        options.maxRadiance = maxRadiance;
 
         switch (profile)
         {
@@ -111,6 +113,26 @@ namespace RVX::Resource
             TextureHandle prefiltered(ibl.prefilteredMap);
             TextureHandle brdfLUT(ibl.brdfLUT);
             ibl = {};
+        }
+
+        /** Scales the whole pixel down, which keeps its color. */
+        void LimitRadiance(std::vector<float>& pixels, float maxRadiance)
+        {
+            if (maxRadiance <= 0.0f)
+            {
+                return;
+            }
+            for (size_t pixel = 0; pixel + 3 < pixels.size(); pixel += 4)
+            {
+                const float brightest = std::max({pixels[pixel], pixels[pixel + 1], pixels[pixel + 2]});
+                if (brightest > maxRadiance)
+                {
+                    for (size_t channel = 0; channel < 3; ++channel)
+                    {
+                        pixels[pixel + channel] *= maxRadiance / brightest;
+                    }
+                }
+            }
         }
 
         Vec3 SampleCubemapNearest(const CubemapFaces& envMap, const Vec3& direction)
@@ -297,6 +319,7 @@ namespace RVX::Resource
             stream << "hdr_equirect_v1|path=" << absolutePath;
             AppendBoolOption(stream, "applyGamma", options.applyGamma);
             AppendFloatOption(stream, "exposure", options.exposure);
+            AppendFloatOption(stream, "maxRadiance", options.maxRadiance);
             return stream.str();
         }
 
@@ -308,6 +331,7 @@ namespace RVX::Resource
                    << "|resolution=" << options.cubemapResolution;
             AppendBoolOption(stream, "applyGamma", options.applyGamma);
             AppendFloatOption(stream, "exposure", options.exposure);
+            AppendFloatOption(stream, "maxRadiance", options.maxRadiance);
             return stream.str();
         }
 
@@ -315,10 +339,11 @@ namespace RVX::Resource
                                                 const HDRLoadOptions& options)
         {
             std::ostringstream stream;
-            stream << "ibl_environment_v1|path=" << absolutePath
+            stream << "ibl_environment_v2|path=" << absolutePath
                    << "|resolution=" << options.cubemapResolution;
             AppendBoolOption(stream, "applyGamma", options.applyGamma);
             AppendFloatOption(stream, "exposure", options.exposure);
+            AppendFloatOption(stream, "maxRadiance", options.maxRadiance);
             return stream.str();
         }
 
@@ -331,6 +356,7 @@ namespace RVX::Resource
                    << "|irradianceResolution=" << options.irradianceResolution;
             AppendBoolOption(stream, "applyGamma", options.applyGamma);
             AppendFloatOption(stream, "exposure", options.exposure);
+            AppendFloatOption(stream, "maxRadiance", options.maxRadiance);
             return stream.str();
         }
 
@@ -338,13 +364,14 @@ namespace RVX::Resource
                                                 const HDRLoadOptions& options)
         {
             std::ostringstream stream;
-            stream << "ibl_prefiltered_v1|path=" << absolutePath
+            stream << "ibl_prefiltered_v2|path=" << absolutePath
                    << "|envResolution=" << options.cubemapResolution
                    << "|prefilteredResolution=" << options.prefilteredResolution
                    << "|mips=" << options.prefilteredMipLevels
                    << "|samples=" << std::max(1u, options.convolutionSamples);
             AppendBoolOption(stream, "applyGamma", options.applyGamma);
             AppendFloatOption(stream, "exposure", options.exposure);
+            AppendFloatOption(stream, "maxRadiance", options.maxRadiance);
             return stream.str();
         }
 
@@ -605,6 +632,8 @@ namespace RVX::Resource
             }
         }
 
+        LimitRadiance(pixels, options.maxRadiance);
+
         // Convert to cubemap if requested
         if (options.generateCubemap)
         {
@@ -750,6 +779,8 @@ namespace RVX::Resource
             }
         }
 
+        LimitRadiance(pixels, options.maxRadiance);
+
         // Generate environment cubemap
         CubemapFaces envCubemap = EquirectangularToCubemap(
             pixels.data(), width, height, options.cubemapResolution, cancellationRequested);
@@ -875,6 +906,9 @@ namespace RVX::Resource
     {
         CubemapFaces result;
         result.faceSize = cubemapSize;
+        // A texel in the middle of a face covers this many source pixels along each axis.
+        const auto samplesPerAxis = std::max(1u, static_cast<uint32_t>(
+            std::ceil(static_cast<float>(width) / (PI * static_cast<float>(std::max(1u, cubemapSize))))));
 
         for (int face = 0; face < CubemapFaces::FACE_COUNT; ++face)
         {
@@ -892,41 +926,39 @@ namespace RVX::Resource
                 }
                 for (uint32_t x = 0; x < cubemapSize; ++x)
                 {
-                    // Convert pixel coordinates to direction
-                    float u = (static_cast<float>(x) + 0.5f) / cubemapSize * 2.0f - 1.0f;
-                    float v = (static_cast<float>(y) + 0.5f) / cubemapSize * 2.0f - 1.0f;
-
-                    Vec3 dir = GetCubemapDirection(static_cast<CubemapFaces::Face>(face), u, v);
-                    dir = glm::normalize(dir);
-
-                    // Convert direction to equirectangular coordinates
-                    Vec2 uv = DirectionToEquirectangular(dir);
-
-                    // Sample equirectangular map (bilinear interpolation)
-                    float fx = uv.x * (width - 1);
-                    float fy = uv.y * (height - 1);
-                    
-                    int x0 = static_cast<int>(fx);
-                    int y0 = static_cast<int>(fy);
-                    int x1 = std::min(x0 + 1, static_cast<int>(width) - 1);
-                    int y1 = std::min(y0 + 1, static_cast<int>(height) - 1);
-                    
-                    float tx = fx - x0;
-                    float ty = fy - y0;
-
-                    size_t dstIdx = (y * cubemapSize + x) * 4;
-
-                    for (int c = 0; c < 4; ++c)
+                    // Average the whole area that this texel covers. A single
+                    // sample would hit or miss small bright parts like the sun.
+                    std::array<float, 4> sum{};
+                    for (uint32_t sample = 0; sample < samplesPerAxis * samplesPerAxis; ++sample)
                     {
-                        float c00 = equirectData[(y0 * width + x0) * 4 + c];
-                        float c10 = equirectData[(y0 * width + x1) * 4 + c];
-                        float c01 = equirectData[(y1 * width + x0) * 4 + c];
-                        float c11 = equirectData[(y1 * width + x1) * 4 + c];
+                        const float u = (static_cast<float>(x) + (static_cast<float>(sample % samplesPerAxis) + 0.5f) /
+                                             samplesPerAxis) / cubemapSize * 2.0f - 1.0f;
+                        const float v = (static_cast<float>(y) + (static_cast<float>(sample / samplesPerAxis) + 0.5f) /
+                                             samplesPerAxis) / cubemapSize * 2.0f - 1.0f;
+                        const Vec2 uv = DirectionToEquirectangular(
+                            glm::normalize(GetCubemapDirection(static_cast<CubemapFaces::Face>(face), u, v)));
 
-                        float c0 = c00 * (1.0f - tx) + c10 * tx;
-                        float c1 = c01 * (1.0f - tx) + c11 * tx;
-
-                        result.faces[face][dstIdx + c] = c0 * (1.0f - ty) + c1 * ty;
+                        const float fx = uv.x * (width - 1);
+                        const float fy = uv.y * (height - 1);
+                        const int x0 = static_cast<int>(fx);
+                        const int y0 = static_cast<int>(fy);
+                        const int x1 = std::min(x0 + 1, static_cast<int>(width) - 1);
+                        const int y1 = std::min(y0 + 1, static_cast<int>(height) - 1);
+                        const float tx = fx - x0;
+                        const float ty = fy - y0;
+                        for (int c = 0; c < 4; ++c)
+                        {
+                            const float top = equirectData[(y0 * width + x0) * 4 + c] * (1.0f - tx) +
+                                              equirectData[(y0 * width + x1) * 4 + c] * tx;
+                            const float bottom = equirectData[(y1 * width + x0) * 4 + c] * (1.0f - tx) +
+                                                 equirectData[(y1 * width + x1) * 4 + c] * tx;
+                            sum[c] += top * (1.0f - ty) + bottom * ty;
+                        }
+                    }
+                    for (size_t c = 0; c < 4; ++c)
+                    {
+                        result.faces[face][(size_t{y} * cubemapSize + x) * 4 + c] =
+                            sum[c] / static_cast<float>(samplesPerAxis * samplesPerAxis);
                     }
                 }
             }
