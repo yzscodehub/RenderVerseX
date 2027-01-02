@@ -1,109 +1,124 @@
 # 模块扩展
 
-物理、音频、脚本、UI 这类模块目前不在仓库里，以后可能加入。本页规定怎样接入。
-接口是设计草图，尚未实现。
+状态：设计稿，等待确认。确认后按[路线图](../roadmap.md) 4.6 实施。
 
 ## 目标
 
 **加入或移除一个可选模块，只改它自己的目录和应用的装配代码，不改 Engine、Scene、ECS 和 Render。**
 
-这条可以直接检查：测试里放一个最小模块，它注册片段、处理器、资源类型和销毁确认，
-并且核心模块不包含它的任何头文件。
+粒子、水、植被先用这套接口，以后的物理、音频也走同一条路。动画、资源、相机属于核心，不做成模块。
 
 ## 现状为什么做不到
 
-以提交 `9bbb6245` 为准，Scene、ECS、World、Engine 里直接提到物理、音频或脚本的地方有 340 处，
-分布在 18 个文件：
+2027-01-02 统计，核心代码里有约 2200 行直接写着粒子、水、地形、植被或物理的名字，分布在 68 个文件。
 
-| 写死的位置 | 内容 |
+| 写死的位置 | 每加一个模块要改的地方 |
 | --- | --- |
-| `CleanupDomain` 枚举 | 每个模块占一个固定的位，销毁流程按它等待确认 |
-| `ProcessorPhase` 枚举 | 含有 `SceneToPhysics`、`PhysicsSimulation` 等阶段 |
-| `Scene/ECS/` 下的片段头文件 | 物理、音频、脚本的数据定义在 Scene 里 |
-| `WorldFeatureConfig`、`WorldEcsRuntimeCompositionOptions` | 每个模块一个开关或指针 |
+| `CleanupDomain`、`VisitCleanupFragments` | 加一个固定的位，登记它的片段 |
+| `WorldEcsRuntimeComposition` | 创建、注册、诊断、两处收尾检查，同样的代码抄一遍 |
+| `SceneFeatureSnapshotStore`、提取器、`RenderSceneDatabase` | 为它的数据各加一套存储、比较、增删和校验 |
+| `RenderFeatureChannelId`、`PassPriority` | 加编号，决定画在哪一步 |
+| `ProcessorPhase` | 阶段名里直接写着 `SceneToPhysics`、`PhysicsSimulation` |
 | 固定步长 | 取自物理配置 |
 
 ## 接入方式
 
-应用在启动时明确写出要用哪些模块。不使用静态对象自动注册，第一版也不支持动态加载。
+应用启动时写明用哪些模块。不自动注册，也不支持动态加载。
 
 ```cpp
 Engine engine(std::move(dependencies));
-engine.AddModule<EffectsModule>();
-engine.AddModule<PhysicsModule>(physicsConfig);   // 以后加入时，只多这一行
-engine.Initialize();
+engine.AddModule(std::make_unique<ParticleModule>());
+engine.AddModule(std::make_unique<WaterModule>());
+engine.Initialize();      // 缺少必需的模块时失败，并说明缺什么
 ```
 
-模块实现两个接口，一个跟随引擎，一个跟随 World。
+模块最多有三部分，用不到的不写：
+
+| 部分 | 生命周期 | 所在线程 | 做什么 |
+| --- | --- | --- | --- |
+| `IEngineModule` | 和 Engine 相同 | 主线程 | 声明自己需要什么、提供什么 |
+| `IWorldModule` | 每个 World 一个 | 主线程 | 处理器，片段对应的运行时对象 |
+| `IRenderModule` | 和渲染器相同 | 渲染线程 | 把数据画出来 |
 
 ```cpp
 class IEngineModule
 {
 public:
     virtual ~IEngineModule() = default;
-    virtual ModuleInfo GetInfo() const = 0;                        // 名字和依赖的模块
-    virtual bool Register(EngineModuleRegistry& registry) = 0;     // 启动时调用一次
-    virtual std::unique_ptr<IWorldModule> CreateWorldModule(WorldModuleContext& context);
-    virtual void Shutdown() {}
+    virtual ModuleInfo GetInfo() const = 0;                    // 名字，依赖的模块
+    virtual void Register(ModuleRegistry& registry) = 0;       // 启动时调用一次
+    virtual std::unique_ptr<IWorldModule> CreateWorldModule(WorldModuleContext& world) { return nullptr; }
+    virtual std::unique_ptr<IRenderModule> CreateRenderModule() { return nullptr; }
 };
 
 class IWorldModule
 {
 public:
     virtual ~IWorldModule() = default;
-    virtual bool RegisterProcessors(ProcessorRegistrar& registrar) = 0;
-    virtual bool IsDrained() const { return true; }                // 销毁 World 前是否已收尾
+    virtual void RegisterProcessors(ProcessorRegistrar& processors) = 0;
+    virtual bool Release(ECS::EntityHandle entity) = 0;        // 实体要销毁了。收尾完成才返回 true
 };
 ```
 
-模块可以注册下面这些内容，其他事情不需要引擎知道。
+`Register` 里能登记四种东西，其他事情引擎不需要知道：
 
-| 注册项 | 用途 |
+| 登记 | 例子 |
 | --- | --- |
-| 片段 | 定义在模块自己的头文件里，ECS 不需要事先知道 |
-| 处理器 | 声明所在阶段、先后关系和读写的数据 |
-| 销毁确认 | 声明哪些片段销毁前需要自己收尾，引擎在注册时分配标识 |
-| 资源加载器 | 新的资源类型 |
-| 服务 | 供其他模块查询的接口 |
-| 渲染功能 | 需要画东西的模块，提供数据格式和对应的渲染功能 |
+| `registry.Own<ParticleEmitter, ParticleState>()` | 这些片段归我，销毁前问我 |
+| `registry.AddRenderChannel<ParticleRenderItem>()` | 我有这种数据要交给渲染 |
+| `registry.AddLoader(...)` | 新的资源类型 |
+| `registry.Provide<ISceneRaycast>(...)` | 给其他模块用的服务。对方用 `Find` 取，可能没有 |
 
-## 对核心的要求
-
-1. **阶段用通用名字。** 固定步长内分为步前、步中、步后，不出现具体模块的名字。
-2. **销毁只等待已注册的模块。** 实体带有无人负责的片段时，在添加片段时报错，而不是销毁时一直等待。
-3. **时钟归 Engine。** 固定步长是引擎配置，所有模块使用同一个时钟。
-4. **模块之间通过接口协作。** 例如音频需要遮挡信息时，查询“场景射线检测”这个服务接口。
-   没有模块提供它，音频就不做遮挡，照常运行。现有的音频模块直接依赖物理模块，不符合这一条。
-5. **缺少依赖时启动失败。** 必需的模块没有装配，初始化直接报错并说明缺什么。
-
-## 用两个例子检验
-
-| | 物理 | 音频 |
-| --- | --- | --- |
-| 片段 | 刚体、碰撞体、物理状态 | 发声体、听者、播放状态 |
-| 处理器 | 步前写入场景变化，步中模拟，步后写回变换 | 变换更新之后同步位置和播放请求 |
-| 销毁确认 | 移除刚体 | 停止播放，归还声音 |
-| 资源类型 | 碰撞网格 | 音频片段 |
-| 提供的服务 | 场景射线检测 | 无 |
-| 使用的服务 | 无 | 射线检测，可选 |
-| 线程 | 使用工作线程 | 自己的设备回调线程，通过队列交换数据 |
-| 渲染功能 | 调试画线，可选 | 无 |
-
-两个模块都不需要修改引擎核心，说明上面的注册项够用。加入新模块时先填这张表，
-填不进去再考虑扩展接口。
-
-## 目录
+## 数据怎样到渲染
 
 ```text
-Source/Runtime/<模块>/
-  Include/<模块>/    公开接口、片段、配置、模块类
-  Private/           实现
-  CMakeLists.txt     逻辑部分和场景桥接各一个构建目标
+IWorldModule  ──Publish(实体, 值)──▶  通用通道  ──▶  RenderScene  ──▶  IRenderModule
+   主线程                          引擎只搬运，不看内容                     渲染线程
 ```
 
-逻辑部分不依赖 Scene，可以单独测试。场景桥接负责在 ECS 和逻辑之间搬运数据。
+通道里的类型必须能复制、能比较、不含指针，编译时检查。引擎按实体保存，没变化的不重复发送，
+实体销毁时自动移除。增删、比较、版本号和校验只写一份，代替现在每个模块一套的代码。
 
-## 第一批使用者
+## 画在哪一步
 
-粒子、水和植被先改用这套机制接入。它们现在就在用，能立刻检验接口是否合适，
-不必等到物理或音频加入时才发现问题。
+模块不能随意插队，只能从固定的几个位置里选：
+
+| 位置 | 方式 | 谁用 |
+| --- | --- | --- |
+| 深度、阴影、不透明 | 在渲染器已有的 Pass 里提交绘制 | 植被、地表 |
+| 不透明之后 | 添加自己的 Pass，能读场景颜色和深度 | 水 |
+| 透明 | 把每个绘制连同距离交给统一的列表，由渲染器从远到近排序 | 粒子 |
+| 调试 | 添加自己的 Pass，画在最后 | 物理画线 |
+
+透明绘制统一排序，就解决了现在粒子和玻璃先后顺序不对的问题。
+
+## 核心要改的地方
+
+1. **销毁。** 引擎给每个登记了片段的模块分配一个标识，取代 `CleanupDomain` 枚举。
+   添加没人负责的片段当场报错，而不是销毁时一直等。
+2. **阶段。** 固定步长内的阶段改叫步前、步中、步后。`ProcessorPhase` 里不再出现模块的名字。
+3. **时钟。** 固定步长和每帧最多几步成为引擎配置，所有模块共用。
+4. **运行时对象表。** 现在粒子、水各写了一套“实体对应哪个运行时对象”的表和对账逻辑，
+   合成一个公共的工具类，模块只写创建、更新和释放。
+
+## 怎样检验
+
+测试里放一个最小模块，它注册一个片段、一个处理器、一种渲染数据和一个服务，画一个纯色方块。检查：
+
+- 核心目录里搜不到它的名字；
+- 不装配它，其他一切照常；
+- World 销毁时等它收尾，收尾之前实体不回收；
+- 两个 World 各有一份，互不影响。
+
+`Tools/modules.py` 去掉 Engine 对可选模块的例外，以后谁再让核心依赖可选模块，检查就失败。
+
+## 实施顺序
+
+1. 固定步长和阶段改名，画面和行为不变。
+2. 模块接口、片段归属、公共的运行时对象表，加上最小模块。
+3. 通用渲染通道，加上最小模块的绘制。
+4. 水接入，验证“不透明之后”。
+5. 粒子接入，验证透明排序。
+6. 植被、地表和河流接入，删除旧的固定通道，包括已经没人用的地形通道。
+
+第 1–3 步属于 4.6，第 4–6 步属于 4.8。
