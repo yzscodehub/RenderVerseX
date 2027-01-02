@@ -30,6 +30,13 @@ python Tools/rvx.py check
 | `native` | 在 DX12 和 Vulkan 上实际运行 | 是，窗口不能被完全遮住 |
 | `shipping` | 出货版，见[出货验证](shipping-validation.md) | 部分 |
 
+`check` 有几处检查不到：
+
+- `native` 组在 Windows 上只运行 DX12 的测试。改到 `RHI_Vulkan` 时，另外运行
+  `build/win_x64_release/Tests/Release/VulkanValidation.exe`。
+- 有两个测试需要 PowerShell 7，没有安装时不运行。
+- 鼠标键盘操作、窗口最小化和 Linux 编译没有自动测试。
+
 只运行一个测试：
 
 ```

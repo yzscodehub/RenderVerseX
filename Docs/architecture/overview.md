@@ -8,7 +8,7 @@
 
 ```text
 应用              样例、启动器、测试：决定装配哪些模块
-可选模块          粒子、水、植被，以后的物理、音频等
+可选模块          粒子、水，以后的物理、音频等
 Engine            主循环、模块装配、场景到渲染的数据提取
 RenderPipeline    编排一帧，选择渲染路径
 RenderFeatures    阴影、AO、反射、GI、后处理，彼此不依赖
@@ -34,7 +34,7 @@ Core  Geometry  HAL
 | Scene | 场景运行时、变换、空间索引、相机 | Scene、World |
 | Resource | 资源加载、缓存、流送、释放 | ResourceRuntime、AssetContracts、ResourceSceneAdapters |
 | Animation | 骨骼动画 | Animation、AnimationSceneAdapters |
-| Effects | 粒子、水、植被和河流 | Particle、Water、Nature |
+| Effects | 粒子、水和河流 | Particle、Water、Nature |
 | RHI、RHI_DX12、RHI_Vulkan | 图形接口和后端 | 同名模块、RHI_BackendFactory |
 | Shader | 着色器程序的接口和加载 | ShaderContracts、ShaderRuntime |
 | RenderContracts | 场景和渲染之间的数据格式 | 同名模块 |
