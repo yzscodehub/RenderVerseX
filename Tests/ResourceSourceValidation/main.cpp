@@ -7,6 +7,8 @@
 #include "Resource/Loader/CookedTextureLoader.h"
 #include "Resource/ResourceManager.h"
 #include "Resource/ResourceSubsystem.h"
+#include "Resource/Types/MaterialResource.h"
+#include "Resource/Types/ModelResource.h"
 #include "Resource/Types/TextureResource.h"
 #include "ResourceSource/PollingResourceChangeMonitor.h"
 
@@ -215,6 +217,51 @@ TEST(ResourceSourceValidation, DevelopmentSubsystemReceivesChangeMonitor)
         subsystem.GetManager().GetHotReloadDiagnostic().watcherInitialized);
     subsystem.Deinitialize();
     EXPECT_FALSE(subsystem.GetManager().IsInitialized());
+}
+
+TEST(ResourceSourceValidation, SourceModelBindsEveryTextureItsMaterialUses)
+{
+    // A slot without its texture keeps the material, and with it the model, from ever being uploaded.
+    using namespace RVX::Resource;
+    TemporaryDirectory root;
+    WriteFile(root.Get() / "glass.gltf",
+              R"({
+  "asset": {"version": "2.0"}, "scene": 0, "scenes": [{"nodes": [0]}], "nodes": [{"mesh": 0}],
+  "extensionsUsed": ["KHR_materials_transmission", "KHR_materials_volume", "KHR_materials_specular"],
+  "meshes": [{"primitives": [{"attributes": {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2}, "indices": 3, "material": 0}]}],
+  "materials": [{"extensions": {
+    "KHR_materials_transmission": {"transmissionFactor": 1, "transmissionTexture": {"index": 0}},
+    "KHR_materials_volume": {"thicknessFactor": 0.1, "thicknessTexture": {"index": 0}},
+    "KHR_materials_specular": {"specularTexture": {"index": 0}}}}],
+  "textures": [{"source": 0}],
+  "images": [{"uri": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII="}],
+  "accessors": [
+    {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0]},
+    {"bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC3"},
+    {"bufferView": 2, "componentType": 5126, "count": 3, "type": "VEC2"},
+    {"bufferView": 3, "componentType": 5123, "count": 3, "type": "SCALAR"}],
+  "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 36}, {"buffer": 0, "byteOffset": 36, "byteLength": 36},
+    {"buffer": 0, "byteOffset": 72, "byteLength": 24}, {"buffer": 0, "byteOffset": 96, "byteLength": 6}],
+  "buffers": [{"byteLength": 102, "uri": "data:application/octet-stream;base64,)"
+              "AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAAAAAAAAAAAAAAAIA/AAAAAAAAAAAAAIA/AAAAAAAAAAAAAIA/"
+              "AAAAAAAAAAAAAIA/AAAAAAAAAAAAAIA/AAABAAIA"
+              R"("}]})");
+
+    ResourceManagerConfig config;
+    config.asyncThreadCount = 0;
+    config.runtimePolicy.mode = ResourceRuntimeMode::Editor;
+    config.runtimePolicy.allowSourceAssetReads = true;
+    config.runtimePolicy.sourceRoot = root.Get().string();
+    ResourceManager manager;
+    manager.Initialize(config, RVX::CreateDevelopmentResourceManagerDependencies());
+    const auto model = manager.Load<ModelResource>("source://glass.gltf");
+    ASSERT_TRUE(model);
+    ASSERT_EQ(model->GetMaterials().size(), 1u);
+    const auto& material = model->GetMaterials().front();
+    EXPECT_EQ(material->GetMaterialDefinition().textureSlots.size(), 3u);
+    EXPECT_TRUE(material->GetTexture("transmission"));
+    EXPECT_TRUE(material->GetTexture("thickness"));
+    EXPECT_TRUE(material->GetTexture("specular"));
 }
 
 TEST(ResourceSourceValidation, DamagedTextureRecoversOnTheNextFileEdit)
