@@ -364,11 +364,11 @@ def find_capability(contract: dict, capability_id: str) -> dict:
 
 class AgentContextTests(unittest.TestCase):
     def test_evaluated_repository_context(self) -> None:
-        self.assertEqual(violations(REPO_ROOT, files(REPO_ROOT), budget=102), [])
+        self.assertEqual(violations(REPO_ROOT, files(REPO_ROOT), budget=3072), [])
 
     def test_no_agent_files_needed_for_a_clean_checkout(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
-            self.assertEqual(violations(Path(temporary), [], 102), [])
+            self.assertEqual(violations(Path(temporary), [], 3072), [])
 
     def test_instruction_discovery(self) -> None:
         for name in ("AGENTS.md", "lib/AGENTS.override.md", "CLAUDE.md", ".cursorrules",

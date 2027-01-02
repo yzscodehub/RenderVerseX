@@ -15,3 +15,5 @@
 | [0009](0009-gi-before-virtual-geometry.md) | 先做 GI，再做虚拟几何 | 已接受 |
 | [0010](0010-tools-and-validation.md) | 脚本只留一个入口，验证从简 | 已接受 |
 | [0011](0011-documentation.md) | 文档只保留少量页面 | 已接受 |
+| [0012](0012-simpler-gates.md) | 简化检查规则 | 已接受 |
+| [0013](0013-experiments-in-branches.md) | 实验放在单独的分支 | 已接受 |
