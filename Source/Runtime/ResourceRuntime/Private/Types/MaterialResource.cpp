@@ -158,19 +158,24 @@ namespace
         MaterialStaticDescriptor& descriptor = definition.descriptor;
         MaterialSourceData& parameters = definition.parameters;
 
+        // glTF describes glass as an opaque surface that transmits light. It has to be
+        // drawn after the scene behind it, like blended surfaces. Cooking does the same.
+        // The texture scales the factor, so a factor of zero transmits nothing.
+        const bool transmits = material.GetWorkflow() != MaterialWorkflow::Unlit &&
+                               material.GetTransmissionFactor() > 0.0f;
+        const Material::AlphaMode alphaMode =
+            transmits ? Material::AlphaMode::Blend : material.GetAlphaMode();
         descriptor.shadingModel = material.GetWorkflow() == MaterialWorkflow::Unlit
             ? MaterialShadingModel::Unlit
-            : material.GetTransmissionFactor() != 0.0f ||
-                    material.GetTransmissionTexture().has_value()
-                ? MaterialShadingModel::ThinTransmission
-                : MaterialShadingModel::StandardLit;
+            : transmits ? MaterialShadingModel::ThinTransmission
+                        : MaterialShadingModel::StandardLit;
         descriptor.programFamily = std::string(GetMaterialProgramFamily(
             descriptor.shadingModel));
         descriptor.cullMode = material.IsDoubleSided()
             ? MaterialCullMode::NoCull
             : MaterialCullMode::Back;
 
-        switch (material.GetAlphaMode())
+        switch (alphaMode)
         {
             case Material::AlphaMode::Mask:
                 descriptor.blendMode = MaterialBlendMode::Masked;
@@ -207,11 +212,14 @@ namespace
         parameters.clearcoatFactor = material.GetClearcoatFactor();
         parameters.clearcoatRoughness = material.GetClearcoatRoughness();
         parameters.clearcoatNormalScale = material.GetClearcoatNormalScale();
-        parameters.transmission = material.GetTransmissionFactor();
-        parameters.indexOfRefraction = material.GetIndexOfRefraction();
-        parameters.thickness = material.GetThicknessFactor();
-        parameters.attenuationColor = material.GetAttenuationColor();
-        parameters.attenuationDistance = material.GetAttenuationDistance();
+        if (transmits)
+        {
+            parameters.transmission = material.GetTransmissionFactor();
+            parameters.indexOfRefraction = material.GetIndexOfRefraction();
+            parameters.thickness = material.GetThicknessFactor();
+            parameters.attenuationColor = material.GetAttenuationColor();
+            parameters.attenuationDistance = material.GetAttenuationDistance();
+        }
         parameters.alphaCutoff = material.GetAlphaCutoff();
         parameters.workflow = material.GetWorkflow() == MaterialWorkflow::SpecularGlossiness
             ? MaterialSourceWorkflow::SpecularGlossiness
@@ -250,12 +258,15 @@ namespace
         AddSlotDefinition(
             definition, MaterialTextureSlot::ClearcoatNormal,
             material.GetClearcoatNormalTexture());
-        AddSlotDefinition(
-            definition, MaterialTextureSlot::Transmission,
-            material.GetTransmissionTexture());
-        AddSlotDefinition(
-            definition, MaterialTextureSlot::Thickness,
-            material.GetThicknessTexture());
+        if (transmits)
+        {
+            AddSlotDefinition(
+                definition, MaterialTextureSlot::Transmission,
+                material.GetTransmissionTexture());
+            AddSlotDefinition(
+                definition, MaterialTextureSlot::Thickness,
+                material.GetThicknessTexture());
+        }
         return definition;
     }
 

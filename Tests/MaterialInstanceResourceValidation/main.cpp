@@ -225,6 +225,31 @@ namespace
         std::shared_ptr<Material> m_retainedPrimarySource;
     };
 
+    TEST(MaterialResourceValidation, OpaqueGlassFromGltfIsDrawnAfterTheScene)
+    {
+        auto glass = std::make_shared<Material>("Glass");
+        glass->SetAlphaMode(Material::AlphaMode::Opaque);
+        glass->SetTransmissionFactor(1.0f);
+        glass->SetThicknessFactor(0.5f);
+        MaterialResource resource;
+        ASSERT_TRUE(resource.SetMaterialData(glass));
+        const MaterialDefinition& definition = resource.GetMaterialDefinition();
+        EXPECT_EQ(definition.descriptor.shadingModel, MaterialShadingModel::ThinTransmission);
+        EXPECT_EQ(definition.descriptor.blendMode, MaterialBlendMode::AlphaBlend);
+        EXPECT_EQ(definition.parameters.alphaMode, MaterialSourceAlphaMode::Blend);
+
+        // The texture only scales the factor. Without one the surface stays solid.
+        auto solid = std::make_shared<Material>("Solid");
+        solid->SetThicknessFactor(0.5f);
+        TextureInfo texture;
+        texture.texturePath = "transmission.png";
+        solid->SetTransmissionTexture(texture);
+        MaterialResource other;
+        ASSERT_TRUE(other.SetMaterialData(solid));
+        EXPECT_EQ(other.GetMaterialDefinition().descriptor.shadingModel, MaterialShadingModel::StandardLit);
+        EXPECT_EQ(other.GetMaterialDefinition().descriptor.blendMode, MaterialBlendMode::Opaque);
+    }
+
     TEST_F(MaterialInstanceResourceFixture, ParentAndInstanceRemainIsolated)
     {
         const MaterialInstanceCreateResult created = Create();
