@@ -22,7 +22,6 @@
 #include "Scenes/SceneLifecycleSample.h"
 #include "Scenes/StylizedMaterialsSample.h"
 #include "Scenes/TemporalAASample.h"
-#include "Scenes/TransparentMaterialsSample.h"
 #include "Scenes/WaterSurfaceSample.h"
 #include "Samples/SampleManifest.h"
 #include "Samples/SampleRegistry.h"
@@ -112,8 +111,6 @@ namespace RVX
                RegisterBuiltInSample<TemporalAASample>(
                    manifest, registry, outError) &&
                RegisterBuiltInSample<StylizedMaterialsSample>(
-                   manifest, registry, outError) &&
-               RegisterBuiltInSample<TransparentMaterialsSample>(
                    manifest, registry, outError) &&
                RegisterBuiltInSample<ParticleFireSample>(
                    manifest, registry, outError) &&

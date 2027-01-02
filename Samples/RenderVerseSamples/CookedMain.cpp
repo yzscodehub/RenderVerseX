@@ -22,7 +22,7 @@ namespace
         std::string_view sampleId) noexcept
     {
         return sampleId == "render-quality-lab" || sampleId == "model-viewer" ||
-               sampleId == "pbr-materials" || sampleId == "transparent-materials" ||
+               sampleId == "pbr-materials" ||
                sampleId == "authored-living-room" || sampleId == "roadside-station" ||
                sampleId == "bistro-showcase" || sampleId == "rainfall-gorge";
     }

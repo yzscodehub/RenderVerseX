@@ -193,7 +193,7 @@ def scene_tree(base, scene):
     tool.SCENE_ASSETS[scene] = [e["id"] for e in entries]
     catalog = write(root/"catalog.json", tool.encoded(dict(schemaId="RVX.SampleAssetCatalog",
                                                            schemaVersion=4, assets=entries)))
-    rows = [dict(id=key) for key in ("render-quality-lab", "model-viewer", "pbr-materials", "transparent-materials")]
+    rows = [dict(id=key) for key in ("render-quality-lab", "model-viewer", "pbr-materials")]
     rows.append(dict(id=scene, cookedAssetIds=[e["id"] for e in entries]))
     write(root/"renderverse-samples.json", tool.encoded(dict(schema="RVX.SampleManifest", schemaVersion=1, samples=rows)))
     field = "sampleManifest" if scene == "bistro-showcase" else "manifest"

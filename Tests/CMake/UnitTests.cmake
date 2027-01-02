@@ -174,16 +174,6 @@ rvx_add_validation_test(
     TIMEOUT 30
     WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
 )
-rvx_add_validation_test(
-    LANE unit
-    NAME TransparencyShowcaseReviewSelfTest
-    COMMAND ${Python3_EXECUTABLE}
-        ${CMAKE_SOURCE_DIR}/Tests/RenderQuality/test_transparency_showcase.py -v
-    REQUIRED_FILES ${CMAKE_SOURCE_DIR}/Scripts/check_render_quality_transparency.py
-    TAGS subsystem.render trait.contract suite.transparency
-    TIMEOUT 30
-    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
-)
 set(RVX_VISUAL_GOLDEN_REPORT_SELFTEST_IMAGE
     "${CMAKE_CURRENT_SOURCE_DIR}/Golden/ModelViewer/R7_DX11_320x180.ppm")
 if(EXISTS "${RVX_VISUAL_GOLDEN_REPORT_SELFTEST_IMAGE}")
