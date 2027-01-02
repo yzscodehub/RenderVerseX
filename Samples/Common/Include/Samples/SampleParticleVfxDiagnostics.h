@@ -140,8 +140,9 @@ namespace RVX
                    additiveBatchCount == 0 && softDepthRequested &&
                    softDepthRequired && softDepthSnapshotReady &&
                    softDepthLinearizationReady && softDepthEnabled &&
+                   // Premultiplied smoke uses weighted blending. Its composite
+                   // writes the reactive mask, not the particle draws.
                    !softDepthOptionalFallback && reactiveMaskRequested &&
-                   reactiveMaskWriteEnabled && reactiveMaskWriteDrawCount != 0 &&
                    !distortionRequested && !distortionPassScheduled &&
                    !distortionPassExecuted && !distortionCompositeExecuted;
         }
