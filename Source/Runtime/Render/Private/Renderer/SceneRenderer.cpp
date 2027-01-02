@@ -8846,52 +8846,39 @@ void SceneRenderer::BuildRenderGraph()
                 m_viewData.viewportWidth, m_viewData.viewportHeight},
             m_sceneColorFormatPolicy.toneMappingOutputFormat,
             RHISampleCount::Count1};
-    postProcessRecordContext.frameInputs.depth = m_viewData.depthTarget;
-    postProcessRecordContext.frameInputs.velocity = m_viewData.velocityTarget;
-    postProcessRecordContext.frameInputs.reactiveMask =
-        m_viewData.reactiveMaskTarget;
-    postProcessRecordContext.frameInputs.exposureState =
-        m_viewData.exposureState;
-    postProcessRecordContext.frameInputs.exposureStateContentHash =
-        exposureFrameInput.contentHash;
-    postProcessRecordContext.frameInputs.outputFormat =
-        m_sceneColorFormatPolicy.toneMappingOutputFormat;
-    postProcessRecordContext.frameInputs.frameIndex = m_viewData.frameNumber;
-    postProcessRecordContext.frameInputs.fixedDeltaSeconds =
-        m_renderScene.GetViewFamily().effectTime.fixedDeltaSeconds;
-    postProcessRecordContext.frameInputs.jitterOffset =
-        m_viewData.currentTemporalJitter.pixelOffset;
-    postProcessRecordContext.frameInputs.currentViewProjection =
-        m_viewData.jitteredViewProjectionMatrix;
-    postProcessRecordContext.frameInputs.previousViewProjection =
-        m_viewData.previousJitteredViewProjectionMatrix;
-    postProcessRecordContext.frameInputs.currentViewProjectionValid = true;
-    postProcessRecordContext.frameInputs.previousViewProjectionValid =
-        m_viewData.previousViewProjectionValid != 0;
-    postProcessRecordContext.frameInputs.resetTemporalHistory =
-        effectiveTemporalHistory.reset;
+    PostProcessFrameInputs& postInputs = postProcessRecordContext.frameInputs;
+    postInputs.depth = m_viewData.depthTarget;
+    postInputs.velocity = m_viewData.velocityTarget;
+    postInputs.reactiveMask = m_viewData.reactiveMaskTarget;
+    postInputs.exposureState = m_viewData.exposureState;
+    postInputs.exposureStateContentHash = exposureFrameInput.contentHash;
+    postInputs.outputFormat = m_sceneColorFormatPolicy.toneMappingOutputFormat;
+    postInputs.frameIndex = m_viewData.frameNumber;
+    postInputs.fixedDeltaSeconds = m_renderScene.GetViewFamily().effectTime.fixedDeltaSeconds;
+    postInputs.jitterOffset = m_viewData.currentTemporalJitter.pixelOffset;
+    postInputs.deviceDepthProjection = m_viewData.GetDeviceDepthProjection();
+    postInputs.currentViewProjection = m_viewData.jitteredViewProjectionMatrix;
+    postInputs.previousViewProjection = m_viewData.previousJitteredViewProjectionMatrix;
+    postInputs.currentViewProjectionValid = true;
+    postInputs.previousViewProjectionValid = m_viewData.previousViewProjectionValid != 0;
+    postInputs.resetTemporalHistory = effectiveTemporalHistory.reset;
     if (m_activeViewHistoryCandidate.has_value() &&
         m_activeViewHistoryAvailability.has_value())
     {
-        postProcessRecordContext.frameInputs.historyIdentity =
-            *m_activeViewHistoryCandidate;
-        postProcessRecordContext.frameInputs.historyResetReasons =
-            effectiveTemporalHistory.resetReasons;
-        postProcessRecordContext.frameInputs.historyAvailable =
-            effectiveTemporalHistory.available;
+        postInputs.historyIdentity = *m_activeViewHistoryCandidate;
+        postInputs.historyResetReasons = effectiveTemporalHistory.resetReasons;
+        postInputs.historyAvailable = effectiveTemporalHistory.available;
         // The ordinary reactive and disocclusion tests remain mandatory for
         // animated geometry, changes of view, partial source snapshots and
         // effects whose time-dependent coverage is independent of ECS writes.
         const auto& features = *m_featureSnapshot;
-        postProcessRecordContext.frameInputs.stationaryRasterCoverage =
-            effectiveTemporalHistory.available && !effectiveTemporalHistory.reset &&
-            m_preparedSceneDraws->reusedStaticPreparation &&
-            m_viewData.previousViewProjectionValid != 0 &&
+        postInputs.stationaryRasterCoverage = effectiveTemporalHistory.available && !effectiveTemporalHistory.reset &&
+            m_preparedSceneDraws->reusedStaticPreparation && m_viewData.previousViewProjectionValid != 0 &&
             m_viewData.viewProjectionMatrix == m_viewData.previousViewProjectionMatrix &&
             !m_renderScene.GetSettings().rayTracing.enabled && features.metadata.complete &&
-            features.metadata.skippedProviderCount == 0 &&
-            features.particles.items.empty() && features.water.items.empty() &&
-            features.terrain.items.empty() && features.vegetation.empty() && features.rivers.empty() &&
+            features.metadata.skippedProviderCount == 0 && features.particles.items.empty() &&
+            features.water.items.empty() && features.terrain.items.empty() && features.vegetation.empty() &&
+            features.rivers.empty() &&
             std::none_of(m_preparedSceneDraws->classification.entries.begin(),
                          m_preparedSceneDraws->classification.entries.end(),
                          [](const auto& item) { return item.skinned; });

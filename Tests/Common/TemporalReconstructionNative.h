@@ -283,7 +283,7 @@ namespace RVX::Test::ReconstructionProbe
     struct Measures
     {
         uint64 accepted = 0, depthRejected = 0, reactiveRejected = 0, outside = 0, reset = 0;
-        uint64 handoff = 0, exposed = 0, moving = 0, pane = 0;
+        uint64 handoff = 0, exposed = 0, moving = 0, pane = 0, following = 0;
         double weight = 0, error = 0, gradient = 0;
         std::array<double, Frames> residual{};
 
@@ -345,6 +345,12 @@ namespace RVX::Test::ReconstructionProbe
             };
             if (!finite(color) || !finite(history) || (stream.depth[i] != 2 && stream.depth[i] != 12))
                 ++invalid;
+            // Pixels beside the moving blocker follow it, so they store its depth.
+            stats.following += !reset && y >= 30 && y < 58 && x + 1 == left && stream.depth[i] == 2;
+            // The background that the blocker has just left starts a new history.
+            if (!reset && frame >= 4 && frame <= 7 && y >= 30 && y < 58 && x >= left - 6 && x < left - 2 &&
+                Half(history.a) != 1)
+                ++invalid;
             if (arm == Product)
                 continue;
             const auto d = stream.decision[i];
@@ -381,7 +387,7 @@ namespace RVX::Test::ReconstructionProbe
                     // depth at the SAME pixel was background, but the motion
                     // vector must reach the previously drawn foreground.
                     if (reason != 0 || stream.depth[i] != 2 || Half(d.a) != 12 ||
-                        std::abs(weight - 0.88f) > 0.001f)
+                        std::abs(weight - std::min(0.88f, 1.0f - 1.0f / (frame + 1))) > 0.001f)
                         ++invalid;
                 }
             }
@@ -519,6 +525,7 @@ namespace RVX::Test::ReconstructionProbe
             Test::RecordProperty(key+"PaneRedMAEToSpatial", series);
             Test::RecordProperty(key+"RecoveryFrames", m.Recovery());
         }
+        EXPECT_GT(stats[Product].following, 0u);
         EXPECT_EQ(stats[Unmasked].reactiveRejected, 0u);
         EXPECT_GT(stats[Unmasked].residual[Release], 0.02);
         EXPECT_EQ(stats[Masked].Recovery(), 0);

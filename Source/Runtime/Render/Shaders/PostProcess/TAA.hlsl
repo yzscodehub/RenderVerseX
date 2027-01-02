@@ -150,6 +150,64 @@ bool TryReprojectDiffuseReceiver(float2 uv,
     return true;
 }
 
+float LoadLinearDepth(int2 pixel)
+{
+    const float raw = CurrentDepth.Load(int3(pixel, 0));
+    if (ResolvePolicy.y <= 0.5)
+        return raw;
+    const float denominator = raw * DepthProjection.z - DepthProjection.x;
+    return abs(denominator) > 1.0e-8
+        ? abs((DepthProjection.y - raw * DepthProjection.w) / denominator)
+        : 0.0;
+}
+
+// Velocity covers the extent with two units, so this is half a pixel per frame.
+bool MovesAlike(float2 first, float2 second)
+{
+    return length((first - second) * RenderSize.xy) <= 1.0;
+}
+
+// The surface whose motion a pixel follows. Its depth goes into the history.
+struct FollowedSurface
+{
+    float depth;
+    float2 velocity;
+};
+
+// A pixel beside something nearer that moves differently shows a part of it, because
+// of the jitter and the filter. It follows the nearer surface, so that the edge keeps
+// its history. Once that surface has left, its depth no longer matches, and its color
+// does not stay behind.
+FollowedSurface FollowSurface(int2 pixel, int2 extent)
+{
+    FollowedSurface surface;
+    surface.depth = LoadLinearDepth(pixel);
+    surface.velocity = Velocity.Load(int3(pixel, 0));
+    int2 nearest = pixel;
+    float nearestDepth = surface.depth;
+    [unroll] for (int y = -1; y <= 1; ++y)
+    [unroll] for (int x = -1; x <= 1; ++x)
+    {
+        const int2 p = clamp(pixel + int2(x, y), int2(0, 0), extent - 1);
+        const float depth = LoadLinearDepth(p);
+        if (depth > 0.0 && depth < nearestDepth)
+        {
+            nearest = p;
+            nearestDepth = depth;
+        }
+    }
+    if (nearestDepth < surface.depth * (1.0 - max(ResolveParams.x, 0.0)))
+    {
+        const float2 velocity = Velocity.Load(int3(nearest, 0));
+        if (!MovesAlike(velocity, surface.velocity))
+        {
+            surface.depth = nearestDepth;
+            surface.velocity = velocity;
+        }
+    }
+    return surface;
+}
+
 struct CurrentColorNeighborhood
 {
     float4 center;
@@ -227,20 +285,38 @@ CurrentColorNeighborhood SampleCurrentColorNeighborhood(uint2 centerPixel,
     return neighborhood;
 }
 
-// A subpixel jitter can move a foreground edge onto the centre texel even
-// when the camera and all draw inputs are immutable. Require a matching
-// linear-depth sample in the same footprint, not an interval spanning a gap.
-bool RVX_HasStationaryDepthSample(uint2 pixel, uint2 extent, float previousDepth)
+// The depths of the texels that the history color is filtered from. They must not
+// be filtered themselves: between two surfaces that yields a depth of neither.
+float4 LoadHistoryDepths(float2 previousUV, int2 extent)
 {
-    if (!isfinite(previousDepth) || previousDepth <= 0.0)
-        return false;
-    const float tolerance = max(0.0005, previousDepth * max(ResolveParams.x, 0.0));
+    const float2 position = previousUV * float2(extent) - 0.5;
+    const int2 first = int2(floor(position));
+    const float2 phase = position - floor(position);
+    const float4 weights = float4((1.0 - phase.x) * (1.0 - phase.y), phase.x * (1.0 - phase.y),
+                                  (1.0 - phase.x) * phase.y, phase.x * phase.y);
+    float4 depths;
+    [unroll] for (int i = 0; i < 4; ++i)
+        depths[i] = HistoryDepth.Load(int3(clamp(first + int2(i & 1, i >> 1), int2(0, 0), extent - 1), 0));
+    // Rounding can select a texel next to the exact one. It has no part in the color.
+    return depths * float4(weights >= 0.05);
+}
+
+bool ContainsDepth(float4 depths, float depth)
+{
+    const float4 tolerances = max(0.0005, max(depths, depth) * max(ResolveParams.x, 0.0));
+    return any(float4(depths > 0.0) * float4(abs(depths - depth) <= tolerances) > 0.0);
+}
+
+// Jitter moves edges between neighboring texels, so the history may belong to the
+// surface next to this texel. Require one matching sample that moves alike, not an
+// interval of depths that spans a gap.
+bool NeighborhoodMatches(int2 pixel, int2 extent, float2 velocity, float4 historyDepths)
+{
     [unroll] for (int y = -1; y <= 1; ++y)
     [unroll] for (int x = -1; x <= 1; ++x)
     {
-        const int2 p = clamp(int2(pixel) + int2(x, y), int2(0, 0), int2(extent) - 1);
-        const float depth = CurrentDepth.Load(int3(p, 0));
-        if (depth > 0.0 && abs(previousDepth - depth) <= tolerance)
+        const int2 p = clamp(pixel + int2(x, y), int2(0, 0), extent - 1);
+        if (ContainsDepth(historyDepths, LoadLinearDepth(p)) && MovesAlike(Velocity.Load(int3(p, 0)), velocity))
             return true;
     }
     return false;
@@ -268,23 +344,27 @@ TAAResolveOutput PSResolve(VSOutput input)
     const float4 currentSample = neighborhood.center;
     const float3 current = SanitizeColor(currentSample.rgb);
     const float rawDepth = CurrentDepth.Load(int3(pixel, 0));
-    const float depthDenominator = rawDepth * DepthProjection.z - DepthProjection.x;
-    const float currentDepth = ResolvePolicy.y > 0.5
-        ? (abs(depthDenominator) > 1.0e-8
-            ? abs((DepthProjection.y - rawDepth * DepthProjection.w) / depthDenominator)
-            : 0.0)
-        : rawDepth;
+    FollowedSurface surface;
+    if (ResolvePolicy.z > 0.5)
+    {
+        surface.depth = LoadLinearDepth(int2(pixel));
+        surface.velocity = Velocity.Load(int3(pixel, 0));
+    }
+    else
+        surface = FollowSurface(int2(pixel), int2(extent));
+    const float currentDepth = surface.depth;
     const float reactive = saturate(
         neighborhood.reactiveMaximum * max(ResolveParams.y, 0.0));
     float3 resolved = current;
-    float stochasticCount = 1.0;
+    // Frames that the history holds. It is stored in the alpha channel.
+    float historyCount = 1.0;
     if (ResolveParams.w > 0.5)
     {
         // Engine velocity is current-NDC minus previous-NDC. Convert it to
         // top-left UV delta once: x maps directly, while UV y opposes NDC y.
         // Velocity includes raster jitter; stored candidates now use the
         // stable grid. Remove only jitter before applying genuine view motion.
-        const float2 velocityNDC = Velocity.Load(int3(pixel, 0));
+        const float2 velocityNDC = surface.velocity;
         const float2 velocityUV = float2(velocityNDC.x * 0.5, -velocityNDC.y * 0.5);
         float2 sceneVelocityUV = velocityUV -
             (rasterOffsetPixels - previousRasterOffsetPixels) * RenderSize.zw;
@@ -302,16 +382,20 @@ TAAResolveOutput PSResolve(VSOutput input)
         const bool previousUVInBounds =
             all(previousUV >= 0.0) && all(previousUV <= 1.0);
 
-        const float previousDepth = movingGI ? 0.0 : HistoryDepth.SampleLevel(
-            LinearClampSampler, saturate(previousUV), 0.0);
-        const float depthTolerance = max(
-            0.0005,
-            max(abs(currentDepth), abs(previousDepth)) *
-                max(ResolveParams.x, 0.0));
-        bool depthMatches =
-            abs(currentDepth - previousDepth) <= depthTolerance;
-        [branch] if (!depthMatches && stationaryCoverage)
-            depthMatches = RVX_HasStationaryDepthSample(pixel, extent, previousDepth);
+        bool depthMatches = false;
+        [branch] if (!diffuseGI)
+        {
+            const float4 historyDepths = LoadHistoryDepths(saturate(previousUV), int2(extent));
+            depthMatches = ContainsDepth(historyDepths, currentDepth) ||
+                NeighborhoodMatches(int2(pixel), int2(extent), surface.velocity, historyDepths);
+        }
+        else if (!movingGI)
+        {
+            const float previousDepth = HistoryDepth.SampleLevel(
+                LinearClampSampler, saturate(previousUV), 0.0);
+            depthMatches = abs(currentDepth - previousDepth) <=
+                max(0.0005, max(abs(currentDepth), abs(previousDepth)) * max(ResolveParams.x, 0.0));
+        }
 
         const RVXExposureState exposureState = ExposureState[0];
         const float historyRescale = RVXExposureStateIsValid(exposureState)
@@ -376,8 +460,15 @@ TAAResolveOutput PSResolve(VSOutput input)
                 historySample.a >= 1.0 && reactive < 0.001 &&
                 length(sceneVelocityUV * RenderSize.xy) < 0.05;
             const bool accepted = stationaryReceiverMatches || movingFootprintMatches;
-            stochasticCount = accepted ? min(historySample.a + 1.0, movingGI ? 8.0 : 256.0) : 1.0;
-            historyWeight = 1.0 - 1.0 / stochasticCount;
+            historyCount = accepted ? min(historySample.a + 1.0, movingGI ? 8.0 : 256.0) : 1.0;
+            historyWeight = 1.0 - 1.0 / historyCount;
+        }
+        else if (historyWeight > 0.0)
+        {
+            // A young history is an average. With the full weight, the first frame
+            // after a reset would stay visible for dozens of frames.
+            historyCount = clamp(historySample.a, 1.0, 255.0) + 1.0;
+            historyWeight = min(historyWeight, 1.0 - 1.0 / historyCount);
         }
         resolved = lerp(current, history, historyWeight);
     }
@@ -397,8 +488,7 @@ TAAResolveOutput PSResolve(VSOutput input)
     output.ResolvedColor = float4(
         SanitizeColor(resolved),
         SanitizeScalar(currentSample.a));
-    output.HistoryColorCandidate = float4(historyCandidate,
-        ResolvePolicy.z > 0.5 ? stochasticCount : SanitizeScalar(currentSample.a));
+    output.HistoryColorCandidate = float4(historyCandidate, historyCount);
     output.HistoryDepthCandidate =
         (currentDepth == currentDepth && abs(currentDepth) < 1.0e20)
             ? currentDepth

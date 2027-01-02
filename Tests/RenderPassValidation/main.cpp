@@ -38883,34 +38883,34 @@ TEST_F(RenderPassValidationFixture,
     EXPECT_TRUE(stats.historyConsumed);
     EXPECT_NE(stats.exposureStateContentHash, 0u);
     ASSERT_TRUE(taa.CommitHistoryAfterPresent(secondIdentity));
-    const auto checkDomain = [&](uint64 sequence, bool linear, bool expectHistory, bool commit)
+    // Depth may arrive as device depth or as linear depth. The history is linear in
+    // both cases, so a change between them keeps it.
+    for (uint64 sequence = 3; sequence < 7; ++sequence)
     {
+        const bool linear = sequence % 2 != 0;
+        SCOPED_TRACE(linear ? "linear depth" : "device depth");
         RenderGraph frameGraph;
         const auto identity = makeIdentity(sequence);
-        addFrame(frameGraph, identity, sequence,
-            sequence % 2 ? Vec2(0.25f, 0.125f) : Vec2(-0.25f, -0.125f), true, linear);
+        addFrame(frameGraph, identity, sequence, linear ? Vec2(0.25f, 0.125f) : Vec2(-0.25f, -0.125f), true, linear);
         RenderGraphValidationAccess::Compile(frameGraph);
         ASSERT_TRUE(frameGraph.GetCompileStats().compileValid);
         RecordingCommandContext commands;
         RenderGraphValidationAccess::Execute(frameGraph, commands);
         ASSERT_TRUE(taa.GetLastResolveStats().executed);
-        EXPECT_EQ(taa.GetLastResolveStats().historySampled, expectHistory);
-        EXPECT_EQ(taa.GetLastResolveStats().historyAvailableBefore, expectHistory);
-        EXPECT_EQ(taa.GetLastResolveStats().historyAvailableBefore,
-                  taa.GetLastResolveStats().historySampled);
-        if (!expectHistory)
-            EXPECT_TRUE(HasRenderHistoryResetReason(taa.GetLastResolveStats().historyResetReasons,
-                RenderHistoryResetReason::FormatChanged));
-        if (commit)
-            EXPECT_TRUE(taa.CommitHistoryAfterPresent(identity));
-        else
-            taa.AbandonPendingHistory();
-    };
-    checkDomain(3, true, false, false);
-    checkDomain(4, false, true, true);
-    checkDomain(5, true, false, true);
-    checkDomain(6, true, true, true);
-    checkDomain(7, false, false, true);
+        EXPECT_TRUE(taa.GetLastResolveStats().historyAvailableBefore);
+        EXPECT_TRUE(taa.GetLastResolveStats().historySampled);
+        const auto name = std::find_if(
+            device.createdBufferDescs.rbegin(), device.createdBufferDescs.rend(), [](const RHIBufferDesc& desc)
+            { return desc.debugName != nullptr && std::string_view(desc.debugName) == "TAAResolvePassConstants"; });
+        ASSERT_NE(name, device.createdBufferDescs.rend());
+        const size_t index = static_cast<size_t>(device.createdBufferDescs.rend() - name) - 1;
+        // The second value of the resolve policy asks the shader to convert device depth.
+        float32 convert = -1.0f;
+        std::memcpy(&convert, device.createdBuffers[index]->GetStorage().data() + 17 * sizeof(float32),
+                    sizeof(convert));
+        EXPECT_FLOAT_EQ(convert, linear ? 0.0f : 1.0f);
+        EXPECT_TRUE(taa.CommitHistoryAfterPresent(identity));
+    }
 }
 
 TEST_F(RenderPassValidationFixture,

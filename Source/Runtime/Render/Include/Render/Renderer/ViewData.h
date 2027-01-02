@@ -298,6 +298,12 @@ namespace RVX
         /** Last forward distance integrated by the froxel field. Zero selects identity. */
         float32 froxelFarDepthMeters = 0.0f;
 
+        /** @brief The parts of the projection that turn device depth into the distance along the view. */
+        [[nodiscard]] Vec4 GetDeviceDepthProjection() const noexcept
+        {
+            return {projectionMatrix[2][2], projectionMatrix[3][2], projectionMatrix[2][3], projectionMatrix[3][3]};
+        }
+
         [[nodiscard]] bool HasVegetationWind() const noexcept
         {
             return currentVegetationWind.w > 0.0f || previousVegetationWind.w > 0.0f;
